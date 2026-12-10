@@ -74,6 +74,7 @@ fn fixture() -> (
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "Windows denies renaming an open SQLite database")]
 fn scoped_wal_reader_rejects_a_replaced_runtime_database_file() {
     let (directory, executor, _) = fixture();
     let (replacement_directory, replacement_executor, _) = fixture();

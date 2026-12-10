@@ -235,8 +235,18 @@ def build_tool(name, env):
     raise core.Blocked('Required Android artifact verification tool is unavailable')
 
 
-def verify_artifact(apk, env, reference, built_here, *, command_executor):
+def independent_certificate_reference(reference):
+    """Normalize the public certificate pin before any Release build starts."""
+    normalized = reference.replace(':', '').strip().lower() if isinstance(reference, str) else ''
+    if not re.fullmatch(r'[0-9a-f]{64}', normalized):
+        raise core.Blocked('An independent Release certificate SHA-256 reference is required')
+    return normalized
+
+
+def verify_artifact(apk, env, reference, built_here, *, command_executor,
+                    metadata_directory=None):
     """Prove packaging, signature and available signing-identity provenance."""
+    reference = independent_certificate_reference(reference)
     if not apk.is_file():
         raise core.Blocked('Signed Release APK is unavailable')
     try:
@@ -250,8 +260,29 @@ def verify_artifact(apk, env, reference, built_here, *, command_executor):
                                '--print-certs', '--min-sdk-version', '30', str(apk)])
     facts['signature_valid'] = True
     facts['release_certificate_reference'] = core.check_certificate(signer, reference)
-    if not built_here and facts['release_certificate_reference'] != 'MATCHED':
-        raise core.Blocked('An external APK requires an independent Release certificate reference')
+    metadata_directory = Path(metadata_directory or apk.parent)
+    native_metadata = metadata_directory / 'native-build.json'
+    gradle_output_metadata = metadata_directory / 'output-metadata.json'
+    if not native_metadata.is_file() or not gradle_output_metadata.is_file():
+        raise core.Blocked('Release APK build metadata is unavailable beside its variant output')
+    packaging_script = Path(__file__).resolve().parents[1] / 'packaging.py'
+    try:
+        admission_result = command_executor([
+            sys.executable, str(packaging_script), 'verify-release',
+            '--root', str(ROOT),
+            '--apk', str(apk),
+            '--native-metadata', str(native_metadata),
+            '--gradle-output-metadata', str(gradle_output_metadata),
+            '--expected-signer-sha256', reference,
+            '--aapt2', build_tool('aapt2', env),
+            '--apksigner', build_tool('apksigner', env),
+            '--zipalign', build_tool('zipalign', env),
+        ])
+        if (isinstance(admission_result, subprocess.CompletedProcess)
+                and admission_result.returncode != 0):
+            raise core.Blocked('Release APK build records failed independent admission')
+    except (core.Blocked, OSError, subprocess.SubprocessError):
+        raise core.Blocked('Release APK build records failed independent admission') from None
     if built_here:
         revision = command_executor(['git', '-C', str(ROOT), 'rev-parse', 'HEAD']).strip()
         working_tree = command_executor(['git', '-C', str(ROOT), 'status', '--porcelain',
@@ -267,7 +298,7 @@ def verify_artifact(apk, env, reference, built_here, *, command_executor):
         version = re.search(r'^version: ([^\n]+)$', (ROOT / 'flutter/pubspec.yaml').read_text(), re.M)
         if not version or version[1] != f"{facts['version']}+{facts['version_code']}":
             raise core.Blocked('Release artifact version does not match the source manifest')
-        facts['native_profile'] = 'existing repository bridge builder; no cargo --release flag'
+        facts['native_profile'] = 'release Cargo metadata verified'
     return facts
 
 
@@ -364,18 +395,23 @@ def _run_with_test_dependencies(args, *, dependencies):
         if args.signing_env:
             env = load_signing(args.signing_env, env, source_trusted=args.source_signing_env,
                                command_executor=dependencies.command_executor)
+        certificate_reference = (
+            args.certificate_sha256 or env.get('ARGUS_RELEASE_CERTIFICATE_SHA256')
+        )
         report['signing'] = {'configured_fields': sum(bool(env.get(key)) for key in SIGNING_FIELDS),
                              'required_fields': 4,
-                             'independent_certificate_reference': 'AVAILABLE' if args.certificate_sha256 else 'UNAVAILABLE'}
+                             'independent_certificate_reference': 'AVAILABLE' if certificate_reference else 'UNAVAILABLE'}
         if args.preflight_only:
             block_remaining(report['scenarios'], 'Preflight-only run; no Release observations executed')
             return report
         if args.build:
+            signer_reference = independent_certificate_reference(certificate_reference)
             if any(not env.get(key) for key in SIGNING_FIELDS):
                 raise core.Blocked('Required Release signing configuration is unavailable')
             keystore = Path(env['ARGUS_RELEASE_KEYSTORE'])
             if not keystore.is_absolute() or not keystore.is_file():
                 raise core.Blocked('External Release keystore is unavailable')
+            env['ARGUS_RELEASE_CERTIFICATE_SHA256'] = signer_reference
             env = build_environment(env)
             report['build'] = {'attempted': True, 'status': 'NOT RUN'}
             try:
@@ -388,7 +424,7 @@ def _run_with_test_dependencies(args, *, dependencies):
                 report['build']['status'] = 'FAIL'
                 raise core.Blocked('Signed Release build failed or timed out; no device app state changed') from None
             report['build']['status'] = 'PASS'
-            apk = ROOT / 'flutter/build/app/outputs/flutter-apk/app-release.apk'
+            apk = ROOT / 'flutter/build/app/outputs/apk/release/app-release.apk'
         elif args.apk:
             apk = args.apk
         else:
@@ -396,8 +432,9 @@ def _run_with_test_dependencies(args, *, dependencies):
         private_apk_directory = Path(tempfile.mkdtemp(prefix='argus-qualification-apk-'))
         verified_apk = private_apk_copy(apk, private_apk_directory)
         report['artifact'] = verify_artifact(
-            verified_apk, env, args.certificate_sha256, args.build,
-            command_executor=dependencies.command_executor)
+            verified_apk, env, certificate_reference, args.build,
+            command_executor=dependencies.command_executor,
+            metadata_directory=apk.parent)
         # A verified artifact is required before any fixture or app-state change.
         settings = dependencies.settings_snapshot_factory(device)
         with settings, tempfile.TemporaryDirectory(prefix='argus-qualification-fixtures-') as staging:

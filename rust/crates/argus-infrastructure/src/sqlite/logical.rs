@@ -22,10 +22,19 @@ use argus_application::{
     SourceVersionEvidence, SourceVersionKind, ValidatedContentDerivation, ValidatedM3uGrouping,
     bounded_library_display_title, bounded_library_release_date,
 };
-use rusqlite::{OptionalExtension, Row, params_from_iter, types::Value};
+use rusqlite::{
+    OptionalExtension, Row, params_from_iter,
+    types::{Value, ValueRef},
+};
 
 use super::jobs::map_persistence_operation_error;
 use super::unit_of_work::SqliteUnitOfWork;
+
+pub(super) enum BoundedLibraryPageError {
+    Application(ApplicationPortError),
+    Persistence(PersistenceError),
+    ResourceLimitExceeded,
+}
 
 /// Transaction-scoped logical-content repository.
 pub struct SqliteLogicalContentRepository<'scope, 'connection> {
@@ -43,6 +52,218 @@ impl<'scope, 'connection> SqliteLogicalContentRepository<'scope, 'connection> {
 
     fn transaction(&mut self) -> Result<&mut rusqlite::Transaction<'connection>, PersistenceError> {
         self.work.transaction_mut()
+    }
+
+    fn list_games_with_projection_budget(
+        &mut self,
+        query: &ListGamesQuery,
+        budget: Option<(usize, usize)>,
+    ) -> Result<GameLibraryPage, BoundedLibraryPageError> {
+        let mut sql = String::from(
+            "SELECT r.game_id, r.display_title, r.platform_id,
+            r.presentation_region, r.selected_cover_asset_id,
+            r.release_date, library_view.effective_hydration_state,
+            r.availability_state,
+                    r.content_count, r.source_count,
+                    COALESCE(CAST(strftime('%s', r.updated_at) AS INTEGER) * 1000,
+                             CAST(r.updated_at AS INTEGER) * 1000, 0)
+        FROM game_library_row r
+        CROSS JOIN game g ON g.game_id = r.game_id
+        CROSS JOIN temp.library_view_current AS library_view
+            ON library_view.game_id = r.game_id
+             WHERE g.lifecycle_state = 'active'
+               AND NOT EXISTS (
+                   SELECT 1 FROM game_redirect redirect
+                   WHERE redirect.game_id = r.game_id
+               )",
+        );
+        let mut values = Vec::<Value>::new();
+        append_library_scope(&mut sql, &mut values, query.scope());
+        append_library_filters(&mut sql, &mut values, query.filters());
+        if let Some(search) = query.search() {
+            sql.push_str(" AND r.search_text LIKE ? ESCAPE '\\'");
+            values.push(Value::Text(format!("%{}%", escape_like(search))));
+        }
+        if let Some(cursor) = query.cursor() {
+            append_cursor_predicate(&mut sql, &mut values, query, cursor);
+        }
+        append_ordering(&mut sql, query.sort());
+        sql.push_str(" LIMIT ?");
+        values.push(Value::Integer(i64::from(query.page_size()) + 1));
+
+        let mut rows = Vec::new();
+        if let Some((_, _)) = budget {
+            rows.try_reserve_exact(query.page_size() as usize + 1)
+                .map_err(|_| BoundedLibraryPageError::ResourceLimitExceeded)?;
+        }
+        let params = params_from_iter(values);
+        let mut statement = self
+            .transaction()
+            .map_err(BoundedLibraryPageError::Persistence)?
+            .prepare(&sql)
+            .map_err(|error| {
+                BoundedLibraryPageError::Persistence(map_persistence_operation_error(error))
+            })?;
+        let mut projected_bytes = 0_usize;
+        let mut budget_exceeded = false;
+        let mapped = statement
+            .query_map(params, |row| {
+                if let Some((max_field_bytes, max_page_bytes)) = budget
+                    && !charge_library_row_projection(
+                        row,
+                        max_field_bytes,
+                        max_page_bytes,
+                        &mut projected_bytes,
+                    )?
+                {
+                    budget_exceeded = true;
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                read_library_row(row)
+            })
+            .map_err(|error| {
+                BoundedLibraryPageError::Persistence(map_persistence_operation_error(error))
+            })?;
+        for row in mapped {
+            match row {
+                Ok(row) => rows.push(row),
+                Err(_) if budget_exceeded => {
+                    return Err(BoundedLibraryPageError::ResourceLimitExceeded);
+                }
+                Err(error) => {
+                    return Err(BoundedLibraryPageError::Persistence(
+                        map_persistence_operation_error(error),
+                    ));
+                }
+            }
+        }
+        let has_more = rows.len() > query.page_size() as usize;
+        if has_more {
+            rows.truncate(query.page_size() as usize);
+        }
+        let next_cursor = has_more
+            .then(|| {
+                let row = rows.last().expect("a page with more rows has a last row");
+                GameListCursor::from_query_position(
+                    query,
+                    row.display_title(),
+                    row.platform_id(),
+                    row.release_date_for_cursor(),
+                    row.updated_at_ms(),
+                    row.game_id(),
+                )
+                .map_err(|_| {
+                    BoundedLibraryPageError::Persistence(PersistenceError::CorruptOrIncompatible)
+                })
+            })
+            .transpose()?;
+        Ok(GameLibraryPage::new(rows, next_cursor))
+    }
+
+    /// Reads one direct Game result while the supplied V2 identity view is current.
+    ///
+    /// Observer measurements need the immediate redirect edge itself. Following a
+    /// second edge could hide a redirect chain that is absent from the measured view.
+    #[cfg(any(feature = "observer-measurement", feature = "observer-v1"))]
+    pub(super) fn get_game_identity_revision_fenced_direct(
+        &mut self,
+        game_id: GameId,
+        token: &LibraryIdentityViewTokenV2,
+    ) -> Result<GetGameResult, ApplicationPortError> {
+        let key = self
+            .work
+            .library_view_key()
+            .copied()
+            .ok_or(ApplicationPortError::LibraryViewTokenInvalid)?;
+        super::library_view::validate_identity_game_token(
+            self.transaction()
+                .map_err(ApplicationPortError::Persistence)?,
+            &key,
+            token,
+        )?;
+
+        let requested = game_id.to_string();
+        let redirect = self
+            .transaction()
+            .map_err(ApplicationPortError::Persistence)?
+            .query_row(
+                "SELECT canonical_game_id FROM game_redirect WHERE game_id = ?1",
+                [&requested],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| {
+                ApplicationPortError::Persistence(map_persistence_operation_error(error))
+            })?;
+        if let Some(canonical) = redirect {
+            if canonical == requested {
+                return Err(ApplicationPortError::Persistence(
+                    PersistenceError::CorruptOrIncompatible,
+                ));
+            }
+            let canonical = parse_game_id(canonical).map_err(ApplicationPortError::Persistence)?;
+            return Ok(GetGameResult::Redirected(canonical));
+        }
+
+        self.get_game(game_id)
+            .map_err(ApplicationPortError::Persistence)
+    }
+
+    #[cfg(any(feature = "observer-measurement", feature = "observer-v1"))]
+    pub(super) fn list_games_identity_revision_fenced_bounded(
+        &mut self,
+        query: &ListGamesQuery,
+        token: Option<&LibraryIdentityViewTokenV2>,
+        max_field_bytes: usize,
+        max_page_bytes: usize,
+    ) -> Result<IdentityRevisionFencedGameLibraryPage, BoundedLibraryPageError> {
+        if query.cursor().is_some() != token.is_some() {
+            return Err(BoundedLibraryPageError::Application(
+                ApplicationPortError::LibraryViewTokenInvalid,
+            ));
+        }
+        let key = match self.work.library_view_key().copied() {
+            Some(key) => key,
+            None if token.is_some() => {
+                return Err(BoundedLibraryPageError::Application(
+                    ApplicationPortError::LibraryViewTokenInvalid,
+                ));
+            }
+            None => {
+                return Err(BoundedLibraryPageError::Application(
+                    ApplicationPortError::LibraryViewUnavailable,
+                ));
+            }
+        };
+        let (view_token, identity_revision, query_contract_version) = {
+            let transaction = self
+                .transaction()
+                .map_err(BoundedLibraryPageError::Persistence)?;
+            match token {
+                Some(token) => {
+                    let (revision, query_version) =
+                        super::library_view::validate_identity_list_token(
+                            transaction,
+                            &key,
+                            query,
+                            token,
+                        )
+                        .map_err(BoundedLibraryPageError::Application)?;
+                    (token.clone(), revision, query_version)
+                }
+                None => super::library_view::create_identity_token(transaction, &key, query)
+                    .map_err(BoundedLibraryPageError::Application)?,
+            }
+        };
+        let page =
+            self.list_games_with_projection_budget(query, Some((max_field_bytes, max_page_bytes)))?;
+        IdentityRevisionFencedGameLibraryPage::new(
+            page,
+            view_token,
+            identity_revision,
+            query_contract_version,
+        )
+        .map_err(BoundedLibraryPageError::Application)
     }
 }
 
@@ -377,71 +598,14 @@ impl IdentityConvergenceStore for SqliteLogicalContentRepository<'_, '_> {
 
 impl LogicalLibraryQueries for SqliteLogicalContentRepository<'_, '_> {
     fn list_games(&mut self, query: &ListGamesQuery) -> Result<GameLibraryPage, PersistenceError> {
-        let mut sql = String::from(
-            "SELECT r.game_id, r.display_title, r.platform_id,
-            r.presentation_region, r.selected_cover_asset_id,
-            r.release_date, library_view.effective_hydration_state,
-            r.availability_state,
-                    r.content_count, r.source_count,
-                    COALESCE(CAST(strftime('%s', r.updated_at) AS INTEGER) * 1000,
-                             CAST(r.updated_at AS INTEGER) * 1000, 0)
-        FROM game_library_row r
-        CROSS JOIN game g ON g.game_id = r.game_id
-        CROSS JOIN temp.library_view_current AS library_view
-            ON library_view.game_id = r.game_id
-             WHERE g.lifecycle_state = 'active'
-               AND NOT EXISTS (
-                   SELECT 1 FROM game_redirect redirect
-                   WHERE redirect.game_id = r.game_id
-               )",
-        );
-        let mut values = Vec::<Value>::new();
-        append_library_scope(&mut sql, &mut values, query.scope());
-        append_library_filters(&mut sql, &mut values, query.filters());
-        if let Some(search) = query.search() {
-            sql.push_str(" AND r.search_text LIKE ? ESCAPE '\\'");
-            values.push(Value::Text(format!("%{}%", escape_like(search))));
-        }
-        if let Some(cursor) = query.cursor() {
-            append_cursor_predicate(&mut sql, &mut values, query, cursor);
-        }
-        append_ordering(&mut sql, query.sort());
-        sql.push_str(" LIMIT ?");
-        values.push(Value::Integer(i64::from(query.page_size()) + 1));
-
-        let mut rows = Vec::new();
-        let params = params_from_iter(values);
-        let mut statement = self
-            .transaction()?
-            .prepare(&sql)
-            .map_err(map_persistence_operation_error)?;
-        let mapped = statement
-            .query_map(params, read_library_row)
-            .map_err(map_persistence_operation_error)?;
-        rows.extend(
-            mapped
-                .map(|row| row.map_err(map_persistence_operation_error))
-                .collect::<Result<Vec<_>, _>>()?,
-        );
-        let has_more = rows.len() > query.page_size() as usize;
-        if has_more {
-            rows.truncate(query.page_size() as usize);
-        }
-        let next_cursor = has_more
-            .then(|| {
-                let row = rows.last().expect("a page with more rows has a last row");
-                GameListCursor::from_query_position(
-                    query,
-                    row.display_title(),
-                    row.platform_id(),
-                    row.release_date_for_cursor(),
-                    row.updated_at_ms(),
-                    row.game_id(),
-                )
-                .map_err(|_| PersistenceError::CorruptOrIncompatible)
+        self.list_games_with_projection_budget(query, None)
+            .map_err(|error| match error {
+                BoundedLibraryPageError::Persistence(error) => error,
+                BoundedLibraryPageError::Application(_) => PersistenceError::CorruptOrIncompatible,
+                BoundedLibraryPageError::ResourceLimitExceeded => {
+                    PersistenceError::CorruptOrIncompatible
+                }
             })
-            .transpose()?;
-        Ok(GameLibraryPage::new(rows, next_cursor))
     }
 
     fn get_library_facets(
@@ -2508,6 +2672,36 @@ pub(crate) fn refresh_games_for_provider_metadata(
         refresh_game_library_projection(transaction, &game_id)?;
     }
     Ok(())
+}
+
+fn charge_library_row_projection(
+    row: &Row<'_>,
+    max_field_bytes: usize,
+    max_page_bytes: usize,
+    page_bytes: &mut usize,
+) -> rusqlite::Result<bool> {
+    let mut row_bytes = 0_usize;
+    for index in 0..8 {
+        let value_bytes = match row.get_ref(index)? {
+            ValueRef::Text(value) | ValueRef::Blob(value) => value.len(),
+            ValueRef::Null | ValueRef::Integer(_) | ValueRef::Real(_) => 0,
+        };
+        if value_bytes > max_field_bytes {
+            return Ok(false);
+        }
+        let Some(total_bytes) = row_bytes.checked_add(value_bytes) else {
+            return Ok(false);
+        };
+        row_bytes = total_bytes;
+    }
+    let Some(total_bytes) = page_bytes.checked_add(row_bytes) else {
+        return Ok(false);
+    };
+    if total_bytes > max_page_bytes {
+        return Ok(false);
+    }
+    *page_bytes = total_bytes;
+    Ok(true)
 }
 
 fn read_library_row(row: &Row<'_>) -> rusqlite::Result<GameLibraryRow> {

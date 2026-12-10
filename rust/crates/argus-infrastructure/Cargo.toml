@@ -7,7 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-test-support = ["dep:serde", "rusqlite/hooks"]
+observer-v1 = ["dep:serde", "rusqlite/hooks"]
+observer-measurement = ["observer-v1"]
+test-support = ["dep:serde", "rusqlite/hooks", "argus-application/test-support"]
 
 [lints]
 workspace = true
@@ -28,9 +30,9 @@ oxiarc-bzip2.workspace = true
 oxiarc-core.workspace = true
 oxiarc-lzma.workspace = true
 ruzstd.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["cache"] }
 serde = { workspace = true, optional = true }
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha1.workspace = true
 sha2.workspace = true
 sevenz-rust2.workspace = true

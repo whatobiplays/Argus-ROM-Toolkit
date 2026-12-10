@@ -56,6 +56,8 @@ use argus_application::{LibraryScanOperationHandler, OperationHandle};
 use argus_infrastructure::content::ParsingSession;
 use argus_infrastructure::local_filesystem::LocalFilesystemProvider as InfraLocalFilesystemProvider;
 use argus_infrastructure::local_filesystem::LocalFilesystemSourceAccess;
+#[cfg(any(feature = "observer-measurement", feature = "observer-v1"))]
+use argus_infrastructure::sqlite::SqliteDatabaseExecutor;
 
 /// Removes only recognized abandoned transformation staging directories.
 ///
@@ -1187,6 +1189,104 @@ impl ApplicationHost {
         self.with_ready_kernel(context, operation)
     }
 
+    /// Runs one ObserverV1 request only on the endpoint's runtime generation.
+    ///
+    /// The generation check and operation admission share the runtime lock.
+    /// The lifecycle lease remains active for the full closure, while the
+    /// kernel lock is released before request work begins so ordinary
+    /// application operations can use their normal admission path.
+    #[cfg(feature = "observer-v1")]
+    #[doc(hidden)]
+    pub fn with_observer_v1_executor<T>(
+        &self,
+        expected_runtime_instance_id: RuntimeInstanceId,
+        operation: impl FnOnce(SqliteDatabaseExecutor, OperationContext) -> T,
+    ) -> Result<T, ApplicationError> {
+        let (context, _lifecycle_lease) = self.begin_operation("observer", "request")?;
+        let (kernel_handle, _admission_guard) = {
+            let generation = self.lock_generation_with_context(&context)?;
+            if generation.id != expected_runtime_instance_id {
+                return Err(runtime_error_with_trace(
+                    ErrorCode::RuntimeStaleInstance,
+                    context.trace_id(),
+                ));
+            }
+            let admission =
+                generation.admit_operation_with_context(&context, OperationClass::Query)?;
+            if admission.token().is_cancelled() {
+                return Err(crate::operations::cancelled_error_with_trace(
+                    context.trace_id(),
+                ));
+            }
+            let handle = generation.kernel_handle().ok_or_else(|| {
+                runtime_error_with_trace(ErrorCode::InternalUnexpected, context.trace_id())
+            })?;
+            (handle, admission)
+        };
+        let executor = {
+            let kernel_guard = kernel_handle.lock().map_err(|_| {
+                runtime_error_with_trace(ErrorCode::InternalUnexpected, context.trace_id())
+            })?;
+            let kernel = kernel_guard.as_ref().ok_or_else(|| {
+                runtime_error_with_trace(ErrorCode::InternalUnexpected, context.trace_id())
+            })?;
+            kernel.executor.clone().ok_or_else(|| {
+                runtime_error_with_trace(ErrorCode::InternalUnexpected, context.trace_id())
+            })?
+        };
+        Ok(operation(executor, context))
+    }
+
+    /// Runs a measurement closure on the executor owned by the ready generation.
+    ///
+    /// The lifecycle lease stays active until the closure returns. The kernel
+    /// lock is released before the measurement runs, so normal application and
+    /// background work can contend on the same SQLite worker.
+    #[cfg(feature = "observer-measurement")]
+    #[doc(hidden)]
+    pub fn with_observer_measurement_executor<T>(
+        &self,
+        operation: impl FnOnce(SqliteDatabaseExecutor, OperationContext) -> T,
+    ) -> Result<T, ApplicationError> {
+        let (context, _lifecycle_lease) = self.begin_operation("observer", "measurement")?;
+        let executor = self.with_admitted_kernel(&context, OperationClass::Query, |kernel| {
+            kernel.executor.clone().ok_or_else(|| {
+                runtime_error_with_trace(ErrorCode::InternalUnexpected, context.trace_id())
+            })
+        })?;
+        Ok(operation(executor, context))
+    }
+
+    /// Runs a transport response only while its owning runtime generation is current.
+    ///
+    /// This path does not reserve SQLite query capacity. The lifecycle lease
+    /// stays active through the response write so a replaced runtime cannot
+    /// inherit an older endpoint's terminal response.
+    #[cfg(feature = "observer-v1")]
+    #[doc(hidden)]
+    pub fn with_observer_v1_generation<T>(
+        &self,
+        expected_runtime_instance_id: RuntimeInstanceId,
+        operation: impl FnOnce() -> T,
+    ) -> Result<T, ApplicationError> {
+        let (context, _lifecycle_lease) = self.begin_operation("observer", "response")?;
+        let generation = self.lock_generation_with_context(&context)?;
+        if generation.id != expected_runtime_instance_id {
+            return Err(runtime_error_with_trace(
+                ErrorCode::RuntimeStaleInstance,
+                context.trace_id(),
+            ));
+        }
+        if generation.state.lifecycle() != RuntimeLifecycle::Ready {
+            return Err(runtime_error_with_trace(
+                ErrorCode::RuntimeStartupFailed,
+                context.trace_id(),
+            ));
+        }
+        drop(generation);
+        Ok(operation())
+    }
+
     /// Publishes one outward runtime payload through the injected sink route.
     pub(crate) fn publish_outward(&self, payload: RuntimeEventPayload) {
         let _ = self.inner.notification_sink.publish(payload);
@@ -1314,6 +1414,17 @@ impl ApplicationHost {
     }
 
     /// Returns the authoritative current snapshot without panicking on poison.
+    /// Reports the active manager stage for a background job in tests.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn background_execution_stage_for_tests(&self, job_run_id: JobRunId) -> String {
+        let current = self.inner.current.lock().expect("runtime generation lock");
+        current.background.as_ref().map_or_else(
+            || "manager=unavailable".to_owned(),
+            |manager| manager.execution_stage_for_tests(job_run_id),
+        )
+    }
+
     pub fn try_current_state(&self) -> Result<RuntimeState, ApplicationError> {
         Ok(self.lock_generation()?.state.clone())
     }
@@ -1925,6 +2036,43 @@ impl ApplicationHost {
         kernel.get_appearance_settings_with_context(context)
     }
 
+    /// Reads the persisted ObserverV1 preference only from the expected ready
+    /// runtime generation. A stale identity is rejected before the query runs.
+    pub fn get_observer_diagnostics_enabled_with_context(
+        &self,
+        expected_runtime_instance_id: RuntimeInstanceId,
+        context: &OperationContext,
+    ) -> Result<bool, ApplicationError> {
+        let guard = {
+            let generation = self.lock_generation_with_context(context)?;
+            if generation.id != expected_runtime_instance_id {
+                return Err(runtime_error_with_trace(
+                    ErrorCode::RuntimeStaleInstance,
+                    context.trace_id(),
+                ));
+            }
+            generation.admit_operation_with_context(context, OperationClass::Query)?
+        };
+        if guard.token().is_cancelled() {
+            return Err(crate::operations::cancelled_error_with_trace(
+                context.trace_id(),
+            ));
+        }
+        let handle = {
+            let generation = self.lock_generation_with_context(context)?;
+            generation.kernel_handle().ok_or_else(|| {
+                runtime_error_with_trace(ErrorCode::InternalUnexpected, context.trace_id())
+            })?
+        };
+        let kernel_guard = handle.lock().map_err(|_| {
+            runtime_error_with_trace(ErrorCode::InternalUnexpected, context.trace_id())
+        })?;
+        let kernel = kernel_guard.as_ref().ok_or_else(|| {
+            runtime_error_with_trace(ErrorCode::InternalUnexpected, context.trace_id())
+        })?;
+        kernel.get_observer_diagnostics_enabled_with_context(context)
+    }
+
     /// Executes the complete-aggregate appearance command through the admitted
     /// ready generation. No authoritative state is echoed on success.
     pub fn update_appearance_settings(
@@ -1970,6 +2118,52 @@ impl ApplicationHost {
             settings,
             Arc::new(move || pre_dispatch_token.is_cancelled()),
             Arc::new(move || pre_commit_token.is_cancelled()),
+        )
+    }
+
+    /// Persists the ObserverV1 preference only for the expected ready runtime
+    /// generation, under a lifecycle operation lease.
+    pub fn update_observer_diagnostics_enabled_with_context(
+        &self,
+        expected_runtime_instance_id: RuntimeInstanceId,
+        context: &OperationContext,
+        enabled: bool,
+    ) -> Result<(), ApplicationError> {
+        let guard = {
+            let generation = self.lock_generation_with_context(context)?;
+            if generation.id != expected_runtime_instance_id {
+                return Err(runtime_error_with_trace(
+                    ErrorCode::RuntimeStaleInstance,
+                    context.trace_id(),
+                ));
+            }
+            generation.admit_operation_with_context(context, OperationClass::ImmediateCommand)?
+        };
+        if guard.token().is_cancelled() {
+            return Err(crate::operations::cancelled_error_with_trace(
+                context.trace_id(),
+            ));
+        }
+        let handle = {
+            let generation = self.lock_generation_with_context(context)?;
+            generation.kernel_handle().ok_or_else(|| {
+                runtime_error_with_trace(ErrorCode::InternalUnexpected, context.trace_id())
+            })?
+        };
+        let kernel_guard = handle.lock().map_err(|_| {
+            runtime_error_with_trace(ErrorCode::InternalUnexpected, context.trace_id())
+        })?;
+        let kernel = kernel_guard.as_ref().ok_or_else(|| {
+            runtime_error_with_trace(ErrorCode::InternalUnexpected, context.trace_id())
+        })?;
+        let token = guard.token().clone();
+        let before_dispatch = token.clone();
+        let before_commit = token.clone();
+        kernel.update_observer_diagnostics_enabled_with_context(
+            context,
+            enabled,
+            Arc::new(move || before_dispatch.is_cancelled()),
+            Arc::new(move || before_commit.is_cancelled()),
         )
     }
 
@@ -4031,13 +4225,32 @@ impl BackgroundOperationHandler for LibraryRefreshOperationHandler {
         .map_err(|_| runtime_error(ErrorCode::InternalUnexpected))?;
         progress.report(initial)?;
 
+        #[cfg(feature = "test-support")]
+        self.execution.call_refresh_execution_hook(
+            crate::RefreshExecutionCheckpoint::EnrichmentSessionsStarting,
+        );
         let mut sessions = self.execution.create_enrichment_sessions();
-        let mut parsing_session = ParsingSession::new(
+        #[cfg(feature = "test-support")]
+        self.execution.call_refresh_execution_hook(
+            crate::RefreshExecutionCheckpoint::EnrichmentSessionsCreated {
+                session_count: sessions.len(),
+            },
+        );
+        #[cfg(feature = "test-support")]
+        self.execution
+            .call_refresh_execution_hook(crate::RefreshExecutionCheckpoint::ParsingSessionStarted);
+        let parsing_session_result = ParsingSession::new(
             TransformationBudget::production(),
             self.execution.transformation_staging_root(),
             || stop_reason().is_some(),
-        )
-        .map_err(|failure| {
+        );
+        #[cfg(feature = "test-support")]
+        self.execution.call_refresh_execution_hook(
+            crate::RefreshExecutionCheckpoint::ParsingSessionFinished {
+                succeeded: parsing_session_result.is_ok(),
+            },
+        );
+        let mut parsing_session = parsing_session_result.map_err(|failure| {
             ApplicationError::from_code(
                 argus_application::map_transformation_failure(failure),
                 context.trace_id(),
@@ -4074,7 +4287,25 @@ impl BackgroundOperationHandler for LibraryRefreshOperationHandler {
                 self.event_sink.clone(),
                 self.checkpoint_size,
             );
+            #[cfg(feature = "test-support")]
+            let child = if let Some(hook) = self.execution.refresh_execution_hook_for_tests() {
+                let root_ordinal = u32::try_from(index + 1).unwrap_or(u32::MAX);
+                child.with_diagnostic_hook_for_tests(move |event| {
+                    hook(crate::RefreshExecutionCheckpoint::LibraryScan {
+                        root_ordinal,
+                        event,
+                    });
+                })
+            } else {
+                child
+            };
             let completion = if let Some(reason) = stop_reason() {
+                #[cfg(feature = "test-support")]
+                self.execution.call_refresh_execution_hook(
+                    crate::RefreshExecutionCheckpoint::RootScanSkipped {
+                        root_ordinal: u32::try_from(index + 1).unwrap_or(u32::MAX),
+                    },
+                );
                 child.stopped_before_execution(context, reason)?;
                 OperationCompletion::new(
                     match reason {
@@ -4088,7 +4319,21 @@ impl BackgroundOperationHandler for LibraryRefreshOperationHandler {
                     None,
                 )
             } else {
-                child.execute(context, stop_reason, progress)?
+                #[cfg(feature = "test-support")]
+                self.execution.call_refresh_execution_hook(
+                    crate::RefreshExecutionCheckpoint::RootScanStarted {
+                        root_ordinal: u32::try_from(index + 1).unwrap_or(u32::MAX),
+                    },
+                );
+                let result = child.execute(context, stop_reason, progress);
+                #[cfg(feature = "test-support")]
+                self.execution.call_refresh_execution_hook(
+                    crate::RefreshExecutionCheckpoint::RootScanFinished {
+                        root_ordinal: u32::try_from(index + 1).unwrap_or(u32::MAX),
+                        returned: result.is_ok(),
+                    },
+                );
+                result?
             };
             let child_state = Self::child_completion_state(&completion);
             child_states.push(child_state);
@@ -4638,6 +4883,8 @@ fn technical_details_text(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(feature = "observer-v1")]
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Barrier, Mutex};
     use std::thread;
@@ -4656,6 +4903,148 @@ mod tests {
         TraceId,
     };
     use std::sync::Weak;
+
+    #[cfg(feature = "observer-v1")]
+    #[test]
+    fn observer_executor_rejects_stale_runtime_and_reuses_current_executor() {
+        let directory = tempfile::tempdir().expect("temporary data directory");
+        let host = ApplicationHost::new(KernelBootstrapOptions::with_data_directory(
+            directory.path(),
+        ));
+        host.initialize().expect("runtime startup");
+        let current_id = host.current_state().runtime_instance_id();
+        let dispatched = AtomicBool::new(false);
+
+        let stale = host
+            .with_observer_v1_executor(RuntimeInstanceId::new(), |_, _| {
+                dispatched.store(true, Ordering::SeqCst);
+            })
+            .expect_err("stale endpoint generation must not dispatch");
+        assert_eq!(stale.code.as_str(), "ARGUS.V1.RUNTIME.STALE_INSTANCE");
+        assert!(!dispatched.load(Ordering::SeqCst));
+
+        let reused = host
+            .with_observer_v1_executor(current_id, |_, _| true)
+            .expect("current runtime retains ordinary executor admission");
+        assert!(reused);
+    }
+
+    #[cfg(feature = "observer-v1")]
+    #[test]
+    fn observer_settings_reject_reads_and_writes_from_a_stale_runtime() {
+        let directory = tempfile::tempdir().expect("temporary data directory");
+        let host = ApplicationHost::new(KernelBootstrapOptions::with_data_directory(
+            directory.path(),
+        ));
+        host.initialize().expect("runtime startup");
+        let current_id = host.current_state().runtime_instance_id();
+        let stale_id = RuntimeInstanceId::new();
+        assert_ne!(stale_id, current_id);
+
+        let (read_context, read_lease) = host
+            .begin_operation("settings", "get_observer_diagnostics_enabled")
+            .expect("settings read admission");
+        let stale_read = host
+            .get_observer_diagnostics_enabled_with_context(stale_id, &read_context)
+            .expect_err("stale runtime reads must be rejected");
+        assert_eq!(stale_read.code.as_str(), "ARGUS.V1.RUNTIME.STALE_INSTANCE");
+        drop(read_lease);
+
+        let (write_context, write_lease) = host
+            .begin_operation("settings", "update_observer_diagnostics_enabled")
+            .expect("settings write admission");
+        let stale_write = host
+            .update_observer_diagnostics_enabled_with_context(stale_id, &write_context, true)
+            .expect_err("stale runtime writes must be rejected");
+        assert_eq!(stale_write.code.as_str(), "ARGUS.V1.RUNTIME.STALE_INSTANCE");
+        drop(write_lease);
+
+        let (read_context, read_lease) = host
+            .begin_operation("settings", "get_observer_diagnostics_enabled")
+            .expect("current settings read admission");
+        let enabled = host
+            .get_observer_diagnostics_enabled_with_context(current_id, &read_context)
+            .expect("current runtime settings remain readable");
+        assert!(
+            !enabled,
+            "rejected stale writes must not change the setting"
+        );
+        drop(read_lease);
+
+        let (write_context, write_lease) = host
+            .begin_operation("settings", "update_observer_diagnostics_enabled")
+            .expect("current settings write admission");
+        host.update_observer_diagnostics_enabled_with_context(current_id, &write_context, true)
+            .expect("current runtime settings remain writable");
+        drop(write_lease);
+
+        let (read_context, _read_lease) = host
+            .begin_operation("settings", "get_observer_diagnostics_enabled")
+            .expect("updated settings read admission");
+        assert!(
+            host.get_observer_diagnostics_enabled_with_context(current_id, &read_context)
+                .expect("current runtime settings remain readable")
+        );
+    }
+
+    #[cfg(feature = "observer-v1")]
+    #[test]
+    fn observer_response_eligibility_rejects_a_replaced_generation() {
+        let directory = tempfile::tempdir().expect("temporary data directory");
+        let host = ApplicationHost::new(KernelBootstrapOptions::with_data_directory(
+            directory.path(),
+        ));
+        host.initialize().expect("runtime startup");
+        let current_id = host.current_state().runtime_instance_id();
+        let published = AtomicBool::new(false);
+
+        let stale = host.with_observer_v1_generation(RuntimeInstanceId::new(), || {
+            published.store(true, Ordering::SeqCst);
+        });
+
+        assert_eq!(
+            stale
+                .expect_err("stale response generation must be rejected")
+                .code
+                .as_str(),
+            "ARGUS.V1.RUNTIME.STALE_INSTANCE"
+        );
+        assert!(!published.load(Ordering::SeqCst));
+        host.with_observer_v1_generation(current_id, || {
+            published.store(true, Ordering::SeqCst);
+        })
+        .expect("current response generation remains eligible");
+        assert!(published.load(Ordering::SeqCst));
+    }
+
+    #[cfg(feature = "observer-v1")]
+    #[test]
+    fn observer_query_admission_is_released_before_response_callback() {
+        let directory = tempfile::tempdir().expect("temporary data directory");
+        let host = ApplicationHost::new(KernelBootstrapOptions::with_data_directory(
+            directory.path(),
+        ));
+        host.initialize().expect("runtime startup");
+        let runtime_id = host.current_state().runtime_instance_id();
+
+        let result = host
+            .with_observer_v1_generation(runtime_id, || {
+                let prepared = host
+                    .with_observer_v1_executor(runtime_id, |_executor, _context| "prepared")
+                    .expect("query admission succeeds");
+                let generation = host.lock_generation().expect("ready generation");
+                let outstanding = generation
+                    .operations
+                    .lock()
+                    .expect("operation tracker")
+                    .outstanding();
+                assert_eq!(outstanding, 0, "query admission ended before response work");
+                prepared
+            })
+            .expect("generation remains active for response");
+
+        assert_eq!(result, "prepared");
+    }
 
     #[test]
     fn only_successful_terminal_refreshes_finalize_issue_summaries() {

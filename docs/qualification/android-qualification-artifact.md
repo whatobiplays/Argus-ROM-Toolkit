@@ -210,6 +210,49 @@ Exit statuses distinguish failure classes:
 | `3` | Required host inspection tooling or input is unavailable |
 | `4` | Source state is not eligible for final artifact verification |
 
+## Host capture limits
+
+Packaging reads native and Gradle metadata as UTF-8 JSON, with a 16 MiB limit
+per file. Git provenance commands retain complete output up to these limits:
+
+| Git output | Limit |
+| --- | ---: |
+| Revision lookup | 64 KiB |
+| Working-tree status paths | 32 MiB |
+| Tracked path inventory | 64 MiB |
+| Untracked path inventory | 32 MiB |
+| Full binary source diff | 128 MiB |
+| Standard error, for every Git command | 1 MiB |
+
+Git commands have a 60-second execution deadline. The path limits cover the
+status and tracked/untracked inventories used for ordinary source checkouts;
+the larger diff limit covers complete tracked source changes, including
+binary changes.
+
+`aapt2`, `apksigner`, `zipalign`, and `keytool` commands retain at most 64 MiB
+of standard output and 1 MiB of standard error. Their existing 180-second
+deadline remains in force. This covers APK resource-table and manifest
+inspection output, signer facts, alignment diagnostics, and the debug
+certificate lookup used by the verifier.
+
+The host runner drains both output streams while retaining no more than the
+configured limits. On POSIX hosts it gives each command its own session so a
+failed command and its descendants can be terminated together. Other hosts use
+portable direct-child termination and reject the result if output readers do
+not close.
+
+An over-limit or timed-out command gets a five-second cleanup window for the
+process and readers. If the command exits but a descendant keeps a pipe open,
+the runner terminates the process group and allows one additional five-second
+window. Overflow, timeout, invalid text output, or incomplete cleanup fails
+verification; a retained prefix is never treated as complete provenance or
+inspection output. `allow_failure` applies only to a complete nonzero command
+result, such as a failed `zipalign` check. It does not admit truncated output.
+
+These are packaging implementation limits for the stated Git and Android
+inspection workloads. They do not change the artifact contract or create
+product resource budgets.
+
 ## Provenance classification
 
 The provenance document separates two categories:

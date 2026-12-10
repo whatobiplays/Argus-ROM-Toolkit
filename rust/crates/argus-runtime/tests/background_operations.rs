@@ -31,6 +31,22 @@ use argus_runtime::{
     RuntimeLifecycle, TestCredentialStoreMode, test_support,
 };
 
+#[cfg(target_os = "macos")]
+fn with_test_bookmark_restoration_provider(
+    options: KernelBootstrapOptions,
+) -> KernelBootstrapOptions {
+    let provider = argus_infrastructure::local_filesystem::LocalFilesystemProvider::default()
+        .with_test_bookmark_restoration_for_tests();
+    options.with_local_filesystem_provider_for_tests(provider)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn with_test_bookmark_restoration_provider(
+    options: KernelBootstrapOptions,
+) -> KernelBootstrapOptions {
+    options
+}
+
 fn context_ready(host: &ApplicationHost) {
     let state = host.initialize().expect("initialize");
     assert_eq!(state.lifecycle(), RuntimeLifecycle::Ready);
@@ -265,10 +281,30 @@ enum GateState {
     Released,
 }
 
+#[derive(Default)]
+struct RefreshExecutionDiagnostics {
+    armed_at: Option<std::time::Instant>,
+    events: std::collections::VecDeque<String>,
+    dropped_events: u64,
+}
+
 struct RefreshExecutionGate {
     checkpoint: RefreshExecutionCheckpoint,
     state: Mutex<GateState>,
     wake: Condvar,
+    diagnostics: Mutex<RefreshExecutionDiagnostics>,
+}
+
+/// Releases an armed refresh checkpoint when its owning test scope exits.
+#[must_use = "keep the refresh gate release guard alive until the test finishes"]
+struct RefreshExecutionGateReleaseGuard {
+    gate: Arc<RefreshExecutionGate>,
+}
+
+impl Drop for RefreshExecutionGateReleaseGuard {
+    fn drop(&mut self) {
+        self.gate.release();
+    }
 }
 
 impl RefreshExecutionGate {
@@ -277,15 +313,24 @@ impl RefreshExecutionGate {
             checkpoint,
             state: Mutex::new(GateState::Disarmed),
             wake: Condvar::new(),
+            diagnostics: Mutex::new(RefreshExecutionDiagnostics::default()),
         })
     }
 
-    fn arm(&self) {
+    fn arm(self: &Arc<Self>) -> RefreshExecutionGateReleaseGuard {
         *self.state.lock().expect("refresh gate") = GateState::Armed;
+        let mut diagnostics = self.diagnostics.lock().expect("refresh diagnostics");
+        diagnostics.armed_at = Some(std::time::Instant::now());
+        diagnostics.events.clear();
+        diagnostics.dropped_events = 0;
+        RefreshExecutionGateReleaseGuard {
+            gate: Arc::clone(self),
+        }
     }
 
     fn hook(&self, checkpoint: RefreshExecutionCheckpoint) {
-        if checkpoint != self.checkpoint {
+        self.record_checkpoint(checkpoint);
+        if !refresh_checkpoint_controls_gate(checkpoint, self.checkpoint) {
             return;
         }
         let mut state = self.state.lock().expect("refresh gate");
@@ -297,6 +342,36 @@ impl RefreshExecutionGate {
         while *state != GateState::Released {
             state = self.wake.wait(state).expect("refresh gate wait");
         }
+    }
+
+    fn record_checkpoint(&self, checkpoint: RefreshExecutionCheckpoint) {
+        let mut diagnostics = self.diagnostics.lock().expect("refresh diagnostics");
+        let Some(armed_at) = diagnostics.armed_at else {
+            return;
+        };
+        let elapsed_ms = u64::try_from(armed_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if diagnostics.events.len() == 32 {
+            diagnostics.events.pop_front();
+            diagnostics.dropped_events = diagnostics.dropped_events.saturating_add(1);
+        }
+        diagnostics
+            .events
+            .push_back(format!("{elapsed_ms}ms:{checkpoint:?}"));
+    }
+
+    fn diagnostic_summary(&self) -> String {
+        let diagnostics = self.diagnostics.lock().expect("refresh diagnostics");
+        format!(
+            "refreshCheckpointEventsDropped={}; refreshCheckpointDiagnosticsComplete={}; recentRefreshCheckpoints=[{}]",
+            diagnostics.dropped_events,
+            diagnostics.dropped_events == 0,
+            diagnostics
+                .events
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("|")
+        )
     }
 
     fn wait_until_entered(&self) {
@@ -314,10 +389,116 @@ impl RefreshExecutionGate {
         assert_eq!(*state, GateState::Entered);
     }
 
+    fn wait_until_entered_with_diagnostics(&self, diagnostics: impl FnOnce() -> String) {
+        let state = self.state.lock().expect("refresh gate");
+        let (state, timeout) = self
+            .wake
+            .wait_timeout_while(state, Duration::from_secs(5), |value| {
+                *value != GateState::Entered
+            })
+            .expect("refresh gate entered wait");
+        if timeout.timed_out() {
+            panic!(
+                "refresh execution never reached the gate; gate_state={:?}; {}; {}",
+                *state,
+                self.diagnostic_summary(),
+                diagnostics(),
+            );
+        }
+        assert_eq!(*state, GateState::Entered);
+    }
+
     fn release(&self) {
         *self.state.lock().expect("refresh gate") = GateState::Released;
         self.wake.notify_all();
     }
+}
+
+fn refresh_checkpoint_controls_gate(
+    checkpoint: RefreshExecutionCheckpoint,
+    target: RefreshExecutionCheckpoint,
+) -> bool {
+    if matches!(
+        checkpoint,
+        RefreshExecutionCheckpoint::LibraryScan {
+            event: argus_application::LibraryScanDiagnosticEvent::RootResolutionProgress { .. },
+            ..
+        }
+    ) {
+        return false;
+    }
+    checkpoint == target
+}
+
+#[test]
+fn refresh_gate_retains_only_the_latest_bounded_checkpoint_history() {
+    let gate = RefreshExecutionGate::new(RefreshExecutionCheckpoint::CommittedRoot);
+    let _release_gate = gate.arm();
+    for _ in 0..40 {
+        gate.hook(RefreshExecutionCheckpoint::Game);
+    }
+
+    let summary = gate.diagnostic_summary();
+
+    assert!(summary.contains("refreshCheckpointEventsDropped=8"));
+    assert_eq!(summary.matches("Game").count(), 32);
+}
+
+#[test]
+fn refresh_gate_releases_worker_after_assertion_unwinds() {
+    let gate = RefreshExecutionGate::new(RefreshExecutionCheckpoint::CommittedRoot);
+    let release_gate = gate.arm();
+    let gate_for_hook = Arc::clone(&gate);
+    let (completed_sender, completed_receiver) = mpsc::sync_channel(1);
+    let worker = std::thread::spawn(move || {
+        gate_for_hook.hook(RefreshExecutionCheckpoint::CommittedRoot);
+        completed_sender.send(()).expect("test remains available");
+    });
+    gate.wait_until_entered();
+
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _release_gate = release_gate;
+        panic!("simulate an assertion failure before gate release");
+    }));
+    assert!(unwind.is_err());
+
+    let gate_released_during_unwind =
+        *gate.state.lock().expect("refresh gate") == GateState::Released;
+    if !gate_released_during_unwind {
+        gate.release();
+    }
+    worker.join().expect("refresh worker was released");
+    assert!(
+        gate_released_during_unwind,
+        "unwinding did not release the refresh gate"
+    );
+    assert!(
+        completed_receiver.try_recv().is_ok(),
+        "refresh worker did not complete after unwind"
+    );
+}
+
+#[test]
+fn root_resolution_diagnostics_are_observed_without_controlling_the_gate() {
+    let diagnostic = argus_application::RootResolutionDiagnostic {
+        phase: argus_application::RootResolutionDiagnosticPhase::FilesystemValidation,
+        outcome: argus_application::RootResolutionDiagnosticOutcome::Started,
+        branch: None,
+        elapsed_micros: None,
+        diagnostics_complete: true,
+        dropped_events: 0,
+        resolution_finished: false,
+    };
+    let checkpoint = RefreshExecutionCheckpoint::LibraryScan {
+        root_ordinal: 1,
+        event: argus_application::LibraryScanDiagnosticEvent::RootResolutionProgress { diagnostic },
+    };
+
+    assert!(!refresh_checkpoint_controls_gate(checkpoint, checkpoint));
+    assert!(refresh_checkpoint_controls_gate(
+        RefreshExecutionCheckpoint::CommittedRoot,
+        RefreshExecutionCheckpoint::CommittedRoot,
+    ));
 }
 
 fn wait_until<F>(mut predicate: F, timeout: Duration) -> bool
@@ -509,6 +690,7 @@ fn library_refresh_does_not_starve_foreground_queries_or_job_control() {
     let options = KernelBootstrapOptions::with_data_directory(directory.path().join("data"))
         .with_provider_session_factory_for_tests(Vec::new)
         .with_refresh_execution_hook_for_tests(move |checkpoint| gate_for_hook.hook(checkpoint));
+    let options = with_test_bookmark_restoration_provider(options);
     let host = Arc::new(ApplicationHost::new_with_test_credential_store_for_tests(
         options,
         TestCredentialStoreMode::Missing,
@@ -518,15 +700,27 @@ fn library_refresh_does_not_starve_foreground_queries_or_job_control() {
     let library = directory.path().join("Library");
     fs::create_dir_all(&library).expect("library root");
     fs::write(library.join("game.gb"), gb_fixture(1)).expect("game content");
-    add_root(&host, &library);
+    add_root_with_test_bookmark_restoration(&host, &library);
     warm_onboarding_read(&host);
 
-    gate.arm();
+    let _release_gate = gate.arm();
     let refresh_job_run_id = host
         .refresh_library()
         .expect("refresh admission")
         .job_run_id();
-    gate.wait_until_entered();
+    gate.wait_until_entered_with_diagnostics(|| {
+        format!(
+            "admission=accepted; manager={}; progress={:?}",
+            host.background_execution_stage_for_tests(refresh_job_run_id),
+            refresh_operation_detail(&host, refresh_job_run_id)
+                .progress()
+                .status_key()
+        )
+    });
+    assert!(
+        host.background_execution_stage_for_tests(refresh_job_run_id)
+            .contains("stage=HandlerExecuting")
+    );
 
     let games_query = ListGamesQuery::builder()
         .scope(argus_application::LibraryScope::All)
@@ -684,7 +878,7 @@ fn game_refresh_does_not_starve_foreground_queries() {
         .items()[0]
         .game_id();
 
-    gate.arm();
+    let _release_gate = gate.arm();
     let (context, _guard) = host
         .begin_operation("library", "game_refresh_concurrency")
         .expect("Game refresh admission context");
@@ -710,7 +904,7 @@ fn library_resolution_refresh_does_not_starve_foreground_queries() {
         RefreshExecutionCheckpoint::LibraryResolution,
     );
 
-    gate.arm();
+    let _release_gate = gate.arm();
     let (context, _guard) = host
         .begin_operation("settings", "library_resolution_concurrency")
         .expect("resolution admission context");
@@ -740,6 +934,26 @@ fn add_root(host: &ApplicationHost, path: &Path) -> LibraryRootId {
         AddLocalLibraryRootResult::Added(root) => root.root_id(),
         _ => panic!("expected added root"),
     }
+}
+
+#[cfg(target_os = "macos")]
+fn add_root_with_test_bookmark_restoration(host: &ApplicationHost, path: &Path) -> LibraryRootId {
+    let selected_path = path.to_string_lossy().into_owned();
+    let result = host
+        .add_local_library_root(LocalFilesystemRootSelection::macos_authorized(
+            selected_path.clone(),
+            selected_path.into_bytes(),
+        ))
+        .expect("add root with test bookmark restoration");
+    match result {
+        AddLocalLibraryRootResult::Added(root) => root.root_id(),
+        _ => panic!("expected added root"),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn add_root_with_test_bookmark_restoration(host: &ApplicationHost, path: &Path) -> LibraryRootId {
+    add_root(host, path)
 }
 
 fn start_scan(host: &ApplicationHost, root_id: LibraryRootId) -> JobRunId {
@@ -1955,6 +2169,7 @@ fn independent_refresh_failures_aggregate_into_deterministic_typed_facts() {
             }) as Box<dyn EnrichmentProviderSession>]
         })
         .with_refresh_execution_hook_for_tests(move |checkpoint| gate_for_hook.hook(checkpoint));
+    let options = with_test_bookmark_restoration_provider(options);
     let host = ApplicationHost::new(options);
     context_ready(&host);
     let library = directory.path().join("Library");
@@ -1963,14 +2178,26 @@ fn independent_refresh_failures_aggregate_into_deterministic_typed_facts() {
     fs::write(library.join("timed-out.gb"), &timed_out).expect("timeout content");
     fs::write(library.join("unavailable.gb"), &unavailable).expect("unavailable content");
     fs::write(library.join("removed.gb"), &removed).expect("removable content");
-    add_root(&host, &library);
+    add_root_with_test_bookmark_restoration(&host, &library);
 
     // The committed child scan is complete before refresh-level content work
     // starts, so removing one admitted file here deterministically fails only
     // the refresh's own local read rather than the scan.
-    gate.arm();
+    let _release_gate = gate.arm();
     let handle = host.refresh_library().expect("refresh admission");
-    gate.wait_until_entered();
+    gate.wait_until_entered_with_diagnostics(|| {
+        format!(
+            "admission=accepted; manager={}; progress={:?}",
+            host.background_execution_stage_for_tests(handle.job_run_id()),
+            refresh_operation_detail(&host, handle.job_run_id())
+                .progress()
+                .status_key()
+        )
+    });
+    assert!(
+        host.background_execution_stage_for_tests(handle.job_run_id())
+            .contains("stage=HandlerExecuting")
+    );
     fs::remove_file(library.join("removed.gb")).expect("remove admitted content");
     gate.release();
 
@@ -2045,19 +2272,43 @@ fn library_refresh_missing_root_after_complete_scan_reports_content_unavailable(
     let options = KernelBootstrapOptions::with_data_directory(directory.path().join("data"))
         .with_provider_session_factory_for_tests(Vec::new)
         .with_refresh_execution_hook_for_tests(move |checkpoint| gate_for_hook.hook(checkpoint));
+    let options = with_test_bookmark_restoration_provider(options);
     let host = ApplicationHost::new(options);
     context_ready(&host);
 
     let library = directory.path().join("Library");
     fs::create_dir_all(&library).expect("library root");
     fs::write(library.join("game.gb"), gb_fixture(61)).expect("game content");
-    add_root(&host, &library);
+    add_root_with_test_bookmark_restoration(&host, &library);
 
     // The checkpoint runs after the child scan commits but before refresh-level
     // root resolution, so removing the directory isolates the refresh failure.
-    gate.arm();
+    let _release_gate = gate.arm();
     let handle = host.refresh_library().expect("refresh admission");
-    gate.wait_until_entered();
+    gate.wait_until_entered_with_diagnostics(|| {
+        format!(
+            "admission=accepted; manager={}; progress={:?}",
+            host.background_execution_stage_for_tests(handle.job_run_id()),
+            refresh_operation_detail(&host, handle.job_run_id())
+                .progress()
+                .status_key()
+        )
+    });
+    assert!(
+        host.background_execution_stage_for_tests(handle.job_run_id())
+            .contains("stage=HandlerExecuting")
+    );
+    let checkpoints = gate.diagnostic_summary();
+    assert!(
+        checkpoints.contains("RootResolutionStarted"),
+        "{checkpoints}"
+    );
+    assert!(
+        checkpoints.contains("ScopeEnumerationFinished"),
+        "{checkpoints}"
+    );
+    assert!(checkpoints.contains("RootScanFinished"), "{checkpoints}");
+    assert!(checkpoints.contains("CommittedRoot"), "{checkpoints}");
     fs::remove_dir_all(&library).expect("remove admitted root");
     gate.release();
 
@@ -2080,6 +2331,52 @@ fn library_refresh_missing_root_after_complete_scan_reports_content_unavailable(
     assert_ne!(facts[0].reason(), RefreshIssueReason::ContentRefreshFailed);
 
     host.general_shutdown().expect("shutdown");
+
+    let missing_phases = [
+        "phase: ResolverEntry",
+        "phase: ResolverBranch",
+        "phase: LocatorDecode",
+        "phase: FilesystemValidation",
+        "phase: ResolvedStateInstallation",
+        "phase: ResolverExit",
+    ]
+    .into_iter()
+    .filter(|phase| !checkpoints.contains(phase))
+    .collect::<Vec<_>>();
+    assert!(
+        missing_phases.is_empty(),
+        "per-access root-resolution phase diagnostics are incomplete; missing={missing_phases:?}; {checkpoints}"
+    );
+    assert!(
+        checkpoints.contains("diagnostics_complete: true"),
+        "root-resolution diagnostic completeness was not recorded; {checkpoints}"
+    );
+    let (dropped_summary, complete_summary) = checkpoints
+        .split_once("; refreshCheckpointDiagnosticsComplete=")
+        .expect("bounded gate completeness marker");
+    let dropped = dropped_summary
+        .strip_prefix("refreshCheckpointEventsDropped=")
+        .expect("bounded gate dropped-event count")
+        .parse::<u64>()
+        .expect("numeric dropped-event count");
+    let gate_complete = complete_summary.starts_with("true;");
+    assert_eq!(
+        gate_complete,
+        dropped == 0,
+        "bounded gate completeness must reflect its dropped-event count; {checkpoints}"
+    );
+    assert!(
+        checkpoints.contains("dropped_events: 0"),
+        "per-access root-resolution diagnostics must report their own dropped events; {checkpoints}"
+    );
+    assert!(
+        checkpoints.contains("branch: Some(") && checkpoints.contains("elapsed_micros: Some("),
+        "resolver branch or phase timing was not recorded; {checkpoints}"
+    );
+    assert!(
+        !checkpoints.contains(&library.to_string_lossy().to_string()),
+        "root-resolution diagnostics must not expose filesystem paths"
+    );
 }
 
 #[test]

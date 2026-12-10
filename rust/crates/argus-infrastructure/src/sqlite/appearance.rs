@@ -1,8 +1,9 @@
 //! Typed SQLite adapters for the Phase 000 appearance aggregate.
 
 use argus_application::{
-    AppearanceSettings, AppearanceSettingsQueries, AppearanceSettingsRepository, OperationContext,
-    PersistedSettingsReason, PersistenceError, ThemeMode,
+    AppearanceSettings, AppearanceSettingsQueries, AppearanceSettingsRepository,
+    ObserverDiagnosticsSettingsQueries, OperationContext, PersistedSettingsReason,
+    PersistenceError, ThemeMode,
 };
 use argus_domain::ThemeModeParseError;
 use rusqlite::{OptionalExtension, types::Value};
@@ -29,6 +30,14 @@ impl AppearanceSettingsQueries for SqliteAppearanceSettingsQueries {
     fn get(&self, context: &OperationContext) -> Result<AppearanceSettings, PersistenceError> {
         self.executor
             .with_connection(context.clone(), read_appearance)
+            .map_err(map_executor_error)
+    }
+}
+
+impl ObserverDiagnosticsSettingsQueries for SqliteAppearanceSettingsQueries {
+    fn get_enabled(&self, context: &OperationContext) -> Result<bool, PersistenceError> {
+        self.executor
+            .with_connection(context.clone(), read_observer_diagnostics_enabled)
             .map_err(map_executor_error)
     }
 }
@@ -72,6 +81,42 @@ fn read_appearance(
     map_theme_mode_value(value).map_err(|error| SqliteOperationError::Application(error.into()))
 }
 
+fn read_observer_diagnostics_enabled(
+    connection: &mut SqliteConnection<'_>,
+) -> Result<bool, SqliteOperationError> {
+    let value = connection
+        .connection
+        .query_row(
+            "SELECT enabled FROM observer_diagnostics_settings WHERE singleton_key = 1",
+            [],
+            |row| row.get::<_, Value>(0),
+        )
+        .optional()
+        .map_err(|error| operation_error(&error))?;
+    map_observer_diagnostics_enabled(value)
+        .map_err(|error| SqliteOperationError::Application(error.into()))
+}
+
+pub(crate) fn map_observer_diagnostics_enabled(
+    value: Option<Value>,
+) -> Result<bool, PersistenceError> {
+    let value = value.ok_or(PersistenceError::PersistedSettingsInvalid(
+        PersistedSettingsReason::Missing,
+    ))?;
+    let Value::Integer(value) = value else {
+        return Err(PersistenceError::PersistedSettingsInvalid(
+            PersistedSettingsReason::MappingFailed,
+        ));
+    };
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(PersistenceError::PersistedSettingsInvalid(
+            PersistedSettingsReason::InvalidValue,
+        )),
+    }
+}
+
 fn map_theme_mode_value(value: Option<Value>) -> Result<AppearanceSettings, PersistenceError> {
     let value = value.ok_or(PersistenceError::PersistedSettingsInvalid(
         PersistedSettingsReason::Missing,
@@ -103,9 +148,21 @@ pub(crate) fn map_executor_error(error: SqliteExecutorError) -> PersistenceError
         | SqliteExecutorError::Shutdown
         | SqliteExecutorError::Poisoned
         | SqliteExecutorError::Disconnected => PersistenceError::Unavailable,
+        #[cfg(any(
+            feature = "test-support",
+            feature = "observer-measurement",
+            feature = "observer-v1"
+        ))]
+        SqliteExecutorError::ObserverCleanupIncomplete | SqliteExecutorError::ObserverTimedOut => {
+            PersistenceError::Unavailable
+        }
         SqliteExecutorError::MigrationFailed { .. } => PersistenceError::MigrationFailed,
         SqliteExecutorError::IncompatibleSchema => PersistenceError::CorruptOrIncompatible,
-        #[cfg(feature = "test-support")]
+        #[cfg(any(
+            feature = "test-support",
+            feature = "observer-measurement",
+            feature = "observer-v1"
+        ))]
         SqliteExecutorError::ObserverBusy | SqliteExecutorError::ObserverCancelled => {
             PersistenceError::Internal
         }

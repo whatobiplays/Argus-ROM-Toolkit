@@ -80,6 +80,22 @@ Future<void> updateAppearanceSettings({
   required UpdateAppearanceSettingsRequestDto request,
 }) => RustLib.instance.api.crateUpdateAppearanceSettings(request: request);
 
+/// Reads the ObserverV1 preference only from the caller's expected runtime.
+Future<bool> getObserverDiagnosticsEnabled({
+  required String expectedRuntimeInstanceId,
+}) => RustLib.instance.api.crateGetObserverDiagnosticsEnabled(
+  expectedRuntimeInstanceId: expectedRuntimeInstanceId,
+);
+
+/// Saves the ObserverV1 preference only while the expected runtime is current.
+Future<void> updateObserverDiagnosticsEnabled({
+  required String expectedRuntimeInstanceId,
+  required bool enabled,
+}) => RustLib.instance.api.crateUpdateObserverDiagnosticsEnabled(
+  expectedRuntimeInstanceId: expectedRuntimeInstanceId,
+  enabled: enabled,
+);
+
 /// Reads the query-authoritative Library onboarding projection.
 Future<LibraryOnboardingStateDto> getLibraryOnboardingState() =>
     RustLib.instance.api.crateGetLibraryOnboardingState();

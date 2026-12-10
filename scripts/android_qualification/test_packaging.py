@@ -10,13 +10,17 @@ from __future__ import annotations
 import argparse
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 import warnings
@@ -56,6 +60,93 @@ def _qualification_shell_environment(
     )
     environment["ANDROID_NDK_HOME"] = str(root / "ndk")
     return scripts / "build_android_qualification.sh", environment
+
+
+def _release_shell_environment(
+    root: Path,
+) -> tuple[Path, dict[str, str], Path]:
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True)
+    for name in (
+        "build_android_release.sh",
+        "android_sdk_common.sh",
+        "check_android_package.sh",
+    ):
+        shutil.copy2(ROOT / "scripts" / name, scripts / name)
+    qualification_scripts = scripts / "android_qualification"
+    qualification_scripts.mkdir()
+    shutil.copy2(
+        ROOT / "scripts/android_qualification/packaging.py",
+        qualification_scripts / "packaging.py",
+    )
+    (scripts / "__init__.py").write_text("", encoding="utf-8")
+    (qualification_scripts / "__init__.py").write_text("", encoding="utf-8")
+    flutter = root / "flutter"
+    flutter.mkdir()
+    shutil.copy2(ROOT / "flutter/pubspec.yaml", flutter / "pubspec.yaml")
+    version_name, version_code = packaging.read_pubspec_version(ROOT)
+    bin_directory = root / "bin"
+    bin_directory.mkdir()
+    fvm = bin_directory / "fvm"
+    fvm.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fvm.chmod(0o755)
+    verifier_arguments = root / "verifier-arguments.txt"
+    source_state_log = root / ".source-state.log"
+    python = bin_directory / "python3"
+    python.write_text(
+        "#!/bin/sh\n"
+        'if [ "$3" = "source-state" ]; then\n'
+        '  printf "source-state\\n" >> "$ARGUS_TEST_SOURCE_STATE_LOG"\n'
+        '  exec "$ARGUS_TEST_REAL_PYTHON" "$@"\n'
+        "fi\n"
+        'printf "%s\\n" "$@" > "$ARGUS_TEST_VERIFIER_ARGUMENTS"\n',
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    aapt2 = bin_directory / "aapt2"
+    aapt2.write_text(
+        "#!/bin/sh\n"
+        'apk="$3"\n'
+        'case "$apk" in\n'
+        '  */outputs/flutter-apk/app-release.apk) package="com.argusromtoolkit.argus.observermeasurement" ;;\n'
+        '  *) package="com.argusromtoolkit.argus" ;;\n'
+        "esac\n"
+        'printf "package: name=\\047%s\\047 versionCode=\\047%s\\047 versionName=\\047%s\\047\\n" "$package" "'
+        + str(version_code)
+        + '" "'
+        + version_name
+        + '"\n'
+        "printf \"minSdkVersion:'30'\\n\"\n",
+        encoding="utf-8",
+    )
+    aapt2.chmod(0o755)
+    apksigner = bin_directory / "apksigner"
+    apksigner.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    apksigner.chmod(0o755)
+    keystore = root / "placeholder-not-a-key"
+    keystore.write_bytes(b"synthetic placeholder")
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "PATH": f"{bin_directory}{os.pathsep}{environment.get('PATH', '')}",
+            "ARGUS_RELEASE_KEYSTORE": str(keystore),
+            "ARGUS_RELEASE_STORE_PASSWORD": "synthetic-store-value",
+            "ARGUS_RELEASE_KEY_ALIAS": "synthetic-alias",
+            "ARGUS_RELEASE_KEY_PASSWORD": "synthetic-key-value",
+            "ARGUS_RELEASE_CERTIFICATE_SHA256": "a" * 64,
+            "ARGUS_TEST_VERIFIER_ARGUMENTS": str(verifier_arguments),
+            "ARGUS_TEST_REAL_PYTHON": sys.executable,
+            "ARGUS_TEST_SOURCE_STATE_LOG": str(source_state_log),
+        }
+    )
+    (root / ".gitignore").write_text(
+        ".source-state.log\nflutter/build/\n",
+        encoding="utf-8",
+    )
+    _git(root, "init", "--quiet")
+    _git(root, "add", "--all")
+    _git(root, "commit", "--quiet", "-m", "Release build fixture")
+    return scripts / "build_android_release.sh", environment, verifier_arguments
 REVISION = "a" * 40
 OTHER_REVISION = "b" * 40
 FINGERPRINT = "c" * 64
@@ -92,6 +183,37 @@ def _elf(machine: int = packaging.ELF_MACHINE_AARCH64) -> packaging.ElfInfo:
     )
 
 
+def _dex_with_class(descriptor: str) -> bytes:
+    encoded_descriptor = descriptor.encode("ascii")
+    string_ids_offset = 112
+    type_ids_offset = string_ids_offset + 4
+    class_defs_offset = type_ids_offset + 4
+    string_data_offset = class_defs_offset + 32
+    data = bytearray(string_data_offset + 1 + len(encoded_descriptor) + 1)
+    data[:8] = b"dex\n039\0"
+
+    def write_u32(offset: int, value: int) -> None:
+        data[offset : offset + 4] = value.to_bytes(4, "little")
+
+    write_u32(32, len(data))
+    write_u32(36, 112)
+    write_u32(40, 0x12345678)
+    write_u32(56, 1)
+    write_u32(60, string_ids_offset)
+    write_u32(64, 1)
+    write_u32(68, type_ids_offset)
+    write_u32(96, 1)
+    write_u32(100, class_defs_offset)
+    write_u32(104, len(data) - string_data_offset)
+    write_u32(108, string_data_offset)
+    write_u32(string_ids_offset, string_data_offset)
+    write_u32(type_ids_offset, 0)
+    write_u32(class_defs_offset, 0)
+    data[string_data_offset] = len(encoded_descriptor)
+    data[string_data_offset + 1 : -1] = encoded_descriptor
+    return bytes(data)
+
+
 def _elf_with_sections(names: tuple[str, ...]) -> bytes:
     """Build a minimal ELF64 little-endian object with named sections."""
 
@@ -125,6 +247,107 @@ def _elf_with_sections(names: tuple[str, ...]) -> bytes:
     data += header(shstr_name, 64, len(string_table))
     for name in names:
         data += header(name_offsets[name], 0, 0)
+    return bytes(data)
+
+
+def _elf_with_dynamic_symbols(
+    symbols: tuple[tuple[str, int, int, int], ...],
+) -> bytes:
+    """Build a small ELF64 shared object with selected dynamic symbols."""
+
+    dynamic_strings = bytearray(b"\0")
+    dynamic_symbols = bytearray(24)
+    for name, binding, visibility, section_index in symbols:
+        name_offset = len(dynamic_strings)
+        dynamic_strings += name.encode("ascii") + b"\0"
+        symbol = bytearray(24)
+        symbol[0:4] = name_offset.to_bytes(4, "little")
+        symbol[4] = (binding << 4) | 2
+        symbol[5] = visibility
+        symbol[6:8] = section_index.to_bytes(2, "little")
+        symbol[8:16] = (0x1000).to_bytes(8, "little")
+        symbol[16:24] = (4).to_bytes(8, "little")
+        dynamic_symbols += symbol
+
+    section_names = bytearray(b"\0.dynstr\0.dynsym\0.shstrtab\0")
+    name_offsets = {
+        name: section_names.index(name.encode("ascii"))
+        for name in (".dynstr", ".dynsym", ".shstrtab")
+    }
+
+    def align(value: int) -> int:
+        return (value + 7) & ~7
+
+    dynamic_strings_offset = 64
+    dynamic_symbols_offset = align(dynamic_strings_offset + len(dynamic_strings))
+    section_names_offset = dynamic_symbols_offset + len(dynamic_symbols)
+    section_table_offset = align(section_names_offset + len(section_names))
+    data = bytearray(section_table_offset + 4 * 64)
+    data[0:7] = b"\x7fELF" + bytes((2, 1, 1))
+    data[16:18] = (packaging.ELF_TYPE_SHARED).to_bytes(2, "little")
+    data[18:20] = (packaging.ELF_MACHINE_AARCH64).to_bytes(2, "little")
+    data[20:24] = (1).to_bytes(4, "little")
+    data[40:48] = section_table_offset.to_bytes(8, "little")
+    data[52:54] = (64).to_bytes(2, "little")
+    data[58:60] = (64).to_bytes(2, "little")
+    data[60:62] = (4).to_bytes(2, "little")
+    data[62:64] = (3).to_bytes(2, "little")
+    data[dynamic_strings_offset : dynamic_strings_offset + len(dynamic_strings)] = (
+        dynamic_strings
+    )
+    data[dynamic_symbols_offset : dynamic_symbols_offset + len(dynamic_symbols)] = (
+        dynamic_symbols
+    )
+    data[section_names_offset : section_names_offset + len(section_names)] = (
+        section_names
+    )
+
+    def section_header(
+        name_offset: int,
+        section_type: int,
+        offset: int,
+        size: int,
+        link: int,
+        info: int,
+        alignment: int,
+        entry_size: int,
+    ) -> bytes:
+        fields = (
+            name_offset,
+            section_type,
+            0,
+            0,
+            offset,
+            size,
+            link,
+            info,
+            alignment,
+            entry_size,
+        )
+        widths = (4, 4, 8, 8, 8, 8, 4, 4, 8, 8)
+        return b"".join(
+            value.to_bytes(width, "little")
+            for value, width in zip(fields, widths)
+        )
+
+    headers = (
+        bytes(64),
+        section_header(
+            name_offsets[".dynstr"], 3, dynamic_strings_offset,
+            len(dynamic_strings), 0, 0, 1, 0,
+        ),
+        section_header(
+            name_offsets[".dynsym"], 11, dynamic_symbols_offset,
+            len(dynamic_symbols), 1, 1, 8, 24,
+        ),
+        section_header(
+            name_offsets[".shstrtab"], 3, section_names_offset,
+            len(section_names), 0, 0, 1, 0,
+        ),
+    )
+    for index, header in enumerate(headers):
+        start = section_table_offset + index * 64
+        data[start : start + 64] = header
     return bytes(data)
 
 
@@ -382,6 +605,69 @@ def _valid_facts(
     )
 
 
+def _with_observer_measurement_jni_symbol(
+    facts: packaging.ApkFacts,
+) -> packaging.ApkFacts:
+    native_libraries = dict(facts.native_libraries)
+    library = native_libraries[packaging.BRIDGE_LIBRARY]
+    library_fields = vars(library).copy()
+    library_fields["observer_measurement_jni_symbols"] = (
+        "Java_com_argusromtoolkit_argus_ObserverMeasurementNative_nativeRun",
+    )
+    native_libraries[packaging.BRIDGE_LIBRARY] = SimpleNamespace(**library_fields)
+    return replace(facts, native_libraries=native_libraries)
+
+
+def _valid_release_expected() -> packaging.ExpectedArtifact:
+    version_name, version_code = packaging.read_pubspec_version(ROOT)
+    return packaging.ExpectedArtifact(
+        application_id=packaging.ORDINARY_APPLICATION_ID,
+        version_code=version_code,
+        version_name=version_name,
+        signer_sha256=SIGNER_SHA256,
+    )
+
+
+def _valid_release_output_metadata() -> dict[str, object]:
+    expected = _valid_release_expected()
+    return {
+        "version": 3,
+        "artifactType": {"type": "APK", "kind": "Directory"},
+        "applicationId": expected.application_id,
+        "variantName": "release",
+        "elements": [
+            {
+                "type": "SINGLE",
+                "filters": [],
+                "attributes": [],
+                "versionCode": expected.version_code,
+                "versionName": expected.version_name,
+                "outputFile": "app-release.apk",
+            }
+        ],
+    }
+
+
+def _valid_release_facts(
+    source: packaging.SourceState | None = None,
+) -> packaging.ApkFacts:
+    facts = _valid_facts(source)
+    return replace(
+        facts,
+        path=Path("flutter/build/app/outputs/apk/release/app-release.apk"),
+        entries=tuple(
+            entry
+            for entry in facts.entries
+            if entry != "assets/qualification-build.json"
+        ),
+        badging=replace(
+            facts.badging,
+            package_id=packaging.ORDINARY_APPLICATION_ID,
+        ),
+        build_record={},
+    )
+
+
 def _valid_comparison(facts: packaging.ApkFacts) -> packaging.ComparisonFacts:
     return packaging.ComparisonFacts(
         path=Path("flutter/build/app/outputs/flutter-apk/app-release.apk"),
@@ -428,6 +714,32 @@ class ArtifactValidationTests(unittest.TestCase):
                 ROOT,
             ),
             [],
+        )
+
+    def test_rejects_observer_measurement_dex_class(self) -> None:
+        facts = replace(
+            _valid_facts(),
+            dex_classes=(
+                "Lcom/argusromtoolkit/argus/ObserverMeasurementNative;",
+            ),
+        )
+
+        self.assertRejected(facts, "prohibited measurement class")
+
+    def test_rejects_observer_measurement_asset(self) -> None:
+        asset = "assets/observer-measurement-native-build.json"
+        facts = replace(
+            _valid_facts(),
+            entries=(*_valid_facts().entries, asset),
+            measurement_assets=(asset,),
+        )
+
+        self.assertRejected(facts, "prohibited measurement asset or record")
+
+    def test_rejects_observer_measurement_jni_symbol(self) -> None:
+        self.assertRejected(
+            _with_observer_measurement_jni_symbol(_valid_facts()),
+            "ObserverMeasurementNative JNI symbol",
         )
 
     def test_omitted_debuggable_attribute_is_effectively_false(self) -> None:
@@ -881,6 +1193,683 @@ class ArtifactValidationTests(unittest.TestCase):
         self.assertIn("pre-build snapshot", "\n".join(errors))
 
 
+class ApkInspectionTests(unittest.TestCase):
+    def test_qualification_inspection_collects_measurement_dex_and_assets(self) -> None:
+        measurement_class = (
+            "Lcom/argusromtoolkit/argus/ObserverMeasurementNative;"
+        )
+        named_asset = "assets/observer-measurement-native-build.json"
+        disguised_record = "assets/build-info.json"
+        success = subprocess.CompletedProcess([], 0, "", "")
+        manifest = _valid_manifest()
+        providers = list(manifest.providers)
+        file_provider_index = next(
+            index
+            for index, provider in enumerate(providers)
+            if provider.name == packaging.EXPECTED_FILE_PROVIDER
+        )
+        providers[file_provider_index] = replace(
+            providers[file_provider_index],
+            meta_data_resources=(
+                ("android.support.FILE_PROVIDER_PATHS", "@0x7f010000"),
+            ),
+        )
+        manifest = replace(manifest, providers=tuple(providers))
+
+        with tempfile.TemporaryDirectory() as directory:
+            apk = Path(directory) / "qualification.apk"
+            with zipfile.ZipFile(apk, "w") as archive:
+                archive.writestr("classes.dex", _dex_with_class(measurement_class))
+                archive.writestr(named_asset, b"{}")
+                archive.writestr(
+                    disguised_record,
+                    b'{"observerMeasurement":{"schema_version":1}}',
+                )
+                archive.writestr(
+                    "assets/qualification-build.json", b'{"schema_version":1}'
+                )
+
+            with (
+                mock.patch.object(packaging, "_run_tool", return_value=success),
+                mock.patch.object(
+                    packaging, "parse_badging", return_value=_valid_facts().badging
+                ),
+                mock.patch.object(packaging, "parse_xmltree", return_value=object()),
+                mock.patch.object(packaging, "manifest_facts", return_value=manifest),
+                mock.patch.object(
+                    packaging,
+                    "parse_apksigner_output",
+                    return_value=_valid_facts().signatures,
+                ),
+                mock.patch.object(
+                    packaging,
+                    "_resolve_resource_file",
+                    return_value=("xml/argus_file_paths", "file_paths.xml"),
+                ),
+                mock.patch.object(
+                    packaging,
+                    "_provider_paths",
+                    return_value=(("files-path", "diagnostics", "argus/diagnostics/"),),
+                ),
+            ):
+                facts = packaging.inspect_apk(
+                    apk,
+                    {
+                        "aapt2": Path("aapt2"),
+                        "apksigner": Path("apksigner"),
+                        "zipalign": Path("zipalign"),
+                    },
+                )
+
+        self.assertEqual(facts.dex_classes, (measurement_class,))
+        self.assertEqual(
+            set(facts.measurement_assets), {named_asset, disguised_record}
+        )
+
+
+class ReleaseArtifactValidationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.source = _valid_source()
+        self.facts = _valid_release_facts(self.source)
+        self.native = _valid_native(self.source)
+        self.expected = _valid_release_expected()
+        self.output_metadata = _valid_release_output_metadata()
+
+    def validate(
+        self,
+        *,
+        facts: packaging.ApkFacts | None = None,
+        native: packaging.NativeMetadata | None = None,
+        expected: packaging.ExpectedArtifact | None = None,
+        output_metadata: dict[str, object] | None = None,
+        current_source: packaging.SourceState | None = None,
+    ) -> list[str]:
+        return packaging.validate_release_artifact(
+            facts or self.facts,
+            expected or self.expected,
+            native or self.native,
+            ROOT,
+            output_metadata or self.output_metadata,
+            current_source or self.source,
+        )
+
+    def test_accepts_production_release_identity_and_gradle_output(self) -> None:
+        self.assertEqual(self.validate(), [])
+
+    def test_rejects_observer_measurement_manifest_component(self) -> None:
+        component = _component(
+            "activity",
+            "com.argusromtoolkit.argus.ObserverMeasurementActivity",
+            exported=False,
+        )
+        facts = replace(
+            self.facts,
+            manifest=replace(
+                self.facts.manifest,
+                activities=(*self.facts.manifest.activities, component),
+            ),
+        )
+
+        errors = self.validate(facts=facts)
+
+        self.assertTrue(
+            any("prohibited measurement component" in error for error in errors),
+            msg=errors,
+        )
+
+    def test_rejects_observer_measurement_dex_class(self) -> None:
+        descriptor = (
+            "Lcom/argusromtoolkit/observermeasurement/ObserverResourceBenchmark;"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            apk = Path(directory) / "measurement.apk"
+            with zipfile.ZipFile(apk, "w") as archive:
+                archive.writestr("classes.dex", _dex_with_class(descriptor))
+            classes = packaging._dex_class_descriptors(apk, ("classes.dex",))
+
+        errors = self.validate(facts=replace(self.facts, dex_classes=classes))
+
+        self.assertTrue(
+            any("prohibited measurement class" in error for error in errors),
+            msg=errors,
+        )
+
+    def test_rejects_measurement_assets_and_embedded_records(self) -> None:
+        named_asset = "assets/observer-measurement-native-build.json"
+        disguised_record = "assets/build-info.json"
+        with tempfile.TemporaryDirectory() as directory:
+            apk = Path(directory) / "measurement.apk"
+            with zipfile.ZipFile(apk, "w") as archive:
+                archive.writestr(named_asset, b"{}")
+                archive.writestr(
+                    disguised_record,
+                    b'{"observerMeasurement":{"schema_version":1}}',
+                )
+            measurement_assets = packaging._release_measurement_assets(
+                apk,
+                (named_asset, disguised_record),
+            )
+
+        facts = replace(
+            self.facts,
+            entries=(*self.facts.entries, named_asset, disguised_record),
+            measurement_assets=measurement_assets,
+        )
+        errors = self.validate(facts=facts)
+
+        self.assertTrue(
+            any("prohibited measurement asset or record" in error for error in errors),
+            msg=errors,
+        )
+
+    def test_rejects_observer_measurement_jni_symbol(self) -> None:
+        errors = self.validate(
+            facts=_with_observer_measurement_jni_symbol(self.facts)
+        )
+
+        self.assertTrue(
+            any("ObserverMeasurementNative JNI symbol" in error for error in errors),
+            msg=errors,
+        )
+
+    def test_rejects_embedded_qualification_build_record(self) -> None:
+        facts = replace(
+            self.facts,
+            entries=(*self.facts.entries, "assets/qualification-build.json"),
+            build_record={"schema_version": 1},
+        )
+
+        errors = self.validate(facts=facts)
+
+        self.assertTrue(
+            any("qualification build record" in error for error in errors),
+            msg=errors,
+        )
+
+    def test_release_admission_requires_exact_current_source_binding(self) -> None:
+        changed_source_states = (
+            replace(self.source, revision=OTHER_REVISION),
+            replace(self.source, dirty=True),
+            replace(self.source, fingerprint="f" * 64),
+        )
+        expected_errors = (
+            "source revision does not match current source",
+            "source dirty state does not match current source",
+            "source fingerprint does not match current source",
+        )
+        for current_source, expected_error in zip(
+            changed_source_states,
+            expected_errors,
+            strict=True,
+        ):
+            with self.subTest(expected_error=expected_error):
+                self.assertIn(
+                    expected_error,
+                    "\n".join(self.validate(current_source=current_source)),
+                )
+
+    def test_release_admission_accepts_a_matching_dirty_source_state(self) -> None:
+        dirty_source = replace(self.source, dirty=True, fingerprint="d" * 64)
+        matching_native = replace(
+            self.native,
+            source_dirty=True,
+            source_fingerprint=dirty_source.fingerprint,
+        )
+        self.assertEqual(
+            self.validate(native=matching_native, current_source=dirty_source),
+            [],
+        )
+
+    def test_rejects_flutter_profile_payload_for_release_admission(self) -> None:
+        profile_payload = replace(
+            self.facts,
+            flutter_release=replace(
+                self.facts.flutter_release,
+                vmservice_snapshot_present=True,
+            ),
+        )
+
+        self.assertFalse(profile_payload.flutter_release.release_payload)
+        errors = self.validate(facts=profile_payload)
+        self.assertIn(
+            "APK does not contain a Flutter Release AOT payload",
+            "\n".join(errors),
+        )
+
+    def test_rejects_measurement_package_and_variant_metadata(self) -> None:
+        measurement = replace(
+            self.facts,
+            badging=replace(
+                self.facts.badging,
+                package_id=packaging.ORDINARY_APPLICATION_ID
+                + ".observermeasurement",
+            ),
+        )
+        self.assertIn(
+            "application ID mismatch",
+            "\n".join(self.validate(facts=measurement)),
+        )
+        wrong_variant = dict(self.output_metadata, variantName="observerMeasurement")
+        self.assertIn(
+            "Gradle output is not the Release variant",
+            "\n".join(self.validate(output_metadata=wrong_variant)),
+        )
+
+    def test_rejects_non_release_gradle_application_identity_and_output_name(self) -> None:
+        wrong_application = dict(
+            self.output_metadata,
+            applicationId=packaging.ORDINARY_APPLICATION_ID + ".qualification",
+        )
+        self.assertIn(
+            "Gradle output application ID mismatch",
+            "\n".join(self.validate(output_metadata=wrong_application)),
+        )
+        element = self.output_metadata["elements"][0]
+        wrong_name = {
+            **self.output_metadata,
+            "elements": [{**element, "outputFile": "app-observerMeasurement.apk"}],
+        }
+        self.assertIn(
+            "Gradle output APK name mismatch",
+            "\n".join(self.validate(output_metadata=wrong_name)),
+        )
+
+    def test_rejects_mismatched_embedded_gradle_metadata(self) -> None:
+        bad_facts = replace(
+            self.facts,
+            apk_metadata={
+                **self.facts.apk_metadata,
+                "androidGradlePluginVersion": "0.0",
+            },
+        )
+        self.assertIn(
+            "APK build metadata Android Gradle Plugin version mismatch",
+            "\n".join(self.validate(facts=bad_facts)),
+        )
+
+    def test_rejects_filtered_or_non_single_gradle_outputs(self) -> None:
+        element = self.output_metadata["elements"][0]
+        filtered = {
+            **self.output_metadata,
+            "elements": [{**element, "filters": [{"filterType": "ABI", "value": "x86"}]}],
+        }
+        self.assertIn(
+            "Gradle Release output has APK filters",
+            "\n".join(self.validate(output_metadata=filtered)),
+        )
+        split = {
+            **self.output_metadata,
+            "elements": [{**element, "type": "SPLIT"}],
+        }
+        self.assertIn(
+            "Gradle Release output is not a single APK",
+            "\n".join(self.validate(output_metadata=split)),
+        )
+
+    def test_rejects_measurement_cargo_feature_record_and_command(self) -> None:
+        recorded_feature = replace(self.native, features="observer-measurement")
+        self.assertIn(
+            "production-default Cargo features",
+            "\n".join(self.validate(native=recorded_feature)),
+        )
+        hidden_feature = replace(
+            self.native,
+            command=(*self.native.command, "--features", "observer-measurement"),
+        )
+        self.assertIn(
+            "Cargo command selected non-default features",
+            "\n".join(self.validate(native=hidden_feature)),
+        )
+
+    def test_rejects_native_library_hash_mismatch(self) -> None:
+        libraries = dict(self.native.libraries)
+        libraries[packaging.BRIDGE_LIBRARY] = packaging.DeclaredLibrary(
+            "0" * 64,
+            libraries[packaging.BRIDGE_LIBRARY].size_bytes,
+        )
+        self.assertIn(
+            "native library hash mismatch",
+            "\n".join(self.validate(native=replace(self.native, libraries=libraries))),
+        )
+
+    def test_requires_a_matching_independent_signer_reference(self) -> None:
+        missing = replace(self.expected, signer_sha256="")
+        self.assertIn(
+            "independent Release signer SHA-256 reference is invalid",
+            "\n".join(self.validate(expected=missing)),
+        )
+        wrong = replace(self.expected, signer_sha256="0" * 64)
+        self.assertIn(
+            "APK signer certificate fingerprint mismatch",
+            "\n".join(self.validate(expected=wrong)),
+        )
+
+
+class ReleaseBuildRecordTests(unittest.TestCase):
+    def test_release_record_binds_apk_and_both_metadata_sidecars(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            apk = root / "app-release.apk"
+            native_metadata = root / "native-build.json"
+            gradle_metadata = root / "output-metadata.json"
+            payloads = {
+                apk: b"validated release APK",
+                native_metadata: b"validated native metadata",
+                gradle_metadata: b"validated Gradle metadata",
+            }
+            for path, content in payloads.items():
+                path.write_bytes(content)
+
+            record = packaging.release_build_record(
+                apk=apk,
+                native_metadata=native_metadata,
+                gradle_output_metadata=gradle_metadata,
+                source=_valid_source(dirty=True),
+                root=root,
+            )
+
+        artifacts = record["artifacts"]
+        for name, path in (
+            ("apk", apk),
+            ("native_metadata", native_metadata),
+            ("gradle_output_metadata", gradle_metadata),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    artifacts[name]["sha256"],
+                    hashlib.sha256(payloads[path]).hexdigest(),
+                )
+                self.assertEqual(artifacts[name]["size_bytes"], len(payloads[path]))
+                self.assertEqual(artifacts[name]["path"], path.name)
+
+
+class ReleaseVerifierCommandTests(unittest.TestCase):
+    def test_release_command_uses_no_keytool_and_allows_no_qualification_record(self) -> None:
+        source = _valid_source()
+        facts = _valid_release_facts(source)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            native_metadata = root / "native-build.json"
+            native_metadata.write_text(
+                json.dumps(_valid_native_json(source)),
+                encoding="utf-8",
+            )
+            gradle_metadata = root / "output-metadata.json"
+            gradle_metadata.write_text(
+                json.dumps(_valid_release_output_metadata()),
+                encoding="utf-8",
+            )
+            arguments = argparse.Namespace(
+                root=str(ROOT),
+                apk=str(root / "app-release.apk"),
+                native_metadata=str(native_metadata),
+                gradle_output_metadata=str(gradle_metadata),
+                expected_signer_sha256=SIGNER_SHA256,
+                aapt2=None,
+                apksigner=None,
+                zipalign=None,
+            )
+            tools = {
+                "aapt2": Path("/usr/bin/true"),
+                "apksigner": Path("/usr/bin/true"),
+                "zipalign": Path("/usr/bin/true"),
+            }
+            with (
+                mock.patch.object(
+                    packaging,
+                    "resolve_tools",
+                    side_effect=lambda parsed, *, include_keytool: (
+                        self.assertFalse(include_keytool) or tools
+                    ),
+                ) as resolve,
+                mock.patch.object(packaging, "inspect_apk", return_value=facts) as inspect,
+                mock.patch.object(
+                    packaging,
+                    "compute_source_state",
+                    return_value=source,
+                ) as source_state,
+                redirect_stdout(io.StringIO()) as stdout,
+            ):
+                status = packaging.command_verify_release(arguments)
+
+            self.assertEqual(status, packaging.EXIT_VALIDATED)
+            self.assertIn("ARTIFACT_VALIDATED", stdout.getvalue())
+            resolve.assert_called_once_with(arguments, include_keytool=False)
+            inspect.assert_called_once_with(
+                Path(arguments.apk).resolve(),
+                tools,
+                require_qualification_record=False,
+            )
+            source_state.assert_called_once_with(ROOT.resolve())
+
+    def test_release_command_writes_hash_record_after_successful_validation(self) -> None:
+        source = _valid_source()
+        apk_bytes = b"validated release APK"
+        facts = replace(
+            _valid_release_facts(source),
+            sha256=hashlib.sha256(apk_bytes).hexdigest(),
+            size_bytes=len(apk_bytes),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            apk = root / "app-release.apk"
+            apk.write_bytes(apk_bytes)
+            native_metadata = root / "native-build.json"
+            native_bytes = json.dumps(_valid_native_json(source)).encode()
+            native_metadata.write_bytes(native_bytes)
+            gradle_metadata = root / "output-metadata.json"
+            gradle_bytes = json.dumps(_valid_release_output_metadata()).encode()
+            gradle_metadata.write_bytes(gradle_bytes)
+            release_record = root / "release-build.json"
+            arguments = argparse.Namespace(
+                root=str(ROOT),
+                apk=str(apk),
+                native_metadata=str(native_metadata),
+                gradle_output_metadata=str(gradle_metadata),
+                expected_signer_sha256=SIGNER_SHA256,
+                release_record=str(release_record),
+                aapt2=None,
+                apksigner=None,
+                zipalign=None,
+            )
+            tools = {
+                "aapt2": Path("/usr/bin/true"),
+                "apksigner": Path("/usr/bin/true"),
+                "zipalign": Path("/usr/bin/true"),
+            }
+            with (
+                mock.patch.object(packaging, "resolve_tools", return_value=tools),
+                mock.patch.object(packaging, "inspect_apk", return_value=facts),
+                mock.patch.object(packaging, "compute_source_state", return_value=source),
+                redirect_stdout(io.StringIO()),
+            ):
+                status = packaging.command_verify_release(arguments)
+
+            self.assertEqual(status, packaging.EXIT_VALIDATED)
+            record = json.loads(release_record.read_text(encoding="utf-8"))
+            self.assertEqual(
+                record["artifacts"]["apk"]["sha256"],
+                hashlib.sha256(apk_bytes).hexdigest(),
+            )
+            self.assertEqual(
+                record["artifacts"]["native_metadata"]["sha256"],
+                hashlib.sha256(native_bytes).hexdigest(),
+            )
+            self.assertEqual(
+                record["artifacts"]["gradle_output_metadata"]["sha256"],
+                hashlib.sha256(gradle_bytes).hexdigest(),
+            )
+
+    def test_release_command_rejects_sidecar_changed_during_validation(self) -> None:
+        source = _valid_source()
+        apk_bytes = b"validated release APK"
+        facts = replace(
+            _valid_release_facts(source),
+            sha256=hashlib.sha256(apk_bytes).hexdigest(),
+            size_bytes=len(apk_bytes),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            apk = root / "app-release.apk"
+            apk.write_bytes(apk_bytes)
+            native_metadata = root / "native-build.json"
+            native_metadata.write_text(
+                json.dumps(_valid_native_json(source)),
+                encoding="utf-8",
+            )
+            gradle_metadata = root / "output-metadata.json"
+            gradle_metadata.write_text(
+                json.dumps(_valid_release_output_metadata()),
+                encoding="utf-8",
+            )
+            release_record = root / "release-build.json"
+            arguments = argparse.Namespace(
+                root=str(ROOT),
+                apk=str(apk),
+                native_metadata=str(native_metadata),
+                gradle_output_metadata=str(gradle_metadata),
+                expected_signer_sha256=SIGNER_SHA256,
+                release_record=str(release_record),
+                aapt2=None,
+                apksigner=None,
+                zipalign=None,
+            )
+            tools = {
+                "aapt2": Path("/usr/bin/true"),
+                "apksigner": Path("/usr/bin/true"),
+                "zipalign": Path("/usr/bin/true"),
+            }
+
+            def change_sidecar_after_validation(*args: object) -> list[str]:
+                gradle_metadata.write_bytes(b"changed after validation")
+                return []
+
+            with (
+                mock.patch.object(packaging, "resolve_tools", return_value=tools),
+                mock.patch.object(packaging, "inspect_apk", return_value=facts),
+                mock.patch.object(packaging, "compute_source_state", return_value=source),
+                mock.patch.object(
+                    packaging,
+                    "validate_release_artifact",
+                    side_effect=change_sidecar_after_validation,
+                ),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()) as stderr,
+            ):
+                status = packaging.command_verify_release(arguments)
+
+            self.assertEqual(status, packaging.EXIT_INVALID_ARTIFACT)
+            self.assertIn("changed during inspection", stderr.getvalue())
+            self.assertFalse(release_record.exists())
+
+    def test_release_command_rejects_native_metadata_for_changed_current_source(self) -> None:
+        artifact_source = _valid_source()
+        current_source = replace(
+            artifact_source,
+            dirty=True,
+            fingerprint="f" * 64,
+        )
+        facts = _valid_release_facts(artifact_source)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            native_metadata = root / "native-build.json"
+            original_native_bytes = json.dumps(
+                _valid_native_json(artifact_source),
+                sort_keys=True,
+            ).encode()
+            native_metadata.write_bytes(original_native_bytes)
+            gradle_metadata = root / "output-metadata.json"
+            gradle_metadata.write_text(
+                json.dumps(_valid_release_output_metadata()),
+                encoding="utf-8",
+            )
+            arguments = argparse.Namespace(
+                root=str(ROOT),
+                apk=str(root / "app-release.apk"),
+                native_metadata=str(native_metadata),
+                gradle_output_metadata=str(gradle_metadata),
+                expected_signer_sha256=SIGNER_SHA256,
+                aapt2=None,
+                apksigner=None,
+                zipalign=None,
+            )
+            tools = {
+                "aapt2": Path("/usr/bin/true"),
+                "apksigner": Path("/usr/bin/true"),
+                "zipalign": Path("/usr/bin/true"),
+            }
+            with (
+                mock.patch.object(
+                    packaging,
+                    "resolve_tools",
+                    return_value=tools,
+                ),
+                mock.patch.object(packaging, "inspect_apk", return_value=facts),
+                mock.patch.object(
+                    packaging,
+                    "compute_source_state",
+                    return_value=current_source,
+                ) as compute_source_state,
+                redirect_stdout(io.StringIO()) as stdout,
+                redirect_stderr(io.StringIO()) as stderr,
+            ):
+                status = packaging.command_verify_release(arguments)
+
+            self.assertEqual(status, packaging.EXIT_INVALID_ARTIFACT)
+            self.assertNotIn("ARTIFACT_VALIDATED", stdout.getvalue())
+            self.assertIn("source", stderr.getvalue().lower())
+            compute_source_state.assert_called_once_with(ROOT.resolve())
+            self.assertEqual(native_metadata.read_bytes(), original_native_bytes)
+
+    def test_release_command_fails_closed_when_source_state_cannot_be_computed(self) -> None:
+        source = _valid_source()
+        facts = _valid_release_facts(source)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            native_metadata = root / "native-build.json"
+            native_metadata.write_text(
+                json.dumps(_valid_native_json(source)),
+                encoding="utf-8",
+            )
+            gradle_metadata = root / "output-metadata.json"
+            gradle_metadata.write_text(
+                json.dumps(_valid_release_output_metadata()),
+                encoding="utf-8",
+            )
+            arguments = argparse.Namespace(
+                root=str(ROOT),
+                apk=str(root / "app-release.apk"),
+                native_metadata=str(native_metadata),
+                gradle_output_metadata=str(gradle_metadata),
+                expected_signer_sha256=SIGNER_SHA256,
+                aapt2=None,
+                apksigner=None,
+                zipalign=None,
+            )
+            tools = {
+                "aapt2": Path("/usr/bin/true"),
+                "apksigner": Path("/usr/bin/true"),
+                "zipalign": Path("/usr/bin/true"),
+            }
+            with (
+                mock.patch.object(packaging, "resolve_tools", return_value=tools),
+                mock.patch.object(packaging, "inspect_apk", return_value=facts) as inspect,
+                mock.patch.object(
+                    packaging,
+                    "compute_source_state",
+                    side_effect=packaging.VerificationError("source state unavailable"),
+                ),
+                redirect_stdout(io.StringIO()) as stdout,
+                redirect_stderr(io.StringIO()) as stderr,
+            ):
+                status = packaging.command_verify_release(arguments)
+
+            self.assertEqual(status, packaging.EXIT_INVALID_ARTIFACT)
+            self.assertNotIn("ARTIFACT_VALIDATED", stdout.getvalue())
+            self.assertIn("source state unavailable", stderr.getvalue())
+            inspect.assert_not_called()
+
+
 class SourceEligibilityTests(unittest.TestCase):
     def test_clean_source_is_eligible_final_artifact(self) -> None:
         facts = _valid_facts()
@@ -983,6 +1972,43 @@ class SourceEligibilityTests(unittest.TestCase):
             self.assertNotEqual(with_mode_change.fingerprint, with_untracked.fingerprint)
             self.assertEqual(with_mode_change.changed_path_count, 2)
 
+    def test_source_fingerprint_excludes_checkpoint_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _git(root, "init", "--quiet")
+            tracked = root / "tracked.txt"
+            tracked.write_text("first\n", encoding="utf-8")
+            _git(root, "add", "tracked.txt")
+            _git(root, "commit", "--quiet", "-m", "initial")
+
+            clean = packaging.compute_source_state(root)
+            evidence = (
+                root
+                / "docs/qualification/packaging-regression-evidence"
+                / "validation/report.txt"
+            )
+            evidence.parent.mkdir(parents=True)
+            evidence.write_text("review record\n", encoding="utf-8")
+            with_evidence = packaging.compute_source_state(root)
+            self.assertEqual(with_evidence.fingerprint, clean.fingerprint)
+            self.assertEqual(with_evidence.changed_path_count, 0)
+            self.assertFalse(with_evidence.dirty)
+
+            tracked.write_text("second\n", encoding="utf-8")
+            changed = packaging.compute_source_state(root)
+            evidence.write_text("updated review record\n", encoding="utf-8")
+            changed_with_evidence = packaging.compute_source_state(root)
+            self.assertNotEqual(changed.fingerprint, clean.fingerprint)
+            self.assertEqual(changed_with_evidence.fingerprint, changed.fingerprint)
+            self.assertEqual(changed_with_evidence.changed_path_count, 1)
+
+            _git(root, "add", evidence.relative_to(root).as_posix())
+            with self.assertRaisesRegex(
+                packaging.VerificationError,
+                "checkpoint evidence must remain outside",
+            ):
+                packaging.compute_source_state(root)
+
     def test_qualification_shell_configures_before_source_snapshot(self) -> None:
         script = (ROOT / "scripts/build_android_qualification.sh").read_text(
             encoding="utf-8"
@@ -1014,19 +2040,27 @@ class SourceEligibilityTests(unittest.TestCase):
         release_baseline = script.index(
             'release_before="$(sha256_file "$RELEASE_APK")"'
         )
+        release_alias_baseline = script.index(
+            'release_alias_before="$(sha256_file "$RELEASE_APK_ALIAS")"'
+        )
         debug_baseline = script.index(
             'debug_before="$(sha256_file "$DEBUG_APK")"'
         )
         release_checkpoint = script.index(
             'release_after_config="$(sha256_file "$RELEASE_APK")"'
         )
+        release_alias_checkpoint = script.index(
+            'release_alias_after_config="$(sha256_file "$RELEASE_APK_ALIAS")"'
+        )
         debug_checkpoint = script.index(
             'debug_after_config="$(sha256_file "$DEBUG_APK")"'
         )
 
         self.assertLess(release_baseline, config_only)
+        self.assertLess(release_alias_baseline, config_only)
         self.assertLess(debug_baseline, config_only)
         self.assertLess(config_only, release_checkpoint)
+        self.assertLess(config_only, release_alias_checkpoint)
         self.assertLess(config_only, debug_checkpoint)
 
     def test_qualification_shell_fails_closed_when_config_only_fails(self) -> None:
@@ -1080,8 +2114,8 @@ class SourceEligibilityTests(unittest.TestCase):
 
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn(
-                "Flutter configuration-only changed the existing "
-                "distributable Release APK",
+                "Flutter configuration-only changed the existing generic "
+                "Release APK alias",
                 result.stderr,
             )
 
@@ -1169,6 +2203,13 @@ class QualificationBuildScriptTests(unittest.TestCase):
         'cp "$QUALIFICATION_TEST_APK_TEMPLATE" "$output/app-qualification.apk"\n'
         'mkdir -p "$PWD/../build/native-jni/release"\n'
         "printf '{}\\n' > \"$PWD/../build/native-jni/release/native-build.json\"\n"
+        'if [ "$QUALIFICATION_TEST_CREATE_RELEASE_ALIAS" = "1" ]; then\n'
+        '  mkdir -p "$PWD/../build/app/outputs/flutter-apk"\n'
+        '  printf "measurement alias" > "$PWD/../build/app/outputs/flutter-apk/app-release.apk"\n'
+        "fi\n"
+        'if [ "$QUALIFICATION_TEST_MUTATE_RELEASE_VARIANT" = "1" ]; then\n'
+        '  printf "mutated" >> "$PWD/../build/app/outputs/apk/release/app-release.apk"\n'
+        "fi\n"
     )
 
     def _write_executable(self, path: Path, body: str) -> None:
@@ -1345,6 +2386,199 @@ class QualificationBuildScriptTests(unittest.TestCase):
                 (root / "java-home" / "bin" / "keytool").resolve(),
             )
             self.assertTrue(keytool_arguments.is_file())
+
+    def test_qualification_packaging_cannot_create_the_generic_release_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script, environment, _ = self._shell_environment(root, fvm_body="exit 0")
+            environment["QUALIFICATION_TEST_CREATE_RELEASE_ALIAS"] = "1"
+            template = root / "template.apk"
+            with zipfile.ZipFile(template, "w") as archive:
+                archive.writestr("assets/qualification-build.json", "{}")
+            environment["QUALIFICATION_TEST_APK_TEMPLATE"] = str(template)
+            self._write_executable(root / "bin" / "python3", self._FAKE_PYTHON)
+            self._write_executable(
+                root / "flutter" / "android" / "gradlew", self._FAKE_GRADLEW
+            )
+            for name in ("aapt2", "apksigner", "zipalign"):
+                self._write_executable(root / "bin" / name, "#!/bin/sh\nexit 0\n")
+
+            result = self._run(script, root, environment)
+
+            alias = root / "flutter/build/app/outputs/flutter-apk/app-release.apk"
+            self.assertTrue(alias.is_file())
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("qualification packaging created the generic Release APK alias", result.stderr)
+
+    def test_qualification_packaging_preserves_existing_variant_release_apk(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            release_apk = (
+                root / "flutter/build/app/outputs/apk/release/app-release.apk"
+            )
+            release_apk.parent.mkdir(parents=True)
+            release_apk.write_bytes(b"preserved variant Release bytes")
+            script, environment = _qualification_shell_environment(root, "exit 0")
+            environment["QUALIFICATION_TEST_MUTATE_RELEASE_VARIANT"] = "1"
+            template = root / "template.apk"
+            with zipfile.ZipFile(template, "w") as archive:
+                archive.writestr("assets/qualification-build.json", "{}")
+            environment["QUALIFICATION_TEST_APK_TEMPLATE"] = str(template)
+            self._write_executable(root / "bin" / "python3", self._FAKE_PYTHON)
+            self._write_executable(
+                root / "flutter" / "android" / "gradlew", self._FAKE_GRADLEW
+            )
+            for name in ("aapt2", "apksigner", "zipalign"):
+                self._write_executable(root / "bin" / name, "#!/bin/sh\nexit 0\n")
+
+            result = self._run(script, root, environment)
+
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(
+                "qualification packaging changed the existing distributable Release APK",
+                result.stderr,
+            )
+
+
+class ReleaseBuildScriptTests(unittest.TestCase):
+    @staticmethod
+    def _write_apk(path: Path, *, measurement: bool = False) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("lib/arm64-v8a/libargus_bridge.so", b"bridge")
+            archive.writestr(
+                "lib/arm64-v8a/libandroid_native_keyring_store.so",
+                b"keyring",
+            )
+            if measurement:
+                archive.writestr(
+                    "assets/observer-measurement.json",
+                    b'{"kind":"synthetic measurement fixture"}',
+                )
+
+    @staticmethod
+    def _run(script: Path, root: Path, environment: dict[str, str]):
+        return subprocess.run(
+            ["bash", str(script)],
+            cwd=root,
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_release_admission_uses_variant_output_when_alias_contains_measurement_apk(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script, environment, verifier_arguments = _release_shell_environment(root)
+            build_output = root / "flutter/build/native-jni/release/generated.so"
+            environment["ARGUS_TEST_BUILD_OUTPUT"] = str(build_output)
+            (root / "bin/fvm").write_text(
+                '#!/bin/sh\nmkdir -p "$(dirname "$ARGUS_TEST_BUILD_OUTPUT")"\n'
+                'printf generated > "$ARGUS_TEST_BUILD_OUTPUT"\n',
+                encoding="utf-8",
+            )
+            (root / "bin/fvm").chmod(0o755)
+            release_output = root / "flutter/build/app/outputs/apk/release"
+            variant_apk = release_output / "app-release.apk"
+            gradle_metadata = release_output / "output-metadata.json"
+            measurement_alias = (
+                root / "flutter/build/app/outputs/flutter-apk/app-release.apk"
+            )
+            self._write_apk(variant_apk)
+            self._write_apk(measurement_alias, measurement=True)
+            gradle_metadata.parent.mkdir(parents=True, exist_ok=True)
+            gradle_metadata.write_text("{}", encoding="utf-8")
+            native_source = root / "flutter/build/native-jni/release/native-build.json"
+            native_source.parent.mkdir(parents=True, exist_ok=True)
+            native_source.write_text("{}", encoding="utf-8")
+
+            result = self._run(script, root, environment)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            arguments = verifier_arguments.read_text(encoding="utf-8").splitlines()
+            self.assertIn("verify-release", arguments)
+            self.assertEqual(
+                Path(arguments[arguments.index("--apk") + 1]),
+                variant_apk,
+            )
+            self.assertEqual(
+                Path(arguments[arguments.index("--gradle-output-metadata") + 1]),
+                gradle_metadata,
+            )
+            self.assertEqual(
+                arguments[arguments.index("--expected-signer-sha256") + 1],
+                "a" * 64,
+            )
+            self.assertEqual(
+                Path(arguments[arguments.index("--native-metadata") + 1]),
+                release_output / "native-build.json",
+            )
+            self.assertEqual(
+                Path(arguments[arguments.index("--release-record") + 1]),
+                release_output / "release-build.json",
+            )
+            self.assertTrue((release_output / "native-build.json").is_file())
+            self.assertEqual(
+                Path(environment["ARGUS_TEST_SOURCE_STATE_LOG"])
+                .read_text(encoding="utf-8")
+                .splitlines(),
+                ["source-state", "source-state"],
+            )
+
+    def test_release_admission_rejects_tracked_source_change_during_build(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script, environment, verifier_arguments = _release_shell_environment(root)
+            source_file = root / "flutter/pubspec.yaml"
+            environment["ARGUS_TEST_SOURCE_FILE"] = str(source_file)
+            (root / "bin/fvm").write_text(
+                '#!/bin/sh\nprintf "\\n# changed during build\\n" >> '
+                '"$ARGUS_TEST_SOURCE_FILE"\n',
+                encoding="utf-8",
+            )
+            (root / "bin/fvm").chmod(0o755)
+
+            result = self._run(script, root, environment)
+
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("Release build changed source state", result.stderr)
+            self.assertFalse(verifier_arguments.exists())
+
+    def test_generic_measurement_alias_cannot_substitute_for_missing_release_output(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script, environment, verifier_arguments = _release_shell_environment(root)
+            measurement_alias = (
+                root / "flutter/build/app/outputs/flutter-apk/app-release.apk"
+            )
+            self._write_apk(measurement_alias, measurement=True)
+
+            result = self._run(script, root, environment)
+
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("Expected release APK was not produced", result.stderr)
+            self.assertFalse(verifier_arguments.exists())
+
+    def test_independent_signer_reference_is_required_before_flutter_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script, environment, _ = _release_shell_environment(root)
+            environment.pop("ARGUS_RELEASE_CERTIFICATE_SHA256")
+            marker = root / "flutter-ran"
+            fvm = root / "bin/fvm"
+            fvm.write_text(
+                '#!/bin/sh\nprintf "ran" > "$ARGUS_TEST_FVM_MARKER"\n',
+                encoding="utf-8",
+            )
+            fvm.chmod(0o755)
+            environment["ARGUS_TEST_FVM_MARKER"] = str(marker)
+
+            result = self._run(script, root, environment)
+
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("ARGUS_RELEASE_CERTIFICATE_SHA256", result.stderr)
+            self.assertFalse(marker.exists())
 
 
 class DefaultDebugKeystoreTests(unittest.TestCase):
@@ -1664,6 +2898,159 @@ class InputParsingTests(unittest.TestCase):
                     packaging.VerificationError, "total decompressed-size limit"
                 ):
                     packaging._zip_entries(oversized_total)
+
+    def test_zip_entry_count_limit_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            apk = Path(directory) / "too-many-entries.apk"
+            with zipfile.ZipFile(apk, "w") as archive:
+                archive.writestr("first", b"1")
+                archive.writestr("second", b"2")
+
+            with mock.patch.object(packaging, "APK_MAX_ENTRIES", 1):
+                with mock.patch.object(
+                    packaging.zipfile,
+                    "ZipFile",
+                    side_effect=AssertionError(
+                        "ZipFile materialized before entry-count admission"
+                    ),
+                ) as open_archive:
+                    with self.assertRaisesRegex(
+                        packaging.VerificationError, "entry-count limit"
+                    ):
+                        packaging._zip_entries(apk)
+                    open_archive.assert_not_called()
+
+    def test_zip_read_entry_count_limit_fails_before_materialization(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            apk = Path(directory) / "too-many-entries.apk"
+            with zipfile.ZipFile(apk, "w") as archive:
+                archive.writestr("first", b"1")
+                archive.writestr("second", b"2")
+
+            with mock.patch.object(packaging, "APK_MAX_ENTRIES", 1):
+                with mock.patch.object(
+                    packaging.zipfile,
+                    "ZipFile",
+                    side_effect=AssertionError(
+                        "ZipFile materialized before entry-count admission"
+                    ),
+                ) as open_archive:
+                    with self.assertRaisesRegex(
+                        packaging.VerificationError, "entry-count limit"
+                    ):
+                        packaging._read_zip_entry(apk, "first")
+                    open_archive.assert_not_called()
+
+    def test_zip_entry_count_mismatch_fails_before_materialization(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            apk = Path(directory) / "incorrect-entry-count.apk"
+            with zipfile.ZipFile(apk, "w") as archive:
+                archive.writestr("first", b"1")
+                archive.writestr("second", b"2")
+
+            contents = bytearray(apk.read_bytes())
+            end_record = contents.rfind(b"PK\x05\x06")
+            self.assertGreaterEqual(end_record, 0)
+            contents[end_record + 8 : end_record + 10] = b"\x01\x00"
+            contents[end_record + 10 : end_record + 12] = b"\x01\x00"
+            apk.write_bytes(contents)
+
+            with mock.patch.object(
+                packaging.zipfile,
+                "ZipFile",
+                side_effect=AssertionError(
+                    "ZipFile materialized inconsistent central directory"
+                ),
+            ) as open_archive:
+                with self.assertRaisesRegex(
+                    packaging.VerificationError, "entry count mismatch"
+                ):
+                    packaging._zip_entries(apk)
+                open_archive.assert_not_called()
+
+    def test_unreadable_zip_directory_fails_as_incomplete_inspection(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            apk = Path(directory) / "incomplete-directory.apk"
+            apk.write_bytes(b"PK\x03\x04incomplete")
+
+            with mock.patch.object(
+                packaging.zipfile,
+                "ZipFile",
+                side_effect=AssertionError(
+                    "ZipFile opened without a complete directory record"
+                ),
+            ) as open_archive:
+                with self.assertRaisesRegex(
+                    packaging.VerificationError, "central directory inspection incomplete"
+                ):
+                    packaging._zip_entries(apk)
+                open_archive.assert_not_called()
+
+    def test_zip_file_size_limit_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            apk = Path(directory) / "oversized-archive.apk"
+            with zipfile.ZipFile(apk, "w") as archive:
+                archive.writestr("entry", b"content")
+
+            with mock.patch.object(
+                packaging,
+                "APK_MAX_FILE_BYTES",
+                apk.stat().st_size - 1,
+                create=True,
+            ):
+                with self.assertRaisesRegex(
+                    packaging.VerificationError, "file-size limit"
+                ):
+                    packaging._zip_entries(apk)
+
+    def test_dex_inspection_rejects_malformed_and_over_limit_tables(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            malformed = Path(directory) / "malformed-dex.apk"
+            with zipfile.ZipFile(malformed, "w") as archive:
+                archive.writestr("classes.dex", b"not a DEX file")
+            with self.assertRaisesRegex(packaging.VerificationError, "DEX"):
+                packaging._dex_class_descriptors(malformed, ("classes.dex",))
+
+            valid = Path(directory) / "over-limit-dex.apk"
+            with zipfile.ZipFile(valid, "w") as archive:
+                archive.writestr(
+                    "classes.dex",
+                    _dex_with_class("Lcom/example/OrdinaryClass;"),
+                )
+            with mock.patch.object(packaging, "APK_MAX_DEX_CLASS_DEFINITIONS", 0):
+                with self.assertRaisesRegex(
+                    packaging.VerificationError, "class-definition limit"
+                ):
+                    packaging._dex_class_descriptors(valid, ("classes.dex",))
+
+    def test_dex_class_name_limits_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            apk = Path(directory) / "oversized-class-name.apk"
+            with zipfile.ZipFile(apk, "w") as archive:
+                archive.writestr(
+                    "classes.dex",
+                    _dex_with_class("Lcom/example/OrdinaryClass;"),
+                )
+
+            for limit_name, limit, message in (
+                ("APK_MAX_DEX_CLASS_NAME_BYTES", 1, "class name exceeds inspection limit"),
+                (
+                    "APK_MAX_DEX_TOTAL_CLASS_NAME_BYTES",
+                    1,
+                    "total class-name limit exceeded",
+                ),
+            ):
+                with self.subTest(limit_name=limit_name):
+                    with mock.patch.object(
+                        packaging,
+                        limit_name,
+                        limit,
+                        create=True,
+                    ):
+                        with self.assertRaisesRegex(
+                            packaging.VerificationError, message
+                        ):
+                            packaging._dex_class_descriptors(apk, ("classes.dex",))
 
     def test_native_metadata_file_must_be_readable_json(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -2255,6 +3642,367 @@ class RealFlutterPayloadTests(unittest.TestCase):
 
         self.assertFalse(payload.vmservice_snapshot_present)
         self.assertTrue(payload.release_payload)
+
+
+class BoundedPackagingIoTests(unittest.TestCase):
+    def _run_bounded_process(
+        self,
+        code: str,
+        *,
+        stdout_limit: int = 64,
+        stderr_limit: int = 64,
+        timeout_seconds: float = 5,
+        arguments: tuple[str, ...] = (),
+    ) -> subprocess.CompletedProcess[bytes]:
+        return packaging._run_bounded_process(
+            [sys.executable, "-c", code, *arguments],
+            stdout_limit=stdout_limit,
+            stderr_limit=stderr_limit,
+            timeout_seconds=timeout_seconds,
+        )
+
+    @staticmethod
+    def _assert_process_gone(test: unittest.TestCase, pid_file: Path) -> None:
+        pid = int(pid_file.read_text(encoding="ascii"))
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        test.fail(f"packaging child process {pid} remained after bounded cleanup")
+
+    def test_bounded_process_accepts_exact_stdout_and_stderr_limits(self) -> None:
+        result = self._run_bounded_process(
+            "import sys; sys.stdout.buffer.write(b'out!'); "
+            "sys.stderr.buffer.write(b'err!')",
+            stdout_limit=4,
+            stderr_limit=4,
+        )
+
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"out!")
+        self.assertEqual(result.stderr, b"err!")
+
+    def test_bounded_process_overflow_kills_and_reaps_child(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "child.pid"
+            code = (
+                "import os, sys, time; "
+                "open(sys.argv[1], 'w', encoding='ascii').write(str(os.getpid())); "
+                "sys.stdout.buffer.write(b'12345'); sys.stdout.flush(); "
+                "time.sleep(30)"
+            )
+
+            with self.assertRaisesRegex(packaging.ToolingError, "output exceeded"):
+                self._run_bounded_process(
+                    code,
+                    stdout_limit=4,
+                    arguments=(str(pid_file),),
+                )
+
+            self._assert_process_gone(self, pid_file)
+
+    def test_bounded_process_stderr_overflow_kills_and_reaps_child(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "child.pid"
+            code = (
+                "import os, sys, time; "
+                "open(sys.argv[1], 'w', encoding='ascii').write(str(os.getpid())); "
+                "sys.stderr.buffer.write(b'12345'); sys.stderr.flush(); "
+                "time.sleep(30)"
+            )
+
+            with self.assertRaisesRegex(packaging.ToolingError, "output exceeded"):
+                self._run_bounded_process(
+                    code,
+                    stderr_limit=4,
+                    arguments=(str(pid_file),),
+                )
+
+            self._assert_process_gone(self, pid_file)
+
+    def test_bounded_process_timeout_kills_and_reaps_child(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "child.pid"
+            code = (
+                "import os, sys, time; "
+                "open(sys.argv[1], 'w', encoding='ascii').write(str(os.getpid())); "
+                "time.sleep(30)"
+            )
+
+            with self.assertRaisesRegex(packaging.ToolingError, "timed out"):
+                self._run_bounded_process(
+                    code,
+                    timeout_seconds=0.1,
+                    arguments=(str(pid_file),),
+                )
+
+            self._assert_process_gone(self, pid_file)
+
+    @unittest.skipIf(os.name == "nt", "cleanup-failure fixture uses POSIX signals")
+    def test_bounded_process_rejects_incomplete_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "child.pid"
+            code = (
+                "import os, sys, time; "
+                "open(sys.argv[1], 'w', encoding='ascii').write(str(os.getpid())); "
+                "time.sleep(30)"
+            )
+            try:
+                with mock.patch.object(
+                    packaging,
+                    "PROCESS_CLEANUP_TIMEOUT_SECONDS",
+                    0.05,
+                ), mock.patch.object(
+                    packaging, "_terminate_process_tree", return_value=None
+                ):
+                    with self.assertRaisesRegex(
+                        packaging.ToolingError, "cleanup did not complete"
+                    ):
+                        self._run_bounded_process(
+                            code,
+                            timeout_seconds=0.05,
+                            arguments=(str(pid_file),),
+                        )
+            finally:
+                if pid_file.is_file():
+                    pid = int(pid_file.read_text(encoding="ascii"))
+                    try:
+                        os.kill(pid, 9)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        os.waitpid(pid, 0)
+                    except ChildProcessError:
+                        pass
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline:
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            break
+                        time.sleep(0.01)
+                    else:
+                        self.fail("test cleanup did not reap its subprocess")
+
+    def test_structured_json_limit_is_16_mib(self) -> None:
+        self.assertEqual(packaging.MAX_STRUCTURED_JSON_BYTES, 16 * 1024 * 1024)
+
+    def test_git_output_limits_match_source_provenance_commands(self) -> None:
+        self.assertEqual(
+            packaging._git_stdout_limit(("rev-parse", "--verify", "HEAD")),
+            64 * 1024,
+        )
+        self.assertEqual(
+            packaging._git_stdout_limit(("status", "--porcelain=v1", "-z")),
+            32 * 1024 * 1024,
+        )
+        self.assertEqual(
+            packaging._git_stdout_limit(("ls-files", "-z")),
+            64 * 1024 * 1024,
+        )
+        self.assertEqual(
+            packaging._git_stdout_limit(("ls-files", "--others", "-z")),
+            32 * 1024 * 1024,
+        )
+        self.assertEqual(
+            packaging._git_stdout_limit(("diff", "--binary", "--full-index")),
+            128 * 1024 * 1024,
+        )
+        self.assertEqual(packaging.GIT_TIMEOUT_SECONDS, 60)
+        self.assertEqual(packaging.ANDROID_TOOL_TIMEOUT_SECONDS, 180)
+
+    def test_json_read_accepts_exact_limit(self) -> None:
+        with mock.patch.object(
+            packaging, "MAX_STRUCTURED_JSON_BYTES", 4, create=True
+        ):
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "metadata.json"
+                path.write_bytes(b"{}  ")
+
+                self.assertEqual(packaging._read_json(path, "metadata"), {})
+
+    def test_json_read_rejects_one_byte_over_limit(self) -> None:
+        with mock.patch.object(
+            packaging, "MAX_STRUCTURED_JSON_BYTES", 4, create=True
+        ):
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "metadata.json"
+                path.write_bytes(b"{}   ")
+
+                with self.assertRaisesRegex(
+                    packaging.VerificationError, "exceeds.*limit"
+                ):
+                    packaging._read_json(path, "metadata")
+
+    def test_tool_newline_decoding_matches_text_mode(self) -> None:
+        with mock.patch.object(
+            packaging, "ANDROID_TOOL_STDOUT_MAX_BYTES", 5, create=True
+        ):
+            result = packaging._run_tool(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; sys.stdout.buffer.write(b'A\\r\\nB\\r')",
+                ],
+                "test inspection",
+            )
+
+        self.assertEqual(result.stdout, "A\nB\n")
+
+    def test_allowed_nonzero_tool_exit_does_not_admit_overflow_output(self) -> None:
+        with mock.patch.object(
+            packaging, "ANDROID_TOOL_STDOUT_MAX_BYTES", 4, create=True
+        ):
+            with self.assertRaises(packaging.ToolingError):
+                packaging._run_tool(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import sys; sys.stdout.write('12345'); sys.exit(1)",
+                    ],
+                    "test inspection",
+                    allow_failure=True,
+                )
+
+    def test_allowed_nonzero_tool_exit_does_not_admit_decode_failure(self) -> None:
+        with io.TextIOWrapper(io.BytesIO(), newline=None) as decoder:
+            encoding = decoder.encoding
+        invalid_output = None
+        for candidate in (b"\xff", b"\xc0\x80", b"\x80", b"\x00\xff"):
+            try:
+                candidate.decode(encoding)
+            except UnicodeDecodeError:
+                invalid_output = candidate
+                break
+        if invalid_output is None:
+            self.skipTest(f"{encoding} accepts all candidate byte sequences")
+
+        completed = subprocess.CompletedProcess(
+            ["test-tool"], 1, invalid_output, b"tool failed"
+        )
+        with mock.patch.object(
+            packaging, "_run_bounded_process", return_value=completed
+        ):
+            with self.assertRaises(packaging.ToolingError) as raised:
+                packaging._run_tool(
+                    ["test-tool"], "test inspection", allow_failure=True
+                )
+
+        self.assertIsInstance(raised.exception.__cause__, UnicodeDecodeError)
+
+    def test_allowed_nonzero_tool_exit_does_not_admit_timeout(self) -> None:
+        with mock.patch.object(
+            packaging, "ANDROID_TOOL_TIMEOUT_SECONDS", 0.1, create=True
+        ):
+            with self.assertRaises(packaging.ToolingError) as raised:
+                packaging._run_tool(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import time; time.sleep(5)",
+                    ],
+                    "test inspection",
+                    allow_failure=True,
+                )
+
+        self.assertIsInstance(
+            raised.exception.__cause__, packaging._BoundedProcessFailure
+        )
+        self.assertIn("timed out", str(raised.exception.__cause__))
+
+    def test_allowed_nonzero_tool_exit_does_not_admit_incomplete_cleanup(self) -> None:
+        cleanup_error = packaging._BoundedProcessFailure(
+            "process cleanup did not complete"
+        )
+        with mock.patch.object(
+            packaging, "_run_bounded_process", side_effect=cleanup_error
+        ):
+            with self.assertRaises(packaging.ToolingError) as raised:
+                packaging._run_tool(
+                    ["test-tool"], "test inspection", allow_failure=True
+                )
+
+        self.assertIs(raised.exception.__cause__, cleanup_error)
+
+    @unittest.skipIf(os.name == "nt", "temporary git shim uses a POSIX script")
+    def test_source_fingerprint_rejects_incomplete_binary_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bin_directory = root / "bin"
+            bin_directory.mkdir()
+            git_shim = bin_directory / "git"
+            git_shim.write_text(
+                "#!/bin/sh\n"
+                "case \"$1\" in\n"
+                "  rev-parse) printf '%040d\\n' 1 ;;\n"
+                "  diff) printf '12345' ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            git_shim.chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": str(bin_directory)}):
+                with mock.patch.object(
+                    packaging, "GIT_BINARY_DIFF_STDOUT_MAX_BYTES", 4, create=True
+                ):
+                    with self.assertRaisesRegex(
+                        packaging.ToolingError, "output exceeded"
+                    ):
+                        packaging.compute_source_state(root)
+
+
+class NativeLibraryInspectionTests(unittest.TestCase):
+    def test_rejects_non_elf64_before_measurement_symbol_inspection(self) -> None:
+        library = bytearray(
+            _elf_with_dynamic_symbols(
+                (("Java_com_argusromtoolkit_argus_ObserverMeasurementNative_nativeRun", 1, 0, 1),)
+            )
+        )
+        library[4] = 1
+
+        with self.assertRaisesRegex(packaging.VerificationError, "not ELF64"):
+            packaging.parse_elf_observer_measurement_jni_symbols(bytes(library))
+
+    def test_extracts_only_exported_observer_measurement_jni_symbols(self) -> None:
+        prefix = "Java_com_argusromtoolkit_argus_ObserverMeasurementNative_"
+        exported_symbol = prefix + "nativeRun"
+        library_path = "lib/arm64-v8a/libargus_bridge.so"
+        library_bytes = _elf_with_dynamic_symbols(
+            (
+                (exported_symbol, 1, 0, 1),
+                (prefix + "local", 0, 0, 1),
+                (prefix + "undefined", 1, 0, 0),
+                (prefix + "hidden", 1, 2, 1),
+                ("Java_com_argusromtoolkit_argus_Other_nativeRun", 1, 0, 1),
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            apk = Path(directory) / "symbols.apk"
+            with zipfile.ZipFile(apk, "w") as archive:
+                archive.writestr(library_path, library_bytes)
+
+            native_libraries = packaging._native_library_facts(apk, (library_path,))
+
+        self.assertEqual(
+            getattr(
+                native_libraries[library_path],
+                "observer_measurement_jni_symbols",
+                (),
+            ),
+            (exported_symbol,),
+        )
+
+    def test_rejects_native_library_without_dynamic_symbol_table(self) -> None:
+        without_section_table = bytearray(_elf_with_sections(()))
+        without_section_table[40:48] = bytes(8)
+
+        for data in (_elf_with_sections(()), bytes(without_section_table)):
+            with self.subTest(has_section_table=bool(int.from_bytes(data[40:48], "little"))):
+                with self.assertRaisesRegex(
+                    packaging.VerificationError,
+                    "no ELF dynamic symbol table",
+                ):
+                    packaging.parse_elf_observer_measurement_jni_symbols(data)
 
 
 if __name__ == "__main__":

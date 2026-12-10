@@ -70,6 +70,20 @@ struct RunningRun {
     required_resources: Vec<ResourceClass>,
     acquired_resources: Vec<ResourceClass>,
     worker: Option<JoinHandle<()>>,
+    #[cfg(feature = "test-support")]
+    stage: BackgroundRunStageForTests,
+}
+
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BackgroundRunStageForTests {
+    Queued,
+    WorkerStarted,
+    WaitingForResources,
+    ResourcesAcquired,
+    HandlerExecuting,
+    StoppedBeforeExecution,
+    HandlerReturned,
 }
 
 /// Runtime-private stop signal that preserves simultaneous stop requests.
@@ -210,6 +224,8 @@ where
                 required_resources: required_resources.to_vec(),
                 acquired_resources: Vec::new(),
                 worker: None,
+                #[cfg(feature = "test-support")]
+                stage: BackgroundRunStageForTests::Queued,
             },
         );
         drop(state);
@@ -350,6 +366,10 @@ where
             let Some(run) = state.active.get_mut(&job_run_id) else {
                 return;
             };
+            #[cfg(feature = "test-support")]
+            {
+                run.stage = BackgroundRunStageForTests::WorkerStarted;
+            }
             let operation = run.operation.clone();
             let context = OperationContext::new(
                 new_trace_id(),
@@ -387,6 +407,12 @@ where
                 argus_application::JobStateChanged { job_run_id },
             ));
         }
+        #[cfg(feature = "test-support")]
+        if let Ok(mut state) = self.state.lock()
+            && let Some(run) = state.active.get_mut(&job_run_id)
+        {
+            run.stage = BackgroundRunStageForTests::HandlerExecuting;
+        }
         self.finish_run(job_run_id, &context, &handler);
     }
 
@@ -399,6 +425,12 @@ where
         handler: &Arc<dyn BackgroundOperationHandler>,
         reason: BackgroundOperationStopReason,
     ) {
+        #[cfg(feature = "test-support")]
+        if let Ok(mut state) = self.state.lock()
+            && let Some(run) = state.active.get_mut(&job_run_id)
+        {
+            run.stage = BackgroundRunStageForTests::StoppedBeforeExecution;
+        }
         let now = crate::now_millis();
         let state = match reason {
             BackgroundOperationStopReason::CancellationRequested => JobRunState::Cancelled,
@@ -435,6 +467,12 @@ where
             move || token.as_ref().and_then(BackgroundStopToken::reason)
         };
         let completion = handler.execute(context, &stop_reason, &reporter);
+        #[cfg(feature = "test-support")]
+        if let Ok(mut state) = self.state.lock()
+            && let Some(run) = state.active.get_mut(&job_run_id)
+        {
+            run.stage = BackgroundRunStageForTests::HandlerReturned;
+        }
         let now = crate::now_millis();
         match completion {
             Ok(completion) => {
@@ -471,16 +509,47 @@ where
         let mut state = self.state.lock().expect("manager state lock");
         loop {
             if token.reason().is_some() || state.shutting_down {
+                #[cfg(feature = "test-support")]
+                if let Some(run) = state.active.get_mut(&job_run_id) {
+                    run.stage = BackgroundRunStageForTests::StoppedBeforeExecution;
+                }
                 return false;
             }
             if can_acquire(&state, required_resources) {
                 if let Some(run) = state.active.get_mut(&job_run_id) {
                     run.acquired_resources = required_resources.to_vec();
+                    #[cfg(feature = "test-support")]
+                    {
+                        run.stage = BackgroundRunStageForTests::ResourcesAcquired;
+                    }
                 }
                 return true;
             }
+            #[cfg(feature = "test-support")]
+            if let Some(run) = state.active.get_mut(&job_run_id) {
+                run.stage = BackgroundRunStageForTests::WaitingForResources;
+            }
             state = self.wake.wait(state).expect("manager resource wait");
         }
+    }
+
+    /// Returns the current manager stage for one test-only background run.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn execution_stage_for_tests(&self, job_run_id: JobRunId) -> String {
+        let state = self.state.lock().expect("manager state lock");
+        let queued = state.pending.contains(&job_run_id);
+        let Some(run) = state.active.get(&job_run_id) else {
+            return format!("stage=inactive;queued={queued}");
+        };
+        let worker_finished = run.worker.as_ref().is_some_and(JoinHandle::is_finished);
+        format!(
+            "stage={:?};queued={queued};workerFinished={worker_finished};resources={}/{};stopReason={:?}",
+            run.stage,
+            run.acquired_resources.len(),
+            run.required_resources.len(),
+            run.token.reason(),
+        )
     }
 
     fn release_and_remove(&self, job_run_id: JobRunId) {

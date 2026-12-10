@@ -73,6 +73,30 @@ abstract interface class SettingsApi {
   Future<PrivacyConsent> acceptPrivacyTerms(PrivacyTermsVersion termsVersion);
 }
 
+/// Persisted opt-in for the local ObserverV1 diagnostics endpoint.
+abstract interface class ObserverDiagnosticsApi {
+  /// Reads the preference only from [expectedRuntimeInstanceId].
+  Future<bool> getEnabled(RuntimeInstanceId expectedRuntimeInstanceId);
+
+  /// Saves the preference only while [expectedRuntimeInstanceId] is current.
+  Future<void> setEnabled(
+    RuntimeInstanceId expectedRuntimeInstanceId,
+    bool enabled,
+  );
+}
+
+/// Optional native gateway capability for the persisted ObserverV1 setting.
+abstract interface class ObserverDiagnosticsGateway {
+  Future<bool> getObserverDiagnosticsEnabled(
+    RuntimeInstanceId expectedRuntimeInstanceId,
+  );
+
+  Future<void> updateObserverDiagnosticsEnabled(
+    RuntimeInstanceId expectedRuntimeInstanceId,
+    bool enabled,
+  );
+}
+
 /// Framework-neutral configured library-root operations.
 abstract interface class SourcesGateway {
   Future<LibraryRootPage> listLibraryRoots({

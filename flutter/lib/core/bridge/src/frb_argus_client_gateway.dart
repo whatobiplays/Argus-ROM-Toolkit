@@ -36,6 +36,7 @@ final class FrbArgusClientGateway
         RevisionFencedLibraryGateway,
         LibraryPhase003Gateway,
         PrivacyGateway,
+        ObserverDiagnosticsGateway,
         MetadataProvidersGateway,
         ArtworkGateway {
   FrbArgusClientGateway({
@@ -196,6 +197,26 @@ final class FrbArgusClientGateway
           ),
         ),
       );
+
+  @override
+  Future<bool> getObserverDiagnosticsEnabled(
+    RuntimeInstanceId expectedRuntimeInstanceId,
+  ) => _call(
+    () async => await _rustApi.crateGetObserverDiagnosticsEnabled(
+      expectedRuntimeInstanceId: expectedRuntimeInstanceId.value,
+    ),
+  );
+
+  @override
+  Future<void> updateObserverDiagnosticsEnabled(
+    RuntimeInstanceId expectedRuntimeInstanceId,
+    bool enabled,
+  ) => _callVoid(
+    () => _rustApi.crateUpdateObserverDiagnosticsEnabled(
+      expectedRuntimeInstanceId: expectedRuntimeInstanceId.value,
+      enabled: enabled,
+    ),
+  );
 
   @override
   Future<PrivacyConsent> getPrivacyConsent() => _call(

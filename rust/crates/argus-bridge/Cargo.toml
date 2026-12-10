@@ -6,6 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["observer-v1"]
+observer-v1 = [
+    "argus-runtime/observer-v1",
+    "dep:jni",
+]
+observer-measurement = [
+    "observer-v1",
+    "argus-runtime/observer-measurement",
+]
+
 [lints]
 workspace = true
 
@@ -13,6 +24,7 @@ workspace = true
 argus-application = { path = "../argus-application" }
 argus-runtime = { path = "../argus-runtime" }
 flutter_rust_bridge.workspace = true
+jni = { version = "0.21.1", optional = true }
 
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]

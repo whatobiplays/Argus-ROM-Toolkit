@@ -3112,7 +3112,7 @@ is a closed result type with these fields:
 | `retentionScope` | The single `RetainedHistoryScopeV1` value `AllRetainedLibraryRefreshRunsAtSnapshot`. It declares the read boundary; it does not change retention policy. |
 | `snapshotStartedElapsedRealtimeMs` | Exact unsigned 64-bit integer milliseconds from the observer's Android elapsed-realtime clock. |
 | `snapshotFinishedElapsedRealtimeMs` | Exact unsigned 64-bit integer milliseconds from the same clock and boot; it is greater than or equal to the start value. |
-| `retainedJobCount` | Unsigned 64-bit integer, equal to the number of `jobs` entries and bounded by `ObserverResourceBudgetV1`. |
+| `retainedJobCount` | Unsigned 64-bit integer, equal to the number of `jobs` entries and no greater than the adopted 512-job limit in `ObserverResourceBudgetV1`. |
 | `jobs` | Array of complete `JobDetailDto` values, each using the `GetJob` mapping in §68.6.6 and each carrying `operationDetail.kind == "LibraryRefresh"`. Every `job.jobRunId` is unique. The array contains all retained LibraryRefresh attempts at the same snapshot boundary. |
 
 The type has no offset, cursor, page, newest-N limit, or partial-result variant. It may be returned only when the store proves that `jobs` is the entire retained LibraryRefresh history at that snapshot. The snapshot times describe the observer read interval; they are not wall-clock timestamps and are not comparable to host clock values.
@@ -3121,7 +3121,7 @@ Each detail preserves the immutable requested root scope, admitted and excluded 
 
 The complete result is all-or-nothing. If the snapshot is incoherent, required retained detail or root/Retry relationships cannot be proven, or a resource limit is exceeded, the observer returns `IncompleteHistory` or `ResourceLimitExceeded` and no partial success result. A genuine absence of historical evidence remains distinct from a coherent contradictory record. Contradictory or corrupt records return `IntegrityConflict` and must not be relabeled `HistoricalUnavailable`.
 
-The successor's numeric row, byte, time, and memory limits are defined by the `ObserverResourceBudgetV1` register in the Android lifecycle successor contract. A value without representative workload evidence remains unresolved and blocks production implementation. No limit may cause silent truncation, pruning, retention changes, or deletion of historical Jobs.
+The adopted row, byte, time, and memory limits are defined in [ObserverResourceBudgetV1](../../qualification/observer-resource-budget-v1.md). The observer returns the complete retained set or a typed limit failure; it never truncates, prunes, or changes Job retention. This DTO successor remains inactive until the production implementation gate is complete.
 
 #### 68.6.6 Inactive observer JSON mapping for JobDetailDto
 

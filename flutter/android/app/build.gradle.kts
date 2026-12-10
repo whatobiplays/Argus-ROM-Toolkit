@@ -7,12 +7,20 @@ val repositoryRoot = rootProject.projectDir.parentFile.parentFile
 val flutterBuildDirectory = rootProject.layout.buildDirectory.get().asFile
 val debugJniDirectory = File(flutterBuildDirectory, "native-jni/debug")
 val releaseJniDirectory = File(flutterBuildDirectory, "native-jni/release")
+val observerMeasurementJniDirectory =
+    File(flutterBuildDirectory, "native-jni/observer-measurement")
 val qualificationBuildAssetsDirectory =
     File(flutterBuildDirectory, "generated/qualification-assets")
 val qualificationBuildRecord =
     File(qualificationBuildAssetsDirectory, "qualification-build.json")
 val qualificationPrebuildSource =
     File(flutterBuildDirectory, "qualification/prebuild-source.json")
+val observerMeasurementBuildAssetsDirectory =
+    File(flutterBuildDirectory, "generated/observer-measurement-assets")
+val observerPeerPolicyBuildAssetsDirectory =
+    File(flutterBuildDirectory, "generated/observer-peer-policy-assets")
+val observerPeerPolicyBuildAsset =
+    File(observerPeerPolicyBuildAssetsDirectory, "observer-peer-policy.json")
 
 plugins {
     id("com.android.application")
@@ -37,6 +45,8 @@ android {
         versionCode = flutter.versionCode
         versionName = flutter.versionName
     }
+
+    testBuildType = "observerMeasurement"
 
     signingConfigs {
         create("release") {
@@ -72,6 +82,17 @@ android {
             // release variant instead of relying on an implicit fallback.
             matchingFallbacks.add("release")
         }
+
+    // The measurement APK keeps its native observer hooks and profiling
+    // configuration out of both shipping variants.
+    create("observerMeasurement") {
+        initWith(getByName("release"))
+        applicationIdSuffix = ".observermeasurement"
+        signingConfig = signingConfigs.getByName("debug")
+        isDebuggable = false
+        isJniDebuggable = false
+        matchingFallbacks.add("release")
+    }
     }
 
     sourceSets {
@@ -83,6 +104,13 @@ android {
         getByName("release").jniLibs.srcDir(releaseJniDirectory)
         maybeCreate("qualification").jniLibs.srcDir(releaseJniDirectory)
         maybeCreate("qualification").assets.srcDir(qualificationBuildAssetsDirectory)
+        maybeCreate("qualification").assets.srcDir(observerPeerPolicyBuildAssetsDirectory)
+        getByName("release").assets.srcDir(observerPeerPolicyBuildAssetsDirectory)
+    maybeCreate("observerMeasurement").jniLibs.srcDir(observerMeasurementJniDirectory)
+    maybeCreate("observerMeasurement").assets.srcDir(observerMeasurementBuildAssetsDirectory)
+        maybeCreate("observerMeasurement").java.srcDir(
+            rootProject.file("observer-measurement-shared/src/main/kotlin"),
+        )
     }
 }
 
@@ -147,6 +175,55 @@ val buildAndroidBridgeRelease by tasks.registering(Exec::class) {
     outputs.upToDateWhen { false }
 }
 
+val buildAndroidBridgeObserverMeasurement by tasks.registering(Exec::class) {
+    group = "build"
+    description = "Build the isolated ARM64 observer measurement bridge libraries."
+    workingDir(repositoryRoot)
+    commandLine(
+        "bash",
+        File(repositoryRoot, "scripts/build_android_bridge.sh").absolutePath,
+        "--observer-measurement",
+        "--output-dir",
+        observerMeasurementJniDirectory.absolutePath,
+    )
+    inputs.file(File(repositoryRoot, "scripts/build_android_bridge.sh"))
+    inputs.files(
+        fileTree(File(repositoryRoot, "rust")) {
+            include("**/*.rs", "**/Cargo.toml", "Cargo.lock")
+        },
+    )
+    outputs.dir(observerMeasurementJniDirectory)
+    outputs.upToDateWhen { false }
+}
+
+val stageObserverMeasurementBuildRecord by tasks.registering(Copy::class) {
+    dependsOn(buildAndroidBridgeObserverMeasurement)
+    from(observerMeasurementJniDirectory) {
+        include("native-build.json")
+        rename { "observer-measurement-native-build.json" }
+    }
+    into(observerMeasurementBuildAssetsDirectory)
+    outputs.dir(observerMeasurementBuildAssetsDirectory)
+    outputs.upToDateWhen { false }
+}
+
+val generateObserverPeerPolicy by tasks.registering(Exec::class) {
+    group = "build"
+    description = "Generate the target-bound ObserverV1 peer policy for shipping variants."
+    workingDir(repositoryRoot)
+    commandLine(
+        "python3",
+        File(repositoryRoot, "scripts/android_qualification/generate_observer_peer_policy.py").absolutePath,
+        "--output",
+        observerPeerPolicyBuildAsset.absolutePath,
+    )
+    inputs.file(File(repositoryRoot, "scripts/android_qualification/generate_observer_peer_policy.py"))
+    outputs.file(observerPeerPolicyBuildAsset)
+    // The private B1 inputs are outside the repository and may be provisioned
+    // or removed between builds. Re-evaluate them for every shipping package.
+    outputs.upToDateWhen { false }
+}
+
 // The embedded record binds the APK to the exact Git revision and deterministic
 // source fingerprint that produced it. Running it fresh on every build avoids
 // a configuration-cache hit silently reusing an older source record.
@@ -198,9 +275,35 @@ mapOf(
 }
 
 tasks.matching {
+    it.name == "mergeObserverMeasurementJniLibFolders" ||
+        it.name == "packageObserverMeasurement"
+}.configureEach {
+    dependsOn(buildAndroidBridgeObserverMeasurement)
+}
+
+tasks.matching {
+    it.name == "mergeObserverMeasurementAssets" ||
+        it.name == "packageObserverMeasurement"
+}.configureEach {
+    dependsOn(stageObserverMeasurementBuildRecord)
+}
+
+tasks.matching {
     it.name == "mergeQualificationAssets" || it.name == "packageQualification"
 }.configureEach {
     dependsOn(generateQualificationBuildInfo)
+    dependsOn(generateObserverPeerPolicy)
+}
+
+tasks.matching {
+    it.name == "mergeReleaseAssets" || it.name == "packageRelease"
+}.configureEach {
+    dependsOn(generateObserverPeerPolicy)
+}
+
+dependencies {
+    add("observerMeasurementImplementation", "androidx.profileinstaller:profileinstaller:1.4.1")
+    add("testObserverMeasurementImplementation", "junit:junit:4.13.2")
 }
 
 // Distributable Release signing is external and mandatory. Only the ordinary

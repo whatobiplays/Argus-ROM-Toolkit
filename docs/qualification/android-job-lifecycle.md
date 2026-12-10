@@ -723,12 +723,16 @@ Section 11.2 is the complete ObserverV1 JSON wire profile. It defines framing, r
 
 Every JSON object is closed. Duplicate keys, unknown fields, omitted required fields, `null` for a nonnullable field, invalid UTF-8, out-of-range integers, unknown enum values, or unsupported union tags are rejected. An `Option<T>` in a nested DTO is a required JSON member whose value is either `null` or a value of type `T`. Vectors are required JSON arrays, including when empty. The decoder does not insert defaults, coerce values, downgrade versions, or fall back to another variant. A wire-shape change requires a new protocol version.
 
+The inbound decoder also enforces the depth, object-member, array-length, and
+nested-array limits in [ObserverResourceBudgetV1](observer-resource-budget-v1.md)
+before materializing request values.
+
 Requests and responses use compact UTF-8 JSON without a byte-order mark. Emit object members in the order specified below and in the referenced DTO tables; parsers accept any member order while rejecting duplicate keys. A tagged union's `kind` member is first. Strings use JSON escaping for quotes, backslashes, and control characters; other Unicode scalar values are encoded directly as UTF-8. Integers use exact decimal JSON integer syntax, never floating point or exponent notation. The four-byte frame prefix counts UTF-8 body bytes and excludes the prefix.
 
 | Type | Required fields and constraints |
 | --- | --- |
 | `ObserverRequestV1` | `protocol_id: "argus.product-observer"`; `protocol_version: 1`; host-issued `request_id`, `connection_id`, and `attempt_id`: exactly 32 lowercase hexadecimal characters, opaque and distinct. Each is unique within the authorized session; every reattempt receives a new, never-reused `attempt_id`. The `attempt_id` also serves as the nonempty observer reference. `remaining_budget_ms: uint32`, greater than zero and no greater than the host's remaining monotonic budget for the frozen operation; `operation: ObserverOperationV1`. |
-| `ObserverOperationV1` | Closed tagged union: `Readiness {}`; `GetJob { job_run_id: JobRunId }`; `RetainedLibraryRefreshHistory {}`; or `AllActiveLibraryMembership { prior_game_ids: GameId[] }`. Identifier strings use the existing canonical validators in SPEC-BE-008 and SPEC-BE-015. The membership input contains unique IDs. Its maximum size is unresolved and governed by `ObserverResourceBudgetV1`. |
+| `ObserverOperationV1` | Closed tagged union: `Readiness {}`; `GetJob { job_run_id: JobRunId }`; `RetainedLibraryRefreshHistory {}`; or `AllActiveLibraryMembership { prior_game_ids: GameId[] }`. Identifier strings use the existing canonical validators in SPEC-BE-008 and SPEC-BE-015. The membership input contains unique IDs and is limited to 256 entries by `ObserverResourceBudgetV1`; excess inputs fail as a complete typed resource-limit result. |
 | `ObserverCancelV1` | `protocol_id: "argus.product-observer"`; `protocol_version: 1`; the matching `request_id`, `connection_id`, and `attempt_id` as exact 32-character lowercase hexadecimal strings; `control: "Cancel"`. Every identity must match the one active request on that connection. A mismatched or second control frame is `MalformedRequest`. |
 | `ObserverResponseV1` | Exactly the success or failure member set defined below. It echoes the request's three IDs. Success includes both elapsed-time members; failure includes neither. |
 | `CompleteSuccessV1` | `outcome` is `{"kind":"CompleteSuccess","result":...}`. `result` has exactly the operation-specific type below, without another wrapper or discriminator. A complete read may still contradict a pinned expectation and be classified `FAILED`. |
@@ -907,21 +911,21 @@ reserve that capacity, the observer request is not sent and the operation is
 
 ### 11.5 Observer resource register
 
-`ObserverResourceBudgetV1` is the review register for ObserverV1 resource
-limits. Each row records its workload, measurement method and result, current
-limit status, enforcement, fail-closed behavior, and remaining target-runtime
-uncertainty. Production caps remain **UNRESOLVED** until representative
-workloads are measured on the target runtime, reviewed, and pinned. Existing
-operation timeouts, Q23 protocol requirements, B1 schema calculations, and
-host results are separate evidence. A missing or exceeded required bound, or
-a bound that cannot be enforced, blocks the operation. Retained history stays
-complete; it is never truncated or paged across attempts.
+`ObserverResourceBudgetV1` adopts the limits in
+[the current budget register](observer-resource-budget-v1.md), under the
+owner-approved Issue #76 amendment. Budget adoption fixes the limits; it does
+not establish production enforcement or activate this inactive contract. The
+table below preserves the measurements and dispositions recorded before the
+amendment. Its `UNRESOLVED` values are historical and do not override the
+adopted register.
 
-Production observer implementation remains blocked until its workload and
-response budgets are reviewed and pinned. These host measurements do not
-establish those budgets.
+The production observer remains inactive. Any missing or exceeded required
+bound must fail the operation with a complete typed result. Retained history
+is never truncated or paged across attempts.
 
-| Resource | Evidence, method, result, and current status | Enforcement and fail-closed behavior | Remaining uncertainty / target dependency |
+#### Historical measurements before budget adoption
+
+| Resource | Evidence, method, result, and status at measurement time | Enforcement and fail-closed behavior at that time | Remaining uncertainty recorded at that time |
 | --- | --- | --- | --- |
 | Concurrent observer requests | Q23 allows one request at a time per app process. Host tests return `ObserverBusy` while an ordinary callback runs, even with two queue slots free. A barrier-controlled race with ordinary submissions also returns `ObserverBusy`; ordinary calls keep their order and a later query succeeds. Observer cancellation and interrupt retirement pass. These tests cover the single worker, not process-wide admission. | The test-support executor checks admission with `try_lock` and `try_send`. It accepts observer work only when no ordinary work is queued or running. Ordinary backpressure and shutdown behavior stay unchanged. No production admission gate exists. | Q23 is the protocol rule. Android process admission and capacity are **UNRESOLVED**. |
 | Request and response frame bytes; JSON depth and member count | Test-support serializers emitted complete success responses, including the response envelope. Retained-history fixtures with 1, 2, and 4 runs produced 1,838, 3,151, and 5,667 JSON bytes; framed sizes were 1,842, 3,155, and 5,671 bytes. The V2 membership fixture produced 1,746 JSON bytes and 1,750 framed bytes. The frame adds its four-byte length prefix. Tests check reviewed field order and result mappings. Maximum frame bytes, depth, and member counts remain **NOT MEASURED**. | Host serializers reject incomplete history and invalid response intervals. The test framing helper checks the protocol's 32-bit length field. No production byte, depth, or member cap exists; future encoding and decoding must fail before returning partial facts. | Maximum production workloads and Android memory and parser behavior remain **UNRESOLVED**. |
@@ -935,10 +939,56 @@ establish those budgets.
 | Cancellation completion and worker reuse | Deterministic tests cancel during actual SQLite history and V2 membership reads, while a retained-history detail is assembled, and while same-token V2 member results are assembled after a complete two-page chain. One host run observed 142 µs for the history read and 35 µs for history assembly. Those history paths return `ObserverCancelled`; the V2 cases also return no partial result. An ordinary `SELECT` succeeds after interrupt retirement. These individual samples are not upper bounds. | The test-support path uses nonblocking admission, a zero-millisecond SQLite busy timeout, a progress check, and synchronized interrupt retirement. It restores the normal 5,000 ms busy timeout. No production observer transport is implemented. | No timing distribution, snapshot-release time, or Android result is measured. The production cancellation bound remains **UNRESOLVED**. |
 | Failed-receipt bytes and retention | This Issue #76 slice did not measure or change Issue #75's host evidence path. Receipt bytes and retention are **NOT MEASURED**. | The Issue #75 path must reserve receipt capacity before dispatch and reject dispatch if capacity is unavailable. No receipt store is implemented here. | Issue #75 remains a separate dependency for failure receipts; its limits and approval are **UNRESOLVED**. |
 
-Existing per-operation host timeouts remain authoritative. An Android
-elapsed-realtime interval may measure one attempt; the host monotonic clock
-enforces any host deadline. B1 limits do not establish production history or
-membership budgets.
+Android elapsed-realtime measures an attempt interval; the host monotonic
+clock enforces any shorter authorized host deadline. B1 schema calculations
+remain separate from production history and membership limits.
+
+#### Slice B measurement-path enforcement evidence
+
+The measurement feature performs request-wide resource admission before
+authoritative observer projections are materialized. Full membership
+rechecks each Game's resource usage and the running aggregate in the snapshot
+used for that Game's V2 detail read. The adopted values are listed in
+[ObserverResourceBudgetV1](observer-resource-budget-v1.md). These measurement
+checks do not establish enforcement by a shipping production observer.
+
+History reads use one operation-scoped, read-only WAL connection and a single
+coherent transaction. The candidate releases the snapshot before response
+serialization where the call path permits. The snapshot deadline bounds WAL
+reader lifetime. Host regressions confirm that ordinary writes proceed while
+the snapshot is open, a passive checkpoint can report remaining frames, and
+truncation succeeds after completion, cancellation, or shutdown releases the
+reader. These checks cover cleanup behavior, not target-device timing. The
+connection exists for one request; no pool, separate database lifecycle, or
+write path is added.
+
+Initial observer admission is serialized with ordinary queue admission and
+returns `ObserverBusy` when ordinary work is already queued or running. Once
+admitted, one observer request owns its cancellation and cleanup state.
+Cancellation wakes a waiting observer even when the ordinary executor queue is
+idle. Operation termination, interrupt retirement, snapshot release, and the
+queued no-op drain acknowledgement remain separate completion events. The
+observer retains ownership until cleanup finishes, so an ordinary operation
+cannot reuse resources still owned by a cancelled request.
+
+Adopted operation deadlines are 5 seconds for Readiness, 2 seconds for
+`GetJob`, 2 seconds for retained history, and 90 seconds for full membership.
+The shared-worker useful-work and cleanup limits remain 150 ms and 50 ms.
+The membership request deadline is subject to a shorter authorized host
+budget. Ordinary product operations keep their existing timeout behavior.
+
+The D3 amendment supersedes the earlier mandatory matched-cohort p95 and p99
+ratios and the 250 ms admission-wait gate. The 250 ms value may be recorded as
+an exploratory observation; it is not a product timeout and does not authorize
+rejecting ordinary operations. Ordinary reads and writes retain their existing
+ordering and timeout behavior. Observer work must not cause ordinary-operation
+failures or starvation.
+
+The D6 amendment accepts ten targeted observations and preserves six earlier
+observations as a separate evidence set. They are not formal samples under the
+superseded matrix and must not be pooled across artifact cohorts. No physical
+rerun is required unless a later executable change invalidates a specific
+accepted claim. Ordinary signed Release isolation remains **UNVERIFIED**.
 
 ### 11.6 B1, B2, and physical qualification gates
 

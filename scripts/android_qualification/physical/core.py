@@ -119,12 +119,37 @@ class StorageAccessSnapshot:
         output = self.device.shell('appops', 'get', PACKAGE, 'MANAGE_EXTERNAL_STORAGE', timeout=10).strip()
         if re.search(r'^\s*Uid mode:', output, re.M | re.I):
             raise Blocked('UID-scoped storage access overrides require owner configuration')
-        if output in ('No operations.', 'No operations.\nDefault mode: default'):
+
+        lines = [line.strip() for line in output.splitlines() if line.strip()]
+        no_operations = [line for line in lines if line.casefold() == 'no operations.']
+        default_modes = [
+            line for line in lines
+            if re.fullmatch(r'Default mode:\s*[A-Za-z_]+', line, re.I)
+        ]
+        operation_lines = [
+            line for line in lines
+            if line.casefold() != 'no operations.'
+            and not re.fullmatch(r'Default mode:\s*[A-Za-z_]+', line, re.I)
+        ]
+
+        if no_operations:
+            if len(no_operations) != 1 or operation_lines or len(default_modes) > 1:
+                raise Blocked('Argus storage access mode could not be established')
+            if default_modes and not default_modes[0].casefold().endswith(': default'):
+                raise Blocked('Argus storage access mode could not be established')
             return 'default'
-        match = re.search(r'^\s*MANAGE_EXTERNAL_STORAGE:\s*(allow|deny|ignore|default)\b', output, re.M)
+        if len(default_modes) > 1 or len(operation_lines) != 1:
+            raise Blocked('Argus storage access mode could not be established')
+
+        match = re.fullmatch(
+            r'MANAGE_EXTERNAL_STORAGE:\s*(allow|deny|ignore|default)'
+            r'(?:\s*;\s*[^\r\n]+)?',
+            operation_lines[0],
+            re.I,
+        )
         if not match:
             raise Blocked('Argus storage access mode could not be established')
-        return match[1]
+        return match[1].lower()
 
     def __enter__(self):
         if self.active_window or self.original is not None:

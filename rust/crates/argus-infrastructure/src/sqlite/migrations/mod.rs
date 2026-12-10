@@ -210,6 +210,11 @@ impl MigrationRegistry {
                 "0021_library_identity_view_state",
                 include_bytes!("sql/0021_library_identity_view_state.sql"),
             ),
+            Migration::sql(
+                22,
+                "0022_observer_diagnostics_settings",
+                include_bytes!("sql/0022_observer_diagnostics_settings.sql"),
+            ),
         ])
         .expect("embedded migration registry is valid")
     }

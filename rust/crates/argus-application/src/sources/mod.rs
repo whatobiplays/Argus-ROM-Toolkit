@@ -44,4 +44,13 @@ pub use provider::{
     SourceEntryKind, SourceLocatorKey, SourceObservation, SourceProviderType,
     SourceProviderTypeError, SourceReadHandle, ValidatedLocalRoot,
 };
+#[cfg(feature = "test-support")]
+pub use provider::{
+    RootResolutionDiagnostic, RootResolutionDiagnosticBranch, RootResolutionDiagnosticOutcome,
+    RootResolutionDiagnosticPhase,
+};
 pub use scan::LibraryScanOperationHandler;
+#[cfg(feature = "test-support")]
+pub use scan::{
+    LibraryScanDiagnosticEvent, LibraryScanDiagnosticOutcome, LibraryScanDiagnosticStopReason,
+};

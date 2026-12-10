@@ -833,9 +833,94 @@ fn read_exact_source(
 /// The provider owns root resolution, locator interpretation, direct-child
 /// enumeration, native identity/capability facts, and native error
 /// translation. Application/indexing code never parses provider values.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum RootResolutionDiagnosticPhase {
+    /// The concrete resolver began resolving one access instance.
+    ResolverEntry,
+    /// The resolver selected a locator representation.
+    ResolverBranch,
+    /// The opaque locator was decoded into provider-owned components.
+    LocatorDecode,
+    /// Bookmark bytes were prepared for platform restoration.
+    BookmarkPreparation,
+    /// The platform restored a bookmark into an authorized resource.
+    BookmarkRestoration,
+    /// The authorized resource granted a security scope.
+    SecurityScopeActivation,
+    /// The authorized resource yielded its filesystem path.
+    AuthorizedPathExtraction,
+    /// The resolved directory and its authorization were validated.
+    FilesystemValidation,
+    /// The resolved state was installed on the access instance.
+    ResolvedStateInstallation,
+    /// Root resolution returned a success or failure.
+    ResolverExit,
+}
+
+/// Safe branch labels for root-resolution diagnostics.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum RootResolutionDiagnosticBranch {
+    /// The locator refers to a mounted-volume coordinate.
+    MountedVolumeCoordinate,
+    /// The locator refers directly to a filesystem path.
+    FilesystemPath,
+    /// The locator contains a platform-authorized bookmark.
+    MacosAuthorizedBookmark,
+}
+
+/// Outcome recorded for one root-resolution diagnostic event.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum RootResolutionDiagnosticOutcome {
+    /// The phase began and has no terminal result yet.
+    Started,
+    /// The phase completed successfully.
+    Succeeded,
+    /// The phase returned an error.
+    Failed,
+    /// The resolver selected this branch.
+    Selected,
+}
+
+/// Bounded, path-free progress reported by one source-access instance.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub struct RootResolutionDiagnostic {
+    /// The phase represented by this event.
+    pub phase: RootResolutionDiagnosticPhase,
+    /// The phase outcome, or the selected resolver branch.
+    pub outcome: RootResolutionDiagnosticOutcome,
+    /// The safe branch label when this event selects a branch.
+    pub branch: Option<RootResolutionDiagnosticBranch>,
+    /// Phase duration in microseconds when the phase has ended.
+    pub elapsed_micros: Option<u64>,
+    /// Whether this access retained every diagnostic event so far.
+    pub diagnostics_complete: bool,
+    /// Number of events omitted from this access's bounded diagnostic stream.
+    pub dropped_events: u64,
+    /// Whether root resolution has returned.
+    pub resolution_finished: bool,
+}
+
 pub trait LibrarySourceAccess: Send + Sync {
     /// Resolves the configured root and returns a transient root handle.
     fn resolve_root(&self) -> Result<ResolvedRoot, SourceAccessError>;
+
+    /// Installs a test-only observer for safe root-resolution progress.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    fn set_root_resolution_diagnostic_observer_for_tests(
+        &self,
+        observer: std::sync::Arc<dyn Fn(RootResolutionDiagnostic) + Send + Sync>,
+    ) {
+        let _ = observer;
+    }
 
     /// Enumerates the direct children of the resolved root.
     fn enumerate_root_direct_children(
@@ -892,6 +977,14 @@ pub trait LibrarySourceAccess: Send + Sync {
 impl LibrarySourceAccess for Box<dyn LibrarySourceAccess> {
     fn resolve_root(&self) -> Result<ResolvedRoot, SourceAccessError> {
         (**self).resolve_root()
+    }
+
+    #[cfg(feature = "test-support")]
+    fn set_root_resolution_diagnostic_observer_for_tests(
+        &self,
+        observer: std::sync::Arc<dyn Fn(RootResolutionDiagnostic) + Send + Sync>,
+    ) {
+        (**self).set_root_resolution_diagnostic_observer_for_tests(observer);
     }
 
     fn enumerate_root_direct_children(

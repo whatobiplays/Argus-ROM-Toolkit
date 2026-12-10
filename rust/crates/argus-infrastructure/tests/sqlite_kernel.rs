@@ -105,7 +105,7 @@ fn reopening_current_database_preserves_migration_and_default() {
             ))
         })
         .expect("query reopened database");
-    assert_eq!(values, (21, 1, "dark".to_owned()));
+    assert_eq!(values, (22, 1, "dark".to_owned()));
     second.shutdown().expect("second shutdown");
 }
 
@@ -231,8 +231,8 @@ fn production_open_migrates_schema_8_and_preserves_existing_rows() {
     schema_8.shutdown().expect("schema 8 shutdown");
 
     let current = SqliteDatabaseExecutor::open(&path).expect("schema 8 upgrade");
-    assert_eq!(current.migration_summary().current_version, 21);
-    assert_eq!(current.migration_summary().applied_count, 13);
+    assert_eq!(current.migration_summary().current_version, 22);
+    assert_eq!(current.migration_summary().applied_count, 14);
     current
         .with_connection_for_tests(context(), |connection| {
             Ok::<_, argus_infrastructure::sqlite::SqliteOperationError>((
@@ -612,6 +612,30 @@ fn observer_cancellation_interrupts_only_its_query() {
 
 #[cfg(feature = "test-support")]
 #[test]
+fn observer_cleanup_failure_rolls_back_and_quarantines_worker() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("observer-cleanup-failure.sqlite3");
+    let executor = SqliteDatabaseExecutor::open(&path).expect("open database");
+    let cancellation = ObserverCancellationHandle::new();
+    cancellation.fail_observer_cleanup_for_tests();
+
+    let result =
+        executor.with_observer_connection_for_tests(context(), cancellation, |connection| {
+            connection.execute_batch("BEGIN IMMEDIATE")?;
+            connection.scalar_i64("SELECT 42")
+        });
+
+    assert!(matches!(result, Err(SqliteExecutorError::Poisoned)));
+    assert!(matches!(
+        executor.with_connection_for_tests(context(), |connection| {
+            connection.scalar_i64("SELECT 43")
+        }),
+        Err(SqliteExecutorError::Poisoned)
+    ));
+}
+
+#[cfg(feature = "test-support")]
+#[test]
 fn observer_cancellation_before_first_statement_stops_active_callback() {
     let directory = tempdir().expect("temporary directory");
     let path = directory.path().join("observer-pre-query-cancel.sqlite3");
@@ -669,7 +693,7 @@ fn observer_cancellation_before_first_statement_stops_active_callback() {
 
 #[cfg(feature = "test-support")]
 #[test]
-fn observer_admission_returns_busy_while_ordinary_work_runs_with_capacity_remaining() {
+fn observer_admission_waits_for_running_ordinary_work_when_capacity_remains() {
     let directory = tempdir().expect("temporary directory");
     let path = directory.path().join("observer-queue.sqlite3");
     let executor = SqliteDatabaseExecutor::open_with_capacity(&path, 2).expect("open database");
@@ -710,36 +734,33 @@ fn observer_admission_returns_busy_while_ordinary_work_runs_with_capacity_remain
             .send(result)
             .expect("observer result receiver");
     });
-    let immediate_result = observer_result_receiver.recv_timeout(TEST_WAIT_TIMEOUT);
-    let returned_before_release = immediate_result.is_ok();
+    let result_before_release = observer_result_receiver.recv_timeout(Duration::from_millis(100));
+    assert!(
+        matches!(result_before_release, Err(mpsc::RecvTimeoutError::Timeout)),
+        "observer waits while the admitted ordinary operation is running"
+    );
     release_first.wait();
     first_thread
         .join()
         .expect("first worker thread")
         .expect("first operation");
-    let result = immediate_result.unwrap_or_else(|_| {
-        observer_result_receiver
-            .recv_timeout(TEST_WAIT_TIMEOUT)
-            .expect("observer result after releasing ordinary work")
-    });
+    let result = observer_result_receiver
+        .recv_timeout(TEST_WAIT_TIMEOUT)
+        .expect("observer result after releasing ordinary work");
     observer_thread.join().expect("observer worker thread");
-    assert!(
-        returned_before_release,
-        "observer admission waited for ordinary work to finish"
-    );
-    assert_eq!(result, Err(SqliteExecutorError::ObserverBusy));
-    assert!(!observer_executed.load(Ordering::Acquire));
+    assert_eq!(result, Ok(()));
+    assert!(observer_executed.load(Ordering::Acquire));
     assert!(
         !observer_cancellation
             .cancel()
-            .expect("cancel rejected observer request")
+            .expect("completed observer request")
     );
     assert_eq!(
         executor
             .with_connection_for_tests(context(), |connection| {
                 connection.scalar_i64("SELECT 42")
             })
-            .expect("ordinary operation after Busy observer"),
+            .expect("ordinary operation after observer work"),
         42
     );
     executor.shutdown().expect("shutdown");
@@ -747,7 +768,7 @@ fn observer_admission_returns_busy_while_ordinary_work_runs_with_capacity_remain
 
 #[cfg(feature = "test-support")]
 #[test]
-fn observer_admission_race_rejects_work_behind_ordinary_queue_and_preserves_order() {
+fn observer_admission_waits_behind_previously_admitted_ordinary_work() {
     let directory = tempdir().expect("temporary directory");
     let path = directory.path().join("observer-admission-race.sqlite3");
     let executor = SqliteDatabaseExecutor::open_with_capacity(&path, 3).expect("open database");
@@ -768,35 +789,42 @@ fn observer_admission_race_rejects_work_behind_ordinary_queue_and_preserves_orde
         .recv_timeout(TEST_WAIT_TIMEOUT)
         .expect("first operation started");
 
-    let admission_race = Arc::new(Barrier::new(3));
+    let second_completed = Arc::new(AtomicBool::new(false));
     let second_executor = executor.clone();
-    let second_race = admission_race.clone();
+    let second_completed_in_worker = second_completed.clone();
     let second_thread = thread::spawn(move || {
-        second_race.wait();
-        second_executor.with_connection_for_tests(context(), |_connection| Ok::<_, _>(2_u8))
+        second_executor.with_connection_for_tests(context(), move |_connection| {
+            second_completed_in_worker.store(true, Ordering::Release);
+            Ok::<_, _>(2_u8)
+        })
     });
+    wait_for_admitted(&executor, 2);
+
     let observer_executor = executor.clone();
-    let observer_race = admission_race.clone();
+    let second_completed_before_observer = second_completed.clone();
+    let observer_started_after_ordinary = Arc::new(AtomicBool::new(false));
+    let observer_started_after_ordinary_in_thread = observer_started_after_ordinary.clone();
     let (observer_result_sender, observer_result_receiver) = mpsc::channel();
     let observer_thread = thread::spawn(move || {
-        observer_race.wait();
         let result = observer_executor.with_observer_connection_for_tests(
             context(),
             ObserverCancellationHandle::new(),
-            |_connection| Ok::<_, _>(()),
+            move |_connection| {
+                observer_started_after_ordinary_in_thread.store(
+                    second_completed_before_observer.load(Ordering::Acquire),
+                    Ordering::Release,
+                );
+                Ok::<_, _>(())
+            },
         );
         observer_result_sender
             .send(result)
             .expect("observer result receiver");
     });
-    admission_race.wait();
-
-    wait_for_admitted(&executor, 2);
-    assert_eq!(
-        observer_result_receiver
-            .recv_timeout(TEST_WAIT_TIMEOUT)
-            .expect("observer rejected during ordinary admission race"),
-        Err(SqliteExecutorError::ObserverBusy)
+    let result_before_release = observer_result_receiver.recv_timeout(Duration::from_millis(100));
+    assert!(
+        matches!(result_before_release, Err(mpsc::RecvTimeoutError::Timeout)),
+        "observer does not overtake ordinary work already admitted to the queue"
     );
     assert!(!second_thread.is_finished());
 
@@ -815,7 +843,15 @@ fn observer_admission_race_rejects_work_behind_ordinary_queue_and_preserves_orde
             .expect("second operation"),
         2
     );
+    assert_eq!(
+        observer_result_receiver
+            .recv_timeout(TEST_WAIT_TIMEOUT)
+            .expect("observer completes after queued ordinary work"),
+        Ok(())
+    );
     observer_thread.join().expect("observer worker thread");
+    assert!(second_completed.load(Ordering::Acquire));
+    assert!(observer_started_after_ordinary.load(Ordering::Acquire));
     assert_eq!(
         executor
             .with_connection_for_tests(context(), |connection| {
@@ -824,6 +860,50 @@ fn observer_admission_race_rejects_work_behind_ordinary_queue_and_preserves_orde
             .expect("ordinary operation after admission race"),
         42
     );
+    executor.shutdown().expect("shutdown");
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn second_observer_request_is_rejected_while_one_request_is_in_flight() {
+    let directory = tempdir().expect("temporary directory");
+    let path = directory.path().join("one-observer-request.sqlite3");
+    let executor = SqliteDatabaseExecutor::open_with_capacity(&path, 3).expect("open database");
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let first_executor = executor.clone();
+    let first_entered = entered.clone();
+    let first_release = release.clone();
+    let first = thread::spawn(move || {
+        first_executor.with_observer_connection_for_tests(
+            context(),
+            ObserverCancellationHandle::new(),
+            move |_connection| {
+                first_entered.wait();
+                first_release.wait();
+                Ok::<_, _>(())
+            },
+        )
+    });
+
+    entered.wait();
+    let started = Instant::now();
+    let second = executor.with_observer_connection_for_tests(
+        context(),
+        ObserverCancellationHandle::new(),
+        |_connection| Ok::<_, _>(()),
+    );
+    assert_eq!(second, Err(SqliteExecutorError::ObserverBusy));
+    assert!(started.elapsed() < TEST_WAIT_TIMEOUT);
+
+    release.wait();
+    first
+        .join()
+        .expect("first observer worker joins")
+        .expect("first observer completes");
+    executor
+        .with_connection_for_tests(context(), |connection| connection.scalar_i64("SELECT 42"))
+        .expect("ordinary work resumes after the observer request");
     executor.shutdown().expect("shutdown");
 }
 

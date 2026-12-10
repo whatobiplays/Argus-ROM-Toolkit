@@ -124,6 +124,7 @@ def _qualification_candidate_files(repository: Path) -> tuple[str, ...]:
                 and "qualif" in path.name.casefold()
                 and relative != ARCHIVE_DIRECTORY
                 and not relative.startswith(f"{ARCHIVE_DIRECTORY}/")
+                and not _is_archival_qualification_evidence(relative)
             ):
                 candidates.add(relative)
 
@@ -148,6 +149,16 @@ def _is_automatically_discovered_qualification_surface(relative: str) -> bool:
             and not relative.startswith(f"{ARCHIVE_DIRECTORY}/")
         )
     return False
+
+
+def _is_archival_qualification_evidence(relative: str) -> bool:
+    """Keep task evidence out of the active source-name inventory."""
+    parts = PurePosixPath(relative).parts
+    return (
+        len(parts) > 3
+        and parts[:2] == ("docs", "qualification")
+        and any(part.endswith("-evidence") for part in parts[2:-1])
+    )
 
 
 def _closed_world_classification_violations(repository: Path, surfaces: list[Any]) -> tuple[str, ...]:
@@ -208,6 +219,10 @@ REQUIRED_SURFACES = (
     _surface("scripts/run_library_android_qualification.sh", "active"),
     _surface(PHYSICAL_SCENARIO_HELPER, "compatibility_only"),
     _surface(HISTORICAL_MANUAL_DOCUMENT, "archival_planning"),
+    _surface(
+        "docs/qualification/issue-" + "76-sli" + "ce-b-evidence/closure-20261205-final-v3/targeted-android-qualification-plan.md",
+        "archival_planning",
+    ),
     _surface(
         "docs/superpowers/specs/2026-08-30-pha" + "se-003-manual-qualification-closeout-design.md",
         "archival_planning",
@@ -323,6 +338,8 @@ REQUIRED_SURFACES = (
             "test-library-android-qualification",
         )
     ),
+    _surface("scripts/android_qualification/generate_observer_peer_policy.py", "active"),
+    _surface("scripts/android_qualification/test_observer_peer_policy.py", "active"),
 )
 
 BANNED_PHASE_WORD = "pha" + "se"

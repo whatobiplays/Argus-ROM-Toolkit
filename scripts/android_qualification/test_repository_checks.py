@@ -6,7 +6,10 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
+import shlex
 import shutil
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -440,6 +443,29 @@ class CurrentNamingInventoryTests(unittest.TestCase):
         )
         self.assertEqual(repository_checks.classification_violations(ROOT), ())
 
+    def test_historical_qualification_evidence_is_not_a_source_candidate(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            evidence = (
+                root
+                / "docs/qualification/session-evidence/session/"
+                / "targeted-qualification-completion-v1.md"
+            )
+            current = root / "docs/qualification/current-qualification-plan.md"
+            evidence.parent.mkdir(parents=True)
+            current.parent.mkdir(parents=True, exist_ok=True)
+            evidence.write_text("historical qualification result\n", encoding="utf-8")
+            current.write_text("active qualification guidance\n", encoding="utf-8")
+
+            candidates = set(repository_checks._qualification_candidate_files(root))
+
+        self.assertIn("docs/qualification/current-qualification-plan.md", candidates)
+        self.assertNotIn(
+            "docs/qualification/session-evidence/session/"
+            "targeted-qualification-completion-v1.md",
+            candidates,
+        )
+
     def test_current_inventory_retires_old_issue24_surfaces_then_lists_current_work(self) -> None:
         archive_path = (
             ROOT
@@ -526,6 +552,8 @@ class CurrentNamingInventoryTests(unittest.TestCase):
                 "scripts/android_qualification/q7_exploratory_acquisition.py",
                 "scripts/android_qualification/q7_window_display_projection.py",
                 "scripts/android_qualification/test_q7_exploratory_acquisition.py",
+                "scripts/android_qualification/physical/package_inventory.py",
+                "scripts/android_qualification/physical/test_package_inventory.py",
                 "docs/qualification/android-readiness-probe.md",
             )
         ] + [
@@ -535,7 +563,34 @@ class CurrentNamingInventoryTests(unittest.TestCase):
                 "region": {"kind": "yaml_job", "name": "android-readiness-probe"},
             }
         ]
-        self.assertEqual(current["surfaces"][issue28_end:], expected_readiness_surfaces)
+        expected_peer_policy_surfaces = [
+            {
+                "path": relative,
+                "classification": "active",
+                "region": {"kind": "file"},
+            }
+            for relative in (
+                "scripts/android_qualification/generate_observer_peer_policy.py",
+                "scripts/android_qualification/test_observer_peer_policy.py",
+                "scripts/android_qualification/test_observer_endpoint_source.py",
+            )
+        ]
+        archived_paths = {surface["path"] for surface in retained_archived}
+        additional_archival_surfaces = [
+            surface
+            for surface in repository_checks.REQUIRED_SURFACES
+            if surface["classification"] == "archival_planning"
+            and surface["region"] == {"kind": "file"}
+            and surface["path"] not in archived_paths
+        ]
+        self.assertEqual(
+            current["surfaces"][issue28_end:],
+            [
+                *expected_readiness_surfaces,
+                *expected_peer_policy_surfaces,
+                *additional_archival_surfaces,
+            ],
+        )
         self.assertEqual(
             len(current["surfaces"]),
             len(retained_archived)
@@ -543,7 +598,9 @@ class CurrentNamingInventoryTests(unittest.TestCase):
             + len(expected_issue25)
             + len(expected_issue27)
             + len(expected_issue28)
-            + len(expected_readiness_surfaces),
+            + len(expected_readiness_surfaces)
+            + len(expected_peer_policy_surfaces)
+            + len(additional_archival_surfaces),
         )
 
     def test_issue25_files_are_active_whole_file_classifications(self) -> None:
@@ -900,6 +957,53 @@ class CliContractTests(unittest.TestCase):
         self.assertEqual(outputs[0], outputs[1])
         self.assertNotIn(str(ROOT), outputs[0])
         self.assertIn("relative/file", outputs[0])
+
+
+class ShellPipelineStatusTests(unittest.TestCase):
+    PIPELINE_CHECKS = {
+        "scripts/check_android_package.sh": (
+            "grep -x 'lib/arm64-v8a/libargus_bridge.so' >/dev/null",
+            "grep -x 'lib/arm64-v8a/libandroid_native_keyring_store.so' >/dev/null",
+            'grep -E "sdkVersion:\'30\'|minSdkVersion:\'30\'" >/dev/null',
+        ),
+        ("scripts/run_" + "pha" + "se_002_android_adaptive_ux_tests.sh"): (
+            "grep -E 'topResumedActivity=.*com\\.android\\.settings|mCurrentFocus=.*com\\.android\\.settings' >/dev/null",
+        ),
+        ("scripts/run_" + "pha" + "se_002_android_foreground_execution_tests.sh"): (
+            'grep -F "|${PACKAGE_ID}|" >/dev/null',
+            "grep -E 'com\\.google\\.android\\.permissioncontroller' >/dev/null",
+            "grep 'ArgusForegroundExecutionService' >/dev/null",
+        ),
+    }
+
+    def test_reviewed_pipelines_keep_full_stream_matching_under_pipefail(self) -> None:
+        early_exit_grep = re.compile(r"\|\s*(?:tr\s+[^|\n]+\|\s*)?grep\s+-[^\s]*q")
+
+        for relative_path, expected_matchers in self.PIPELINE_CHECKS.items():
+            with self.subTest(path=relative_path):
+                source = (ROOT / relative_path).read_text(encoding="utf-8")
+                self.assertIsNone(early_exit_grep.search(source))
+                for matcher in expected_matchers:
+                    self.assertIn(matcher, source)
+
+    def test_full_stream_match_preserves_producer_status(self) -> None:
+        def run_pipeline(pattern: str, producer_status: int) -> int:
+            producer = (
+                "import sys; sys.stdout.write('needle\\n' + 'filler\\n' * 16384); "
+                f"sys.stdout.flush(); sys.exit({producer_status})"
+            )
+            command = (
+                f"python3 -c {shlex.quote(producer)} | "
+                f"grep -F {shlex.quote(pattern)} >/dev/null"
+            )
+            return subprocess.run(
+                ["bash", "-o", "pipefail", "-c", command],
+                check=False,
+            ).returncode
+
+        self.assertEqual(run_pipeline("needle", 0), 0)
+        self.assertEqual(run_pipeline("absent", 0), 1)
+        self.assertEqual(run_pipeline("needle", 7), 7)
 
 
 if __name__ == "__main__":

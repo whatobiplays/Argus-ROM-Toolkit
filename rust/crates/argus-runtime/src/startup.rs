@@ -540,6 +540,13 @@ impl StartupCoordinator {
                 SqliteJobsQueries::new(executor.clone()),
                 unit_of_work.clone(),
             );
+            #[cfg(feature = "test-support")]
+            let local_filesystem_provider = self
+                .options
+                .local_filesystem_provider_for_tests
+                .clone()
+                .unwrap_or_default();
+            #[cfg(not(feature = "test-support"))]
             let local_filesystem_provider = InfraLocalFilesystemProvider::default();
             let library_service = LibraryService::new(
                 SqliteLibraryRootQueries::new(executor.clone()),

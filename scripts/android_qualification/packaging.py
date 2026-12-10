@@ -12,15 +12,20 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
 import hashlib
+import io
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import struct
 import subprocess
 import sys
+import threading
+import time
 from typing import Any, Iterable, Sequence
 import uuid
 import zipfile
@@ -31,6 +36,8 @@ ORDINARY_APPLICATION_ID = "com.argusromtoolkit.argus"
 QUALIFICATION_APPLICATION_ID_SUFFIX = ".qualification"
 QUALIFICATION_APPLICATION_ID = ORDINARY_APPLICATION_ID + QUALIFICATION_APPLICATION_ID_SUFFIX
 QUALIFICATION_BUILD_TYPE = "qualification"
+RELEASE_BUILD_TYPE = "release"
+RELEASE_APK_NAME = "app-release.apk"
 FLUTTER_BUILD_MODE = "release"
 MINIMUM_SDK = 30
 EXPECTED_MAIN_ACTIVITY = "com.argusromtoolkit.argus.MainActivity"
@@ -71,10 +78,35 @@ NATIVE_OUTPUT_MARKER = ".argus-native-build-output"
 NATIVE_OUTPUT_MARKER_CONTENT = "argus-native-build-output v1\n"
 APK_MAX_MEMBER_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
 APK_MAX_TOTAL_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+APK_MAX_FILE_BYTES = 512 * 1024 * 1024
+APK_MAX_ENTRIES = 50_000
+APK_MAX_DEX_CLASS_DEFINITIONS = 250_000
+APK_MAX_DEX_CLASS_NAME_BYTES = 4_096
+APK_MAX_DEX_TOTAL_CLASS_NAME_BYTES = 16 * 1024 * 1024
+MAX_STRUCTURED_JSON_BYTES = 16 * 1024 * 1024
+GIT_REVISION_STDOUT_MAX_BYTES = 64 * 1024
+GIT_STATUS_STDOUT_MAX_BYTES = 32 * 1024 * 1024
+GIT_TRACKED_INVENTORY_STDOUT_MAX_BYTES = 64 * 1024 * 1024
+GIT_UNTRACKED_INVENTORY_STDOUT_MAX_BYTES = 32 * 1024 * 1024
+GIT_BINARY_DIFF_STDOUT_MAX_BYTES = 128 * 1024 * 1024
+GIT_STDERR_MAX_BYTES = 1 * 1024 * 1024
+GIT_TIMEOUT_SECONDS = 60
+ANDROID_TOOL_STDOUT_MAX_BYTES = 64 * 1024 * 1024
+ANDROID_TOOL_STDERR_MAX_BYTES = 1 * 1024 * 1024
+ANDROID_TOOL_TIMEOUT_SECONDS = 180
+PROCESS_CAPTURE_CHUNK_BYTES = 64 * 1024
+PROCESS_CLEANUP_TIMEOUT_SECONDS = 5
 SOURCE_FINGERPRINT_VERSION = 2
+# Checkpoint evidence is hashed separately and must not change the code identity
+# embedded in the artifact that the evidence reviews.
+SOURCE_FINGERPRINT_EVIDENCE_ROOT = "docs/qualification/"
+SOURCE_FINGERPRINT_EVIDENCE_DIRECTORY_SUFFIX = "-evidence"
 ELF_MACHINE_AARCH64 = 183
 ELF_CLASS_64 = 2
 ELF_TYPE_SHARED = 3
+OBSERVER_MEASUREMENT_JNI_PREFIX = (
+    "Java_com_argusromtoolkit_argus_ObserverMeasurementNative_"
+)
 
 EXIT_VALIDATED = 0
 EXIT_INVALID_ARTIFACT = 1
@@ -89,6 +121,10 @@ class VerificationError(RuntimeError):
 
 class ToolingError(RuntimeError):
     """A required host inspection tool or input is unavailable."""
+
+
+class _BoundedProcessFailure(ToolingError):
+    """A packaging command exceeded a bound or could not be fully reaped."""
 
 
 @dataclass(frozen=True)
@@ -190,6 +226,7 @@ class NativeLibraryFacts:
     size_bytes: int
     elf: ElfInfo
     debug_sections: tuple[str, ...] = ()
+    observer_measurement_jni_symbols: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -240,6 +277,8 @@ class FlutterReleaseFacts:
 
 @dataclass(frozen=True)
 class ApkFacts:
+    """Package facts extracted from an APK for qualification and Release checks."""
+
     path: Path
     sha256: str
     size_bytes: int
@@ -254,6 +293,8 @@ class ApkFacts:
     apk_metadata: dict[str, str]
     provider_paths: tuple[tuple[str, str, str], ...]
     provider_paths_resource: str
+    dex_classes: tuple[str, ...] = ()
+    measurement_assets: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -279,16 +320,226 @@ class ComparisonFacts:
     revision: str
 
 
+def _git_stdout_limit(arguments: Sequence[str]) -> int:
+    """Choose a Git output ceiling for the source-state command being run."""
+
+    if arguments[:1] == ("status",):
+        return GIT_STATUS_STDOUT_MAX_BYTES
+    if arguments[:1] == ("ls-files",):
+        if "--others" in arguments:
+            return GIT_UNTRACKED_INVENTORY_STDOUT_MAX_BYTES
+        return GIT_TRACKED_INVENTORY_STDOUT_MAX_BYTES
+    if arguments[:1] == ("diff",) and "--binary" in arguments:
+        return GIT_BINARY_DIFF_STDOUT_MAX_BYTES
+    return GIT_REVISION_STDOUT_MAX_BYTES
+
+
+def _terminate_process_tree(process: subprocess.Popen[bytes]) -> None:
+    """Stop a packaging child and its POSIX descendants after a failed bound."""
+
+    try:
+        if os.name == "posix":
+            os.killpg(process.pid, signal.SIGKILL)
+        else:
+            process.kill()
+    except ProcessLookupError:
+        pass
+    except OSError:
+        try:
+            process.kill()
+        except OSError:
+            pass
+
+
+def _run_bounded_process(
+    command: Sequence[str],
+    *,
+    stdout_limit: int,
+    stderr_limit: int,
+    timeout_seconds: int | float,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    """Capture complete command output within fixed byte and time ceilings.
+
+    Both pipes are drained concurrently. If either stream crosses its limit,
+    the command is stopped and no partial output is returned as evidence.
+    """
+
+    if type(stdout_limit) is not int or stdout_limit < 0:
+        raise ValueError("stdout_limit must be a non-negative integer")
+    if type(stderr_limit) is not int or stderr_limit < 0:
+        raise ValueError("stderr_limit must be a non-negative integer")
+    if (
+        type(timeout_seconds) not in (int, float)
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds <= 0
+    ):
+        raise ValueError("timeout_seconds must be a finite positive number")
+
+    popen_options: dict[str, Any] = {
+        "cwd": cwd,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "close_fds": True,
+    }
+    if os.name == "posix":
+        popen_options["start_new_session"] = True
+    elif hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+        popen_options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+
+    process = subprocess.Popen(list(command), **popen_options)
+    assert process.stdout is not None and process.stderr is not None
+
+    captures = {"stdout": bytearray(), "stderr": bytearray()}
+    limits = {"stdout": stdout_limit, "stderr": stderr_limit}
+    abnormal_output = threading.Event()
+    overflow_streams: set[str] = set()
+    reader_errors: list[OSError] = []
+    reader_state_lock = threading.Lock()
+
+    def drain(name: str, stream: Any) -> None:
+        overflowed = False
+        try:
+            while True:
+                requested = PROCESS_CAPTURE_CHUNK_BYTES
+                if not overflowed:
+                    remaining = limits[name] - len(captures[name])
+                    requested = min(requested, remaining + 1)
+                chunk = stream.read(max(1, requested))
+                if not chunk:
+                    return
+                if overflowed:
+                    continue
+                remaining = limits[name] - len(captures[name])
+                if len(chunk) > remaining:
+                    if remaining:
+                        captures[name].extend(chunk[:remaining])
+                    overflowed = True
+                    with reader_state_lock:
+                        overflow_streams.add(name)
+                    abnormal_output.set()
+                else:
+                    captures[name].extend(chunk)
+        except (OSError, ValueError) as error:
+            with reader_state_lock:
+                reader_errors.append(error)
+            abnormal_output.set()
+
+    readers = [
+        threading.Thread(
+            target=drain,
+            args=("stdout", process.stdout),
+            name="packaging-stdout-reader",
+            daemon=True,
+        ),
+        threading.Thread(
+            target=drain,
+            args=("stderr", process.stderr),
+            name="packaging-stderr-reader",
+            daemon=True,
+        ),
+    ]
+    for reader in readers:
+        reader.start()
+
+    failure: str | None = None
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        while process.poll() is None:
+            if abnormal_output.is_set():
+                failure = "process output exceeded its limit or could not be captured"
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                failure = "process timed out"
+                break
+            try:
+                process.wait(timeout=min(remaining, 0.05))
+            except subprocess.TimeoutExpired:
+                continue
+
+        if failure is not None:
+            _terminate_process_tree(process)
+            cleanup_deadline = time.monotonic() + PROCESS_CLEANUP_TIMEOUT_SECONDS
+            if process.poll() is None:
+                try:
+                    process.wait(
+                        timeout=max(0.0, cleanup_deadline - time.monotonic())
+                    )
+                except subprocess.TimeoutExpired:
+                    failure = "process cleanup did not complete"
+            for reader in readers:
+                reader.join(max(0.0, cleanup_deadline - time.monotonic()))
+        else:
+            join_deadline = time.monotonic() + PROCESS_CLEANUP_TIMEOUT_SECONDS
+            for reader in readers:
+                reader.join(max(0.0, join_deadline - time.monotonic()))
+            if any(reader.is_alive() for reader in readers):
+                _terminate_process_tree(process)
+                cleanup_deadline = time.monotonic() + PROCESS_CLEANUP_TIMEOUT_SECONDS
+                if process.poll() is None:
+                    try:
+                        process.wait(
+                            timeout=max(0.0, cleanup_deadline - time.monotonic())
+                        )
+                    except subprocess.TimeoutExpired:
+                        failure = "process cleanup did not complete"
+                for reader in readers:
+                    reader.join(max(0.0, cleanup_deadline - time.monotonic()))
+
+        if any(reader.is_alive() for reader in readers) or process.poll() is None:
+            failure = "process cleanup did not complete"
+        if overflow_streams and failure is None:
+            names = " and ".join(sorted(overflow_streams))
+            failure = f"{names} output exceeded its configured limit"
+        elif reader_errors and failure is None:
+            failure = "process output capture failed"
+    except BaseException:
+        _terminate_process_tree(process)
+        try:
+            process.wait(timeout=PROCESS_CLEANUP_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    finally:
+        if all(not reader.is_alive() for reader in readers):
+            process.stdout.close()
+            process.stderr.close()
+
+    failures = [failure] if failure is not None else []
+    if overflow_streams:
+        names = " and ".join(sorted(overflow_streams))
+        failures.append(f"{names} output exceeded its configured limit")
+    if reader_errors:
+        failures.append("process output capture failed")
+    if process.poll() is None or any(reader.is_alive() for reader in readers):
+        failures.append("process cleanup did not complete")
+    if failures:
+        raise _BoundedProcessFailure("; ".join(dict.fromkeys(failures)))
+
+    return subprocess.CompletedProcess(
+        list(command),
+        process.returncode,
+        bytes(captures["stdout"]),
+        bytes(captures["stderr"]),
+    )
+
+
 def _run_git(root: Path, *arguments: str) -> bytes:
     try:
-        completed = subprocess.run(
+        completed = _run_bounded_process(
             ["git", *arguments],
             cwd=root,
-            check=False,
-            capture_output=True,
+            stdout_limit=_git_stdout_limit(arguments),
+            stderr_limit=GIT_STDERR_MAX_BYTES,
+            timeout_seconds=GIT_TIMEOUT_SECONDS,
         )
     except OSError as error:
         raise ToolingError("git is required to establish source provenance") from error
+    except _BoundedProcessFailure as error:
+        raise ToolingError(
+            f"git could not complete bounded source provenance: {error}"
+        ) from error
     if completed.returncode != 0:
         message = completed.stderr.decode("utf-8", "replace").strip()
         raise VerificationError(f"git could not read source provenance: {message}")
@@ -328,12 +579,35 @@ def _status_paths(raw: bytes) -> tuple[str, ...]:
     return tuple(sorted(set(paths)))
 
 
+def _is_checkpoint_evidence_path(path: str) -> bool:
+    if not path.startswith(SOURCE_FINGERPRINT_EVIDENCE_ROOT):
+        return False
+    directory = path[len(SOURCE_FINGERPRINT_EVIDENCE_ROOT) :].split("/", 1)[0]
+    return directory.endswith(SOURCE_FINGERPRINT_EVIDENCE_DIRECTORY_SUFFIX)
+
+
 def compute_source_state(root: Path) -> SourceState:
     """Fingerprint HEAD plus every tracked and untracked source change."""
 
     root = root.resolve()
     revision = _run_git(root, "rev-parse", "--verify", "HEAD").decode().strip()
     status = _run_git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    source_paths = tuple(
+        path
+        for path in _status_paths(status)
+        if not _is_checkpoint_evidence_path(path)
+    )
+    tracked = _run_git(root, "ls-files", "-z")
+    tracked_evidence = [
+        path.decode("utf-8", "surrogateescape")
+        for path in tracked.split(b"\0")
+        if path
+        and _is_checkpoint_evidence_path(path.decode("utf-8", "surrogateescape"))
+    ]
+    if tracked_evidence:
+        raise VerificationError(
+            "checkpoint evidence must remain outside the implementation source identity"
+        )
     # Full object IDs make the fingerprint independent of each checkout's Git
     # `core.abbrev` setting. The same baseline and working-tree bytes therefore
     # produce the same fingerprint in an independent CI checkout.
@@ -344,6 +618,8 @@ def compute_source_state(root: Path) -> SourceState:
         if not raw_name:
             continue
         name = raw_name.decode("utf-8", "surrogateescape")
+        if _is_checkpoint_evidence_path(name):
+            continue
         candidate = root / name
         if candidate.is_symlink():
             digest = _sha256_bytes(b"symlink\0" + os.readlink(candidate).encode())
@@ -380,12 +656,11 @@ def compute_source_state(root: Path) -> SourceState:
         + b"\0"
         + b"\0".join(untracked_parts)
     )
-    paths = _status_paths(status)
     return SourceState(
         revision=revision,
-        dirty=bool(status),
+        dirty=bool(source_paths),
         fingerprint=_sha256_bytes(payload),
-        changed_path_count=len(paths),
+        changed_path_count=len(source_paths),
     )
 
 
@@ -837,6 +1112,95 @@ def parse_elf_debug_sections(data: bytes) -> tuple[str, ...]:
     return tuple(found)
 
 
+def parse_elf_observer_measurement_jni_symbols(data: bytes) -> tuple[str, ...]:
+    """Read visible JNI exports from the ELF dynamic symbol table."""
+
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        raise VerificationError("native library is not an ELF file")
+    if data[4] != ELF_CLASS_64:
+        raise VerificationError("native library is not ELF64")
+
+    endian = "<" if data[5] == 1 else ">"
+    section_offset = struct.unpack_from(endian + "Q", data, 40)[0]
+    section_size, section_count, _ = struct.unpack_from(endian + "HHH", data, 58)
+    if section_offset == 0:
+        raise VerificationError("native library has no ELF dynamic symbol table")
+    if section_size < 64:
+        raise VerificationError("native library has a malformed ELF section table")
+    if section_offset + section_size > len(data):
+        raise VerificationError("native library has a truncated ELF section table")
+
+    def section_header(index: int) -> tuple[int, ...]:
+        return struct.unpack_from(
+            endian + "IIQQQQIIQQ", data, section_offset + section_size * index
+        )
+
+    first_section = section_header(0)
+    if section_count == 0:
+        section_count = first_section[5]
+    if section_count == 0:
+        raise VerificationError("native library has a malformed ELF section count")
+    if section_offset + section_size * section_count > len(data):
+        raise VerificationError("native library has a truncated ELF section table")
+    prefix = OBSERVER_MEASUREMENT_JNI_PREFIX.encode("ascii")
+    found: set[str] = set()
+    dynamic_symbol_table_found = False
+
+    for section_index in range(section_count):
+        section = section_header(section_index)
+        if section[1] != 11:  # SHT_DYNSYM
+            continue
+        dynamic_symbol_table_found = True
+        symbol_offset, symbol_size = section[4:6]
+        strings_index = section[6]
+        entry_size = section[9]
+        if strings_index >= section_count:
+            raise VerificationError("native library has a malformed ELF symbol string index")
+        string_section = section_header(strings_index)
+        if string_section[1] != 3:  # SHT_STRTAB
+            raise VerificationError("native library ELF symbols do not link to a string table")
+        string_offset, string_size = string_section[4:6]
+        if string_offset + string_size > len(data):
+            raise VerificationError("native library has a truncated ELF symbol string table")
+        if symbol_offset + symbol_size > len(data):
+            raise VerificationError("native library has a truncated ELF dynamic symbol table")
+        if entry_size < 24 or symbol_size % entry_size != 0:
+            raise VerificationError("native library has a malformed ELF dynamic symbol table")
+
+        strings = data[string_offset : string_offset + string_size]
+        for index in range(symbol_size // entry_size):
+            offset = symbol_offset + index * entry_size
+            name_index, info, other, section_index = struct.unpack_from(
+                endian + "IBBH", data, offset
+            )
+            binding = info >> 4
+            visibility = other & 0x3
+            if (
+                name_index == 0
+                or binding not in (1, 2)  # STB_GLOBAL or STB_WEAK
+                or visibility not in (0, 3)  # STV_DEFAULT or STV_PROTECTED
+                or section_index == 0  # SHN_UNDEF
+            ):
+                continue
+            if name_index >= len(strings):
+                raise VerificationError("native library has a malformed ELF symbol name")
+            name_end = strings.find(b"\0", name_index)
+            if name_end < 0:
+                raise VerificationError("native library has an unterminated ELF symbol name")
+            name = strings[name_index:name_end]
+            if name.startswith(prefix):
+                try:
+                    found.add(name.decode("ascii"))
+                except UnicodeDecodeError as error:
+                    raise VerificationError(
+                        "native library has a non-ASCII observer JNI symbol"
+                    ) from error
+
+    if not dynamic_symbol_table_found:
+        raise VerificationError("native library has no ELF dynamic symbol table")
+    return tuple(sorted(found))
+
+
 def parse_native_metadata(value: Any) -> NativeMetadata:
     if not isinstance(value, dict):
         raise VerificationError("native build metadata must be a JSON object")
@@ -928,8 +1292,17 @@ def parse_native_metadata(value: Any) -> NativeMetadata:
 
 def _read_json(path: Path, description: str) -> Any:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        with path.open("rb") as stream:
+            encoded = stream.read(MAX_STRUCTURED_JSON_BYTES + 1)
+    except OSError as error:
+        raise VerificationError(f"{description} is not valid readable JSON") from error
+    if len(encoded) > MAX_STRUCTURED_JSON_BYTES:
+        raise VerificationError(
+            f"{description} exceeds the {MAX_STRUCTURED_JSON_BYTES}-byte JSON limit"
+        )
+    try:
+        return json.loads(encoded.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as error:
         raise VerificationError(f"{description} is not valid readable JSON") from error
 
 
@@ -976,7 +1349,9 @@ def _resolve_tool(name: str, explicit: str | None, environment: str) -> Path:
     raise ToolingError(f"required Android inspection tool is missing: {name}")
 
 
-def resolve_tools(arguments: argparse.Namespace) -> dict[str, Path]:
+def resolve_tools(
+    arguments: argparse.Namespace, *, include_keytool: bool = True
+) -> dict[str, Path]:
     tools = {
         "aapt2": _resolve_tool("aapt2", getattr(arguments, "aapt2", None), "AAPT2"),
         "apksigner": _resolve_tool(
@@ -985,22 +1360,39 @@ def resolve_tools(arguments: argparse.Namespace) -> dict[str, Path]:
         "zipalign": _resolve_tool(
             "zipalign", getattr(arguments, "zipalign", None), "ZIPALIGN"
         ),
-        "keytool": _resolve_tool("keytool", getattr(arguments, "keytool", None), "KEYTOOL"),
     }
+    if include_keytool:
+        tools["keytool"] = _resolve_tool(
+            "keytool", getattr(arguments, "keytool", None), "KEYTOOL"
+        )
     return tools
+
+
+def _decode_tool_output(encoded: bytes) -> str:
+    """Apply the same locale decoding and universal-newline handling as text mode."""
+
+    with io.TextIOWrapper(io.BytesIO(encoded), newline=None) as stream:
+        return stream.read()
 
 
 def _run_tool(command: Sequence[str], description: str, allow_failure: bool = False) -> subprocess.CompletedProcess[str]:
     try:
-        completed = subprocess.run(
+        captured = _run_bounded_process(
             list(command),
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=180,
+            stdout_limit=ANDROID_TOOL_STDOUT_MAX_BYTES,
+            stderr_limit=ANDROID_TOOL_STDERR_MAX_BYTES,
+            timeout_seconds=ANDROID_TOOL_TIMEOUT_SECONDS,
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
+        stdout = _decode_tool_output(captured.stdout)
+        stderr = _decode_tool_output(captured.stderr)
+    except (OSError, _BoundedProcessFailure, UnicodeError) as error:
         raise ToolingError(f"could not run {description}") from error
+    completed = subprocess.CompletedProcess(
+        captured.args,
+        captured.returncode,
+        stdout,
+        stderr,
+    )
     if completed.returncode != 0 and not allow_failure:
         detail = (completed.stderr or completed.stdout).strip().splitlines()
         message = detail[-1] if detail else "no diagnostic"
@@ -1030,16 +1422,132 @@ def _validate_zip_member_sizes(infos: Iterable[zipfile.ZipInfo]) -> None:
             )
 
 
+def _preflight_zip_entry_count(stream: Any) -> int:
+    """Count central-directory entries before ZipFile allocates their metadata."""
+
+    try:
+        # Use the standard-library end-record decoder so comments and ZIP64
+        # archives follow the same layout rules as ZipFile itself.
+        end_record = zipfile._EndRecData(stream)
+        if end_record is None:
+            raise VerificationError(
+                "APK ZIP central directory inspection incomplete: end record missing"
+            )
+        entry_count = end_record[zipfile._ECD_ENTRIES_TOTAL]
+        entries_on_disk = end_record[zipfile._ECD_ENTRIES_THIS_DISK]
+        directory_size = end_record[zipfile._ECD_SIZE]
+        directory_offset = end_record[zipfile._ECD_OFFSET]
+        directory_location = end_record[zipfile._ECD_LOCATION]
+        disk_number = end_record[zipfile._ECD_DISK_NUMBER]
+        directory_disk = end_record[zipfile._ECD_DISK_START]
+    except VerificationError:
+        raise
+    except (IndexError, OSError, struct.error, TypeError, ValueError) as error:
+        raise VerificationError(
+            "APK ZIP central directory inspection incomplete: end record invalid"
+        ) from error
+
+    values = (
+        entry_count,
+        entries_on_disk,
+        directory_size,
+        directory_offset,
+        directory_location,
+        disk_number,
+        directory_disk,
+    )
+    if any(not isinstance(value, int) or isinstance(value, bool) for value in values):
+        raise VerificationError(
+            "APK ZIP central directory inspection incomplete: invalid metadata"
+        )
+    if disk_number != 0 or directory_disk != 0 or entries_on_disk != entry_count:
+        raise VerificationError("APK ZIP central directory spans multiple disks")
+    if entry_count > APK_MAX_ENTRIES:
+        raise VerificationError("APK ZIP entry-count limit exceeded")
+
+    concat = directory_location - directory_size - directory_offset
+    directory_start = directory_offset + concat
+    stream.seek(0, os.SEEK_END)
+    file_size = stream.tell()
+    directory_end = directory_start + directory_size
+    if (
+        concat < 0
+        or directory_start < 0
+        or directory_size < 0
+        or directory_end != directory_location
+        or directory_end > file_size
+    ):
+        raise VerificationError(
+            "APK ZIP central directory inspection incomplete: invalid bounds"
+        )
+
+    stream.seek(directory_start)
+    remaining = directory_size
+    observed_count = 0
+    while remaining:
+        header = stream.read(zipfile.sizeCentralDir)
+        if len(header) != zipfile.sizeCentralDir:
+            raise VerificationError(
+                "APK ZIP central directory inspection incomplete: truncated header"
+            )
+        try:
+            fields = struct.unpack(zipfile.structCentralDir, header)
+        except struct.error as error:
+            raise VerificationError(
+                "APK ZIP central directory inspection incomplete: invalid header"
+            ) from error
+        if fields[zipfile._CD_SIGNATURE] != zipfile.stringCentralDir:
+            raise VerificationError(
+                "APK ZIP central directory inspection incomplete: invalid signature"
+            )
+
+        variable_size = sum(
+            fields[index]
+            for index in (
+                zipfile._CD_FILENAME_LENGTH,
+                zipfile._CD_EXTRA_FIELD_LENGTH,
+                zipfile._CD_COMMENT_LENGTH,
+            )
+        )
+        record_size = zipfile.sizeCentralDir + variable_size
+        if record_size > remaining:
+            raise VerificationError(
+                "APK ZIP central directory inspection incomplete: truncated entry"
+            )
+        stream.seek(variable_size, os.SEEK_CUR)
+        remaining -= record_size
+        observed_count += 1
+        if observed_count > APK_MAX_ENTRIES:
+            raise VerificationError("APK ZIP entry-count limit exceeded")
+
+    if observed_count != entry_count:
+        raise VerificationError("APK ZIP central directory entry count mismatch")
+    return observed_count
+
+
 def _zip_entries(apk: Path) -> tuple[str, ...]:
     try:
-        with zipfile.ZipFile(apk) as archive:
-            infos = tuple(archive.infolist())
-            _validate_zip_member_sizes(infos)
-            broken = archive.testzip()
-            if broken is not None:
-                raise VerificationError(f"APK has a corrupt entry: {broken}")
-            names = tuple(info.filename for info in infos)
-    except (OSError, zipfile.BadZipFile) as error:
+        with apk.open("rb") as stream:
+            if os.fstat(stream.fileno()).st_size > APK_MAX_FILE_BYTES:
+                raise VerificationError("APK file-size limit exceeded")
+            entry_count = _preflight_zip_entry_count(stream)
+            stream.seek(0)
+            with zipfile.ZipFile(stream) as archive:
+                infos = tuple(archive.infolist())
+                if len(infos) > APK_MAX_ENTRIES:
+                    raise VerificationError("APK ZIP entry-count limit exceeded")
+                if len(infos) != entry_count:
+                    raise VerificationError(
+                        "APK ZIP central directory entry count changed during inspection"
+                    )
+                _validate_zip_member_sizes(infos)
+                broken = archive.testzip()
+                if broken is not None:
+                    raise VerificationError(f"APK has a corrupt entry: {broken}")
+                names = tuple(info.filename for info in infos)
+    except VerificationError:
+        raise
+    except (OSError, struct.error, zipfile.BadZipFile) as error:
         raise VerificationError("artifact is not a readable APK ZIP archive") from error
     if len(names) != len(set(names)):
         raise VerificationError("APK contains duplicate ZIP entries")
@@ -1048,11 +1556,137 @@ def _zip_entries(apk: Path) -> tuple[str, ...]:
 
 def _read_zip_entry(apk: Path, name: str) -> bytes:
     try:
-        with zipfile.ZipFile(apk) as archive:
-            _validate_zip_member_sizes((archive.getinfo(name),))
-            return archive.read(name)
-    except (KeyError, OSError, zipfile.BadZipFile) as error:
+        with apk.open("rb") as stream:
+            if os.fstat(stream.fileno()).st_size > APK_MAX_FILE_BYTES:
+                raise VerificationError("APK file-size limit exceeded")
+            entry_count = _preflight_zip_entry_count(stream)
+            stream.seek(0)
+            with zipfile.ZipFile(stream) as archive:
+                infos = tuple(archive.infolist())
+                if len(infos) > APK_MAX_ENTRIES:
+                    raise VerificationError("APK ZIP entry-count limit exceeded")
+                if len(infos) != entry_count:
+                    raise VerificationError(
+                        "APK ZIP central directory entry count changed during inspection"
+                    )
+                _validate_zip_member_sizes(infos)
+                return archive.read(name)
+    except VerificationError:
+        raise
+    except (KeyError, OSError, struct.error, zipfile.BadZipFile) as error:
         raise VerificationError(f"APK is missing readable entry: {name}") from error
+
+
+def _dex_string(data: bytes, offset: int, entry: str) -> tuple[str, int]:
+    length = 0
+    cursor = offset
+    for shift in range(0, 35, 7):
+        if cursor >= len(data):
+            raise VerificationError(f"APK DEX string is truncated: {entry}")
+        value = data[cursor]
+        cursor += 1
+        length |= (value & 0x7F) << shift
+        if value < 0x80:
+            break
+    else:
+        raise VerificationError(f"APK DEX string length is invalid: {entry}")
+    if length > APK_MAX_DEX_CLASS_NAME_BYTES:
+        raise VerificationError(f"APK DEX class name exceeds inspection limit: {entry}")
+    end = data.find(b"\0", cursor)
+    if end < 0:
+        raise VerificationError(f"APK DEX class name is unterminated: {entry}")
+    if end - cursor > APK_MAX_DEX_CLASS_NAME_BYTES:
+        raise VerificationError(f"APK DEX class name exceeds inspection limit: {entry}")
+    descriptor = data[cursor:end]
+    if not descriptor.startswith(b"L") or not descriptor.endswith(b";"):
+        raise VerificationError(f"APK DEX class descriptor is invalid: {entry}")
+    return descriptor.decode("utf-8", "surrogateescape"), len(descriptor)
+
+
+def _dex_class_descriptors(apk: Path, entries: tuple[str, ...]) -> tuple[str, ...]:
+    """Read class descriptors from bounded, standard DEX files in an APK."""
+
+    descriptors: list[str] = []
+    total_class_name_bytes = 0
+    for entry in entries:
+        if not re.fullmatch(r"classes(?:[2-9]|[1-9][0-9]+)?\.dex", entry):
+            continue
+        data = _read_zip_entry(apk, entry)
+        if (
+            len(data) < 112
+            or data[:4] != b"dex\n"
+            or data[4:7] not in {b"035", b"037", b"038", b"039", b"040"}
+            or data[7] != 0
+        ):
+            raise VerificationError(f"APK DEX header is unsupported or malformed: {entry}")
+        file_size, header_size, endian_tag = struct.unpack_from("<III", data, 32)
+        if file_size != len(data) or header_size != 112 or endian_tag != 0x12345678:
+            raise VerificationError(f"APK DEX header bounds are invalid: {entry}")
+
+        def read_table(size_offset: int, offset_offset: int, width: int, label: str):
+            count, offset = struct.unpack_from("<II", data, size_offset)
+            if count == 0:
+                if offset != 0:
+                    raise VerificationError(f"APK DEX {label} table is invalid: {entry}")
+            elif (
+                offset < header_size
+                or offset % 4 != 0
+                or offset > file_size
+                or count > (file_size - offset) // width
+            ):
+                raise VerificationError(
+                    f"APK DEX {label} table exceeds file bounds: {entry}"
+                )
+            return count, offset
+
+        string_count, string_offset = read_table(56, 60, 4, "string")
+        type_count, type_offset = read_table(64, 68, 4, "type")
+        class_count, class_offset = read_table(96, 100, 32, "class definition")
+        if len(descriptors) + class_count > APK_MAX_DEX_CLASS_DEFINITIONS:
+            raise VerificationError("APK DEX class-definition limit exceeded")
+        descriptor_cache: dict[int, str] = {}
+
+        for index in range(class_count):
+            class_index = struct.unpack_from("<I", data, class_offset + index * 32)[0]
+            if class_index >= type_count:
+                raise VerificationError(f"APK DEX class index is invalid: {entry}")
+            descriptor_index = struct.unpack_from(
+                "<I", data, type_offset + class_index * 4
+            )[0]
+            if descriptor_index >= string_count:
+                raise VerificationError(f"APK DEX descriptor index is invalid: {entry}")
+            string_data_offset = struct.unpack_from(
+                "<I", data, string_offset + descriptor_index * 4
+            )[0]
+            if string_data_offset >= file_size:
+                raise VerificationError(f"APK DEX string offset is invalid: {entry}")
+            descriptor = descriptor_cache.get(descriptor_index)
+            if descriptor is None:
+                descriptor, name_bytes = _dex_string(data, string_data_offset, entry)
+                total_class_name_bytes += name_bytes
+                if total_class_name_bytes > APK_MAX_DEX_TOTAL_CLASS_NAME_BYTES:
+                    raise VerificationError("APK DEX total class-name limit exceeded")
+                descriptor_cache[descriptor_index] = descriptor
+            descriptors.append(descriptor)
+    return tuple(descriptors)
+
+
+def _release_measurement_assets(
+    apk: Path, entries: tuple[str, ...]
+) -> tuple[str, ...]:
+    """Find measurement assets and JSON records within the APK size limits."""
+
+    prohibited: list[str] = []
+    for entry in entries:
+        if not entry.startswith("assets/"):
+            continue
+        if "measurement" in entry.casefold():
+            prohibited.append(entry)
+        elif entry.casefold().endswith(".json"):
+            content = _read_zip_entry(apk, entry).lower()
+            if b"measurement" in content or b"observermeasurement" in content:
+                prohibited.append(entry)
+    return tuple(prohibited)
 
 
 def _parse_properties(data: bytes) -> dict[str, str]:
@@ -1104,6 +1738,9 @@ def _native_library_facts(apk: Path, entries: tuple[str, ...]) -> dict[str, Nati
             size_bytes=len(data),
             elf=parse_elf_header(data),
             debug_sections=parse_elf_debug_sections(data),
+            observer_measurement_jni_symbols=(
+                parse_elf_observer_measurement_jni_symbols(data)
+            ),
         )
     return native_libraries
 
@@ -1164,9 +1801,16 @@ def _provider_paths(
     return tuple(result)
 
 
-def inspect_apk(apk: Path, tools: dict[str, Path]) -> ApkFacts:
+def inspect_apk(
+    apk: Path,
+    tools: dict[str, Path],
+    *,
+    require_qualification_record: bool = True,
+) -> ApkFacts:
+    """Collect bounded package, DEX, asset, and native-symbol facts."""
+
     if not apk.is_file():
-        raise VerificationError("qualification APK is missing")
+        raise VerificationError("APK is missing")
     entries = _zip_entries(apk)
     badging_result = _run_tool(
         [str(tools["aapt2"]), "dump", "badging", str(apk)],
@@ -1210,13 +1854,25 @@ def inspect_apk(apk: Path, tools: dict[str, Path]) -> ApkFacts:
         if BUILD_METADATA_ENTRY in entries
         else {}
     )
-    record_bytes = _read_zip_entry(apk, "assets/qualification-build.json")
-    try:
-        record = json.loads(record_bytes.decode("utf-8"))
-    except (UnicodeError, json.JSONDecodeError) as error:
-        raise VerificationError("embedded qualification build record is not valid JSON") from error
-    if not isinstance(record, dict):
-        raise VerificationError("embedded qualification build record must be an object")
+    record: dict[str, Any] = {}
+    record_entry = "assets/qualification-build.json"
+    if record_entry in entries:
+        record_bytes = _read_zip_entry(apk, record_entry)
+        try:
+            parsed_record = json.loads(record_bytes.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError) as error:
+            raise VerificationError(
+                "embedded qualification build record is not valid JSON"
+            ) from error
+        if not isinstance(parsed_record, dict):
+            raise VerificationError(
+                "embedded qualification build record must be an object"
+            )
+        record = parsed_record
+    elif require_qualification_record:
+        raise VerificationError("embedded qualification build record is missing")
+    dex_classes = _dex_class_descriptors(apk, entries)
+    measurement_assets = _release_measurement_assets(apk, entries)
     file_provider = next(
         (provider for provider in manifest.providers if provider.name == EXPECTED_FILE_PROVIDER),
         None,
@@ -1254,6 +1910,8 @@ def inspect_apk(apk: Path, tools: dict[str, Path]) -> ApkFacts:
         apk_metadata=apk_metadata,
         provider_paths=provider_paths,
         provider_paths_resource=resource_name,
+        dex_classes=dex_classes,
+        measurement_assets=measurement_assets,
     )
 
 
@@ -1651,6 +2309,207 @@ def validate_artifact(
         "APK build metadata version is unsupported",
         errors,
     )
+    errors.extend(_observer_measurement_isolation_errors(facts, "Qualification"))
+    return errors
+
+
+def _is_observer_measurement_name(name: str) -> bool:
+    """Identify component and class names reserved for observer measurement builds."""
+
+    normalized = name.casefold().replace("_", "").replace("-", "")
+    return "observermeasurement" in normalized
+
+
+def _observer_measurement_isolation_errors(
+    facts: ApkFacts,
+    artifact_name: str,
+) -> list[str]:
+    """Find measurement-only content that cannot ship in a production APK."""
+
+    errors: list[str] = []
+    components = (
+        *facts.manifest.activities,
+        *facts.manifest.services,
+        *facts.manifest.providers,
+        *facts.manifest.receivers,
+    )
+    for component in components:
+        if _is_observer_measurement_name(component.name):
+            errors.append(
+                f"{artifact_name} APK contains a prohibited measurement component: "
+                + component.name
+            )
+    for class_name in facts.dex_classes:
+        if _is_observer_measurement_name(class_name):
+            errors.append(
+                f"{artifact_name} APK contains a prohibited measurement class: "
+                + class_name
+            )
+    if facts.manifest.application_name and _is_observer_measurement_name(
+        facts.manifest.application_name
+    ):
+        errors.append(
+            f"{artifact_name} APK contains a prohibited measurement application class: "
+            + facts.manifest.application_name
+        )
+
+    measurement_assets = set(facts.measurement_assets)
+    measurement_assets.update(
+        entry
+        for entry in facts.entries
+        if entry.startswith("assets/") and "measurement" in entry.casefold()
+    )
+    for asset in sorted(measurement_assets):
+        errors.append(
+            f"{artifact_name} APK contains a prohibited measurement asset or record: "
+            + asset
+        )
+
+    for library_path, library in facts.native_libraries.items():
+        for symbol in library.observer_measurement_jni_symbols:
+            errors.append(
+                f"{artifact_name} APK exports a prohibited ObserverMeasurementNative "
+                f"JNI symbol: {library_path}:{symbol}"
+            )
+    return errors
+
+
+def validate_release_artifact(
+    facts: ApkFacts,
+    expected: ExpectedArtifact,
+    native: NativeMetadata,
+    root: Path,
+    gradle_output_metadata: Any,
+    current_source: SourceState,
+) -> list[str]:
+    """Validate Release identity, native source binding, signing, and APK contents."""
+
+    errors = _observer_measurement_isolation_errors(facts, "Release")
+    if "assets/qualification-build.json" in facts.entries or facts.build_record:
+        errors.append("Release APK contains an embedded qualification build record")
+
+    for condition, message in (
+        (native.source_revision == current_source.revision,
+         "native build source revision does not match current source"),
+        (native.source_dirty == current_source.dirty,
+         "native build source dirty state does not match current source"),
+        (native.source_fingerprint == current_source.fingerprint,
+         "native build source fingerprint does not match current source"),
+    ):
+        _require(condition, message, errors)
+
+    _require(
+        facts.flutter_release.release_payload,
+        "APK does not contain a Flutter Release AOT payload",
+        errors,
+    )
+    for condition, message in (
+        (expected.application_id == ORDINARY_APPLICATION_ID, "expected application ID is not production"),
+        (facts.badging.package_id == expected.application_id, "application ID mismatch"),
+        (facts.badging.version_code == expected.version_code, "versionCode mismatch"),
+        (facts.badging.version_name == expected.version_name, "versionName mismatch"),
+        (facts.badging.min_sdk == MINIMUM_SDK, "minSdkVersion mismatch"),
+        (facts.badging.native_codes == ("arm64-v8a",), "packaged native ABIs are not ARM64-only"),
+        (facts.apk_metadata.get("androidGradlePluginVersion") == read_android_gradle_plugin_version(root),
+         "APK build metadata Android Gradle Plugin version mismatch"),
+        (facts.apk_metadata.get("appMetadataVersion") == "1.1", "APK build metadata version is unsupported"),
+    ):
+        _require(condition, message, errors)
+
+    if not isinstance(gradle_output_metadata, dict):
+        errors.append("Gradle output metadata must be a JSON object")
+    else:
+        for condition, message in (
+            (gradle_output_metadata.get("variantName") == RELEASE_BUILD_TYPE,
+             "Gradle output is not the Release variant"),
+            (gradle_output_metadata.get("applicationId") == expected.application_id,
+             "Gradle output application ID mismatch"),
+            (isinstance(gradle_output_metadata.get("artifactType"), dict)
+             and gradle_output_metadata["artifactType"].get("type") == "APK",
+             "Gradle output is not an APK"),
+        ):
+            _require(condition, message, errors)
+        elements = gradle_output_metadata.get("elements")
+        if not isinstance(elements, list) or len(elements) != 1:
+            errors.append("Gradle Release output must contain exactly one APK")
+        elif not isinstance(elements[0], dict):
+            errors.append("Gradle Release APK element must be an object")
+        else:
+            element = elements[0]
+            for condition, message in (
+                (element.get("type") == "SINGLE", "Gradle Release output is not a single APK"),
+                (element.get("filters") == [], "Gradle Release output has APK filters"),
+                (element.get("outputFile") == RELEASE_APK_NAME, "Gradle output APK name mismatch"),
+                (type(element.get("versionCode")) is int
+                 and element.get("versionCode") == expected.version_code,
+                 "Gradle output versionCode mismatch"),
+                (element.get("versionName") == expected.version_name,
+                 "Gradle output versionName mismatch"),
+            ):
+                _require(condition, message, errors)
+
+    packaged_native = set(facts.native_libraries) - FLUTTER_RUNTIME_LIBRARIES
+    declared_native = set(native.libraries)
+    for library in REQUIRED_NATIVE_LIBRARIES:
+        if library not in packaged_native:
+            errors.append(f"missing native library: {library}")
+        if library not in declared_native:
+            errors.append(f"native build metadata is missing: {library}")
+    for missing in sorted(declared_native - packaged_native):
+        errors.append(f"declared native library is not packaged: {missing}")
+    for undeclared in sorted(packaged_native - declared_native):
+        errors.append(f"packaged native library is not declared: {undeclared}")
+    for library in sorted(packaged_native & declared_native):
+        actual = facts.native_libraries[library]
+        recorded = native.libraries[library]
+        if actual.sha256 != recorded.sha256:
+            errors.append(f"native library hash mismatch: {library}")
+        if actual.size_bytes != recorded.size_bytes:
+            errors.append(f"native library size mismatch: {library}")
+
+    unsupported_abis = {
+        parts[1]
+        for entry in facts.entries
+        if entry.startswith("lib/")
+        for parts in (entry.split("/"),)
+        if len(parts) >= 3 and parts[1] != "arm64-v8a"
+    }
+    _require(
+        not unsupported_abis,
+        "unexpected native ABI packaging: " + ", ".join(sorted(unsupported_abis)),
+        errors,
+    )
+
+    command = native.command
+    feature_options = ("--features", "--all-features", "--no-default-features")
+    for condition, message in (
+        (native.profile == "release", "native build profile is not release"),
+        ("--release" in command, "Cargo command did not request the release profile"),
+        ("--locked" in command, "Cargo command did not use the lockfile"),
+        ("--package" in command and "argus-bridge" in command,
+         "Cargo command did not build argus-bridge"),
+        (any(command[index:index + 2] == ("-t", "arm64-v8a")
+             for index in range(len(command) - 1)),
+         "Cargo command did not target arm64-v8a"),
+        (native.features == "default", "native build did not use production-default Cargo features"),
+        (not any(argument in feature_options
+                 or argument.startswith("--features=")
+                 or argument == "-F"
+                 or argument.startswith("-F") for argument in command),
+         "Cargo command selected non-default features"),
+    ):
+        _require(condition, message, errors)
+
+    reference = expected.signer_sha256.replace(":", "").strip().lower()
+    for condition, message in (
+        (bool(re.fullmatch(r"[0-9a-f]{64}", reference)),
+         "independent Release signer SHA-256 reference is invalid"),
+        (facts.signatures.verified, "APK signature is not valid"),
+        (facts.signatures.signer_count == 1, "APK must have exactly one signer"),
+        (facts.signatures.certificate_sha256 == reference,
+         "APK signer certificate fingerprint mismatch"),
+    ):
+        _require(condition, message, errors)
     return errors
 
 
@@ -2362,6 +3221,129 @@ def command_native_output_commit(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def release_build_record(
+    *,
+    apk: Path,
+    native_metadata: Path,
+    gradle_output_metadata: Path,
+    source: SourceState,
+    root: Path,
+) -> dict[str, Any]:
+    """Record hashes for the APK and sidecars that passed Release validation."""
+
+    def file_binding(path: Path) -> dict[str, Any]:
+        return {
+            "path": _safe_relative(path, root),
+            "sha256": sha256_file(path),
+            "size_bytes": path.stat().st_size,
+        }
+
+    return {
+        "schema_version": 1,
+        "verification_result": "ARTIFACT_VALIDATED",
+        "source": source_state_document(source),
+        "artifacts": {
+            "apk": file_binding(apk),
+            "native_metadata": file_binding(native_metadata),
+            "gradle_output_metadata": file_binding(gradle_output_metadata),
+        },
+    }
+
+
+def command_verify_release(arguments: argparse.Namespace) -> int:
+    """Inspect a distributable Release APK against its Gradle and native records."""
+
+    root = Path(arguments.root).resolve()
+    apk = Path(arguments.apk).resolve()
+    native_metadata_path = Path(arguments.native_metadata).resolve()
+    gradle_output_metadata_path = Path(arguments.gradle_output_metadata).resolve()
+    release_record_path = getattr(arguments, "release_record", None)
+    try:
+        signer_reference = arguments.expected_signer_sha256.replace(":", "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", signer_reference):
+            raise VerificationError(
+                "independent Release signer SHA-256 reference is invalid"
+            )
+        tools = resolve_tools(arguments, include_keytool=False)
+        record_input_hashes = None
+        if release_record_path:
+            record_input_hashes = {
+                "apk": sha256_file(apk),
+                "native_metadata": sha256_file(native_metadata_path),
+                "gradle_output_metadata": sha256_file(gradle_output_metadata_path),
+            }
+        current_source = compute_source_state(root)
+        native = read_native_metadata(native_metadata_path)
+        output_metadata = _read_json(
+            gradle_output_metadata_path,
+            "Gradle output metadata",
+        )
+        expected_version_name, expected_version_code = read_pubspec_version(root)
+        ordinary_id, qualification_id = read_gradle_identity(root)
+        if (
+            ordinary_id != ORDINARY_APPLICATION_ID
+            or qualification_id != QUALIFICATION_APPLICATION_ID
+        ):
+            raise VerificationError("source declares an unexpected application identity")
+        expected = ExpectedArtifact(
+            application_id=ORDINARY_APPLICATION_ID,
+            version_code=expected_version_code,
+            version_name=expected_version_name,
+            signer_sha256=signer_reference,
+        )
+        facts = inspect_apk(
+            apk,
+            tools,
+            require_qualification_record=False,
+        )
+        errors = validate_release_artifact(
+            facts,
+            expected,
+            native,
+            root,
+            output_metadata,
+            current_source,
+        )
+        if errors:
+            for error in errors:
+                print(f"Release artifact rejected: {error}", file=sys.stderr)
+            return EXIT_INVALID_ARTIFACT
+        if release_record_path:
+            record = release_build_record(
+                apk=apk,
+                native_metadata=native_metadata_path,
+                gradle_output_metadata=gradle_output_metadata_path,
+                source=current_source,
+                root=root,
+            )
+            if record_input_hashes is None or any(
+                record["artifacts"][name]["sha256"] != digest
+                for name, digest in record_input_hashes.items()
+            ) or record["artifacts"]["apk"]["sha256"] != facts.sha256:
+                raise VerificationError(
+                    "Release APK or metadata changed during inspection"
+                )
+            write_json(Path(release_record_path).resolve(), record)
+        print("Release APK verification: ARTIFACT_VALIDATED")
+        print(f"APK SHA-256: {facts.sha256}")
+        print(f"Package: {facts.badging.package_id}")
+        print(
+            "Version: versionCode=%s versionName=%s"
+            % (facts.badging.version_code, facts.badging.version_name)
+        )
+        print(f"Signer SHA-256: {facts.signatures.certificate_sha256}")
+        return EXIT_VALIDATED
+    except ToolingError as error:
+        print(f"Release inspection tooling unavailable: {error}", file=sys.stderr)
+        return EXIT_TOOLING
+    except VerificationError as error:
+        print(f"Release artifact rejected: {error}", file=sys.stderr)
+        return EXIT_INVALID_ARTIFACT
+    except (OSError, ValueError) as error:
+        print(f"Release artifact inspection failed: {error}", file=sys.stderr)
+        return EXIT_INVALID_ARTIFACT
+
+
 def command_verify(arguments: argparse.Namespace) -> int:
     root = Path(arguments.root).resolve()
     apk = Path(arguments.apk).resolve()
@@ -2552,6 +3534,36 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--zipalign", help="zipalign executable")
     verify.add_argument("--keytool", help="keytool executable")
     verify.set_defaults(handler=command_verify)
+
+    verify_release = subcommands.add_parser(
+        "verify-release",
+        help="independently inspect a distributable Release APK",
+    )
+    verify_release.add_argument("--root", default=".", help="repository root")
+    verify_release.add_argument("--apk", required=True, help="Release APK path")
+    verify_release.add_argument(
+        "--native-metadata",
+        required=True,
+        help="native Cargo build metadata path",
+    )
+    verify_release.add_argument(
+        "--gradle-output-metadata",
+        required=True,
+        help="Android Gradle output-metadata.json path",
+    )
+    verify_release.add_argument(
+        "--expected-signer-sha256",
+        required=True,
+        help="independent expected Release signer SHA-256",
+    )
+    verify_release.add_argument(
+        "--release-record",
+        help="write hashes for the validated APK and build metadata sidecars",
+    )
+    verify_release.add_argument("--aapt2", help="aapt2 executable")
+    verify_release.add_argument("--apksigner", help="apksigner executable")
+    verify_release.add_argument("--zipalign", help="zipalign executable")
+    verify_release.set_defaults(handler=command_verify_release)
     return parser
 
 

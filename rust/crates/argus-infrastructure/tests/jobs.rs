@@ -845,9 +845,10 @@ fn retained_library_refresh_history_returns_all_runs_from_one_snapshot() {
     assert!(encoded_text.starts_with(
         r#"{"retentionScope":"AllRetainedLibraryRefreshRunsAtSnapshot","snapshotStartedElapsedRealtimeMs":100,"snapshotFinishedElapsedRealtimeMs":120,"retainedJobCount":2,"jobs":[{"job":{"jobRunId":""#
     ));
-    assert!(encoded_text.contains(
-        r#""operationDetail":{"kind":"LibraryRefresh","detail":{"trigger":"manual","triggerRootId":null,"mode":"eligible_only""#
-    ));
+    assert!(
+        encoded_text
+            .contains(r#""operationDetail":{"kind":"LibraryRefresh","detail":{"exclusions":["#)
+    );
     let json: serde_json::Value =
         serde_json::from_slice(&encoded).expect("valid ObserverV1 history JSON");
     let members = |value: &serde_json::Value| {

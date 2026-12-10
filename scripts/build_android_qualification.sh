@@ -10,7 +10,8 @@ QUALIFICATION_APK="$QUALIFICATION_OUTPUT/argus-qualification.apk"
 QUALIFICATION_PROVENANCE="$QUALIFICATION_OUTPUT/argus-qualification-provenance.json"
 PREBUILD_SOURCE="$QUALIFICATION_OUTPUT/prebuild-source.json"
 NATIVE_METADATA="$ROOT_DIR/flutter/build/native-jni/release/native-build.json"
-RELEASE_APK="$ROOT_DIR/flutter/build/app/outputs/flutter-apk/app-release.apk"
+RELEASE_APK="$ROOT_DIR/flutter/build/app/outputs/apk/release/app-release.apk"
+RELEASE_APK_ALIAS="$ROOT_DIR/flutter/build/app/outputs/flutter-apk/app-release.apk"
 DEBUG_APK="$ROOT_DIR/flutter/build/app/outputs/flutter-apk/app-debug.apk"
 
 fail() {
@@ -112,12 +113,15 @@ fi
 # ignored prerequisites without packaging or signing an APK. Run it before
 # the source snapshot so generated Kotlin session state cannot race the build.
 
-# Capture the ordinary APK bytes before Flutter can touch the Android build.
-# The configuration-only prerequisite must leave both artifacts unchanged; a
-# later final check repeats this assertion after qualification packaging.
+# Keep both the Gradle Release output and Flutter's generic alias unchanged.
+# Check them after configuration and qualification packaging.
 release_before=""
 if [[ -f "$RELEASE_APK" ]]; then
   release_before="$(sha256_file "$RELEASE_APK")"
+fi
+release_alias_before=""
+if [[ -f "$RELEASE_APK_ALIAS" ]]; then
+  release_alias_before="$(sha256_file "$RELEASE_APK_ALIAS")"
 fi
 debug_before=""
 if [[ -f "$DEBUG_APK" ]]; then
@@ -140,6 +144,16 @@ if [[ -n "$release_before" ]]; then
 else
   [[ ! -f "$RELEASE_APK" ]] || \
     fail "Flutter configuration-only created an ordinary Release APK"
+fi
+if [[ -n "$release_alias_before" ]]; then
+  [[ -f "$RELEASE_APK_ALIAS" ]] || \
+    fail "Flutter configuration-only removed the existing generic Release APK alias"
+  release_alias_after_config="$(sha256_file "$RELEASE_APK_ALIAS")"
+  [[ "$release_alias_before" == "$release_alias_after_config" ]] || \
+    fail "Flutter configuration-only changed the existing generic Release APK alias"
+else
+  [[ ! -f "$RELEASE_APK_ALIAS" ]] || \
+    fail "Flutter configuration-only created the generic Release APK alias"
 fi
 if [[ -n "$debug_before" ]]; then
   [[ -f "$DEBUG_APK" ]] || \
@@ -192,6 +206,19 @@ if [[ -n "$release_before" ]]; then
   release_after="$(sha256_file "$RELEASE_APK")"
   [[ "$release_before" == "$release_after" ]] || \
     fail "qualification packaging changed the existing distributable Release APK"
+else
+  [[ ! -f "$RELEASE_APK" ]] || \
+    fail "qualification packaging created the distributable Release APK"
+fi
+if [[ -n "$release_alias_before" ]]; then
+  [[ -f "$RELEASE_APK_ALIAS" ]] || \
+    fail "the existing generic Release APK alias disappeared"
+  release_alias_after="$(sha256_file "$RELEASE_APK_ALIAS")"
+  [[ "$release_alias_before" == "$release_alias_after" ]] || \
+    fail "qualification packaging changed the existing generic Release APK alias"
+else
+  [[ ! -f "$RELEASE_APK_ALIAS" ]] || \
+    fail "qualification packaging created the generic Release APK alias"
 fi
 if [[ -n "$debug_before" ]]; then
   [[ -f "$DEBUG_APK" ]] || fail "the existing Debug APK disappeared"

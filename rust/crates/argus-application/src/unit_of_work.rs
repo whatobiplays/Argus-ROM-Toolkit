@@ -4,7 +4,7 @@ use crate::jobs::{
     JobRunRepository, LibraryScanAdmissionContextRepository, LibraryScanTargetRepository,
     RefreshIssueRepository, ScanRunRepository, SourceEntryRepository,
 };
-use crate::settings::AppearanceSettingsRepository;
+use crate::settings::{AppearanceSettingsRepository, ObserverDiagnosticsSettingsRepository};
 use crate::sources::{LibraryRootRepository, LibrarySourceRepository};
 use crate::{ApplicationPortError, ArtworkRepository, MetadataRepository, OperationContext};
 
@@ -81,6 +81,20 @@ pub trait UnitOfWork: Sized {
 
     /// Explicitly rolls back and consumes this scope.
     fn rollback(self) -> Result<(), ApplicationPortError>;
+}
+
+/// Adds the ObserverV1 diagnostics preference to transaction scopes that store it.
+///
+/// This extension keeps the base transaction contract unchanged for persistence
+/// adapters that do not own the application settings database.
+pub trait ObserverDiagnosticsUnitOfWork: UnitOfWork {
+    /// The short-lived diagnostics preference repository for this transaction.
+    type ObserverDiagnosticsRepository<'scope>: ObserverDiagnosticsSettingsRepository + 'scope
+    where
+        Self: 'scope;
+
+    /// Borrows the diagnostics preference repository from the active transaction.
+    fn observer_diagnostics_settings(&mut self) -> Self::ObserverDiagnosticsRepository<'_>;
 }
 
 /// Additive enrichment capability layered on the existing transaction scope.

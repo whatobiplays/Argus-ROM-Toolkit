@@ -1,0 +1,1 @@
+INSTRUMENTATION_STATUS: additionalTestOutputFile_ObserverResourceBenchmark_allActiveMembershipFreshProcess_iter000_2026-11-29-10-27-29.perfetto-trace=/storage/emulated/0/Android/media/com.argusromtoolkit.observermeasurement/ObserverResourceBenchmark_allActiveMembershipFreshProcess_iter000_2026-11-29-10-27-29.perfetto-trace

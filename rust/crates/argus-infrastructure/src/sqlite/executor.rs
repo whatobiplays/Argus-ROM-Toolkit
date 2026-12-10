@@ -4085,6 +4085,50 @@ mod observer_deadline_tests {
         );
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn runtime_database_identity_rejects_replacement_after_reopen() {
+        let directory = tempfile::tempdir().expect("temporary database directory");
+        let path = directory.path().join("identity.sqlite3");
+        let expected = {
+            let connection = rusqlite::Connection::open(&path).expect("database opens");
+            connection
+                .execute_batch("CREATE TABLE identity_probe (value INTEGER NOT NULL);")
+                .expect("initial database is created");
+            super::capture_runtime_database_identity(&path, &connection, 7)
+                .expect("initial runtime identity is captured")
+        };
+
+        let retained_path = directory.path().join("retained.sqlite3");
+        std::fs::rename(&path, &retained_path).expect("closed database can be displaced");
+        let replacement_connection =
+            rusqlite::Connection::open(&path).expect("replacement database opens");
+        replacement_connection
+            .execute_batch("CREATE TABLE identity_probe (value INTEGER NOT NULL);")
+            .expect("replacement database is created");
+
+        let lifecycle = super::ObserverReadLifecycle {
+            path: path.clone(),
+            runtime_generation: 7,
+            state: std::sync::Mutex::new(super::ObserverReadLifecycleState {
+                shutting_down: false,
+                active: false,
+                cancellation: None,
+                database_identity: Some(expected.clone()),
+            }),
+            changed: std::sync::Condvar::new(),
+        };
+
+        assert!(matches!(
+            super::verify_runtime_database_identity(
+                &replacement_connection,
+                &lifecycle,
+                &expected
+            ),
+            Err(SqliteExecutorError::DatabaseOpenFailed)
+        ));
+    }
+
     #[test]
     fn windows_file_id_rejects_unavailable_sentinels() {
         assert!(!super::windows_file_id_is_usable(&[0; 16]));

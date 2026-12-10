@@ -31,6 +31,7 @@ use super::jobs::map_persistence_operation_error;
 use super::unit_of_work::SqliteUnitOfWork;
 
 pub(super) enum BoundedLibraryPageError {
+    #[cfg(any(feature = "observer-measurement", feature = "observer-v1"))]
     Application(ApplicationPortError),
     Persistence(PersistenceError),
     ResourceLimitExceeded,
@@ -601,6 +602,7 @@ impl LogicalLibraryQueries for SqliteLogicalContentRepository<'_, '_> {
         self.list_games_with_projection_budget(query, None)
             .map_err(|error| match error {
                 BoundedLibraryPageError::Persistence(error) => error,
+                #[cfg(any(feature = "observer-measurement", feature = "observer-v1"))]
                 BoundedLibraryPageError::Application(_) => PersistenceError::CorruptOrIncompatible,
                 BoundedLibraryPageError::ResourceLimitExceeded => {
                     PersistenceError::CorruptOrIncompatible

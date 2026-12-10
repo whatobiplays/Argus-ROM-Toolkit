@@ -160,7 +160,6 @@
     {"path": ".github/workflows/ci.yml", "classification": "active", "region": {"kind": "yaml_job", "name": "android-readiness-probe"}},
     {"path": "scripts/android_qualification/generate_observer_peer_policy.py", "classification": "active", "region": {"kind": "file"}},
     {"path": "scripts/android_qualification/test_observer_peer_policy.py", "classification": "active", "region": {"kind": "file"}},
-    {"path": "scripts/android_qualification/test_observer_endpoint_source.py", "classification": "active", "region": {"kind": "file"}},
-    {"path": "docs/qualification/issue-76-slice-b-evidence/closure-20261205-final-v3/targeted-android-qualification-plan.md", "classification": "archival_planning", "region": {"kind": "file"}}
+    {"path": "scripts/android_qualification/test_observer_endpoint_source.py", "classification": "active", "region": {"kind": "file"}}
   ]
 }

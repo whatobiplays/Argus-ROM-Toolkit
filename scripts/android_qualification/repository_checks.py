@@ -220,10 +220,6 @@ REQUIRED_SURFACES = (
     _surface(PHYSICAL_SCENARIO_HELPER, "compatibility_only"),
     _surface(HISTORICAL_MANUAL_DOCUMENT, "archival_planning"),
     _surface(
-        "docs/qualification/issue-" + "76-sli" + "ce-b-evidence/closure-20261205-final-v3/targeted-android-qualification-plan.md",
-        "archival_planning",
-    ),
-    _surface(
         "docs/superpowers/specs/2026-08-30-pha" + "se-003-manual-qualification-closeout-design.md",
         "archival_planning",
     ),

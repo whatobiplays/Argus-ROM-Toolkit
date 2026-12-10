@@ -500,9 +500,13 @@ struct DatabaseFileIdentity {
     device: u64,
     #[cfg(unix)]
     inode: u64,
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    volume_serial_number: u64,
+    #[cfg(windows)]
+    file_id: [u8; 16],
+    #[cfg(not(any(unix, windows)))]
     length: u64,
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     modified: Option<std::time::SystemTime>,
 }
 
@@ -738,22 +742,88 @@ fn spawn_shutdown_cleanup_owner(
     feature = "observer-v1"
 ))]
 fn database_file_identity(path: &Path) -> Result<DatabaseFileIdentity, SqliteExecutorError> {
-    let metadata = std::fs::metadata(path).map_err(|_| SqliteExecutorError::DatabaseOpenFailed)?;
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::MetadataExt;
-        Ok(DatabaseFileIdentity {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        })
+        windows_database_file_identity(path)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(windows))]
     {
-        Ok(DatabaseFileIdentity {
-            length: metadata.len(),
-            modified: metadata.modified().ok(),
-        })
+        let metadata =
+            std::fs::metadata(path).map_err(|_| SqliteExecutorError::DatabaseOpenFailed)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(DatabaseFileIdentity {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(DatabaseFileIdentity {
+                length: metadata.len(),
+                modified: metadata.modified().ok(),
+            })
+        }
     }
+}
+
+#[cfg(any(
+    test,
+    all(
+        windows,
+        any(
+            feature = "test-support",
+            feature = "observer-measurement",
+            feature = "observer-v1"
+        )
+    )
+))]
+/// Returns false when Windows cannot provide a unique 128-bit file ID.
+fn windows_file_id_is_usable(file_id: &[u8; 16]) -> bool {
+    file_id != &[0; 16] && file_id != &[u8::MAX; 16]
+}
+
+#[cfg(all(
+    windows,
+    any(
+        feature = "test-support",
+        feature = "observer-measurement",
+        feature = "observer-v1"
+    )
+))]
+#[allow(unsafe_code)]
+fn windows_database_file_identity(
+    path: &Path,
+) -> Result<DatabaseFileIdentity, SqliteExecutorError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+
+    let file = std::fs::File::open(path).map_err(|_| SqliteExecutorError::DatabaseOpenFailed)?;
+    let mut information = FILE_ID_INFO::default();
+    let information_size = u32::try_from(std::mem::size_of::<FILE_ID_INFO>())
+        .map_err(|_| SqliteExecutorError::DatabaseOpenFailed)?;
+
+    // SAFETY: the owned file handle stays open, and `information` is a writable
+    // FILE_ID_INFO buffer whose size is passed to the Windows API.
+    let succeeded = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&mut information as *mut FILE_ID_INFO).cast(),
+            information_size,
+        )
+    };
+    if succeeded == 0 || !windows_file_id_is_usable(&information.FileId.Identifier) {
+        return Err(SqliteExecutorError::DatabaseOpenFailed);
+    }
+
+    Ok(DatabaseFileIdentity {
+        volume_serial_number: information.VolumeSerialNumber,
+        file_id: information.FileId.Identifier,
+    })
 }
 
 #[cfg(any(
@@ -913,7 +983,17 @@ enum ObserverCancellationState {
     ResponseCommitted,
 }
 
+#[cfg(any(
+    feature = "test-support",
+    feature = "observer-measurement",
+    feature = "observer-v1"
+))]
 type ObserverProgressHook = Arc<dyn Fn() + Send + Sync>;
+#[cfg(any(
+    feature = "test-support",
+    feature = "observer-measurement",
+    feature = "observer-v1"
+))]
 type ObserverWakeWaiter = Arc<dyn Fn() + Send + Sync>;
 
 /// Controls cancellation for one observer request.
@@ -3930,6 +4010,86 @@ mod observer_deadline_tests {
             })
             .expect("fixture schema and explicit checkpoint behavior are recorded");
         executor
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn database_file_identity_stays_stable_across_wal_checkpoint() {
+        let directory = tempfile::tempdir().expect("temporary database directory");
+        let path = directory.path().join("identity.sqlite3");
+        {
+            let connection = rusqlite::Connection::open(&path).expect("database opens");
+            connection
+                .execute_batch(
+                    "PRAGMA journal_mode = WAL;
+                     CREATE TABLE identity_probe (value BLOB NOT NULL);",
+                )
+                .expect("WAL fixture is created");
+        }
+
+        let before = super::database_file_identity(&path).expect("initial file identity");
+        let before_length = std::fs::metadata(&path)
+            .expect("initial database metadata")
+            .len();
+        {
+            let connection = rusqlite::Connection::open(&path).expect("database reopens");
+            connection
+                .execute(
+                    "INSERT INTO identity_probe(value) VALUES (?1)",
+                    [vec![b'x'; 32 * 1024]],
+                )
+                .expect("database write succeeds");
+            let busy: i64 = connection
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                .expect("WAL checkpoint succeeds");
+            assert_eq!(busy, 0, "checkpoint has no active readers");
+        }
+
+        let after = super::database_file_identity(&path).expect("post-checkpoint file identity");
+        let after_length = std::fs::metadata(&path)
+            .expect("post-checkpoint database metadata")
+            .len();
+        assert!(
+            after_length > before_length,
+            "checkpointed write changes database length"
+        );
+        assert_eq!(after, before, "in-place writes preserve file identity");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn database_file_identity_changes_when_database_is_replaced() {
+        let directory = tempfile::tempdir().expect("temporary database directory");
+        let path = directory.path().join("identity.sqlite3");
+        {
+            let connection = rusqlite::Connection::open(&path).expect("database opens");
+            connection
+                .execute_batch("CREATE TABLE identity_probe (value INTEGER NOT NULL);")
+                .expect("initial database is created");
+        }
+        let original = super::database_file_identity(&path).expect("initial file identity");
+
+        let retained_path = directory.path().join("retained.sqlite3");
+        std::fs::rename(&path, &retained_path).expect("original database remains available");
+        {
+            let connection = rusqlite::Connection::open(&path).expect("replacement database opens");
+            connection
+                .execute_batch("CREATE TABLE identity_probe (value INTEGER NOT NULL);")
+                .expect("replacement database is created");
+        }
+
+        let replacement = super::database_file_identity(&path).expect("replacement file identity");
+        assert_ne!(
+            replacement, original,
+            "replacement has a distinct file identity"
+        );
+    }
+
+    #[test]
+    fn windows_file_id_rejects_unavailable_sentinels() {
+        assert!(!super::windows_file_id_is_usable(&[0; 16]));
+        assert!(!super::windows_file_id_is_usable(&[u8::MAX; 16]));
+        assert!(super::windows_file_id_is_usable(&[0x5a; 16]));
     }
 
     #[test]

@@ -4120,11 +4120,7 @@ mod observer_deadline_tests {
         };
 
         assert!(matches!(
-            super::verify_runtime_database_identity(
-                &replacement_connection,
-                &lifecycle,
-                &expected
-            ),
+            super::verify_runtime_database_identity(&replacement_connection, &lifecycle, &expected),
             Err(SqliteExecutorError::DatabaseOpenFailed)
         ));
     }

@@ -32,7 +32,6 @@
     {"path": "docs/reference/qualification-design-decisions.md", "classification": "compatibility_only", "region": {"kind": "markdown_line", "text": "- Q112A: phase-neutral qualification outcomes and owner-approved assessments are consumed through a separate planning-layer mapping. The qualification system does not declare project phases or slices complete."}},
     {"path": "docs/reference/qualification-design-decisions.md", "classification": "compatibility_only", "region": {"kind": "markdown_line", "text": "4. For whole-release closeout, pending macOS UX scenarios remain mandatory even though initial automation delivery focuses on Android; separate the initial Android qualification milestone from a completed release assessment."}},
     {"path": "docs/reference/qualification-design-decisions.md", "classification": "compatibility_only", "region": {"kind": "markdown_line", "text": "- Q122A: first acceptance milestone is a real, authorized, isolated Android Release qualification session that validates artifact/fixture admission, one real product behavior, fail-fast behavior, durable evidence, safety cleanup and owner-review packet; deterministic host safety tests precede physical execution."}},
-    {"path": "docs/tasks/task-issue-95-qualification-audit.md", "classification": "active", "region": {"kind": "file"}},
     {"path": "docs/architecture/qualification-architecture.md", "classification": "active", "region": {"kind": "file"}},
     {"path": "docs/adr/adr-001-qualification-artifact-separation.md", "classification": "active", "region": {"kind": "file"}},
     {"path": "docs/specifications/cross-cutting/spec-x-003-qualification-contract.md", "classification": "active", "region": {"kind": "file"}},
@@ -161,6 +160,7 @@
     {"path": ".github/workflows/ci.yml", "classification": "active", "region": {"kind": "yaml_job", "name": "android-readiness-probe"}},
     {"path": "scripts/android_qualification/generate_observer_peer_policy.py", "classification": "active", "region": {"kind": "file"}},
     {"path": "scripts/android_qualification/test_observer_peer_policy.py", "classification": "active", "region": {"kind": "file"}},
-    {"path": "scripts/android_qualification/test_observer_endpoint_source.py", "classification": "active", "region": {"kind": "file"}}
+    {"path": "scripts/android_qualification/test_observer_endpoint_source.py", "classification": "active", "region": {"kind": "file"}},
+    {"path": "docs/tasks/task-issue-95-qualification-audit.md", "classification": "active", "region": {"kind": "file"}}
   ]
 }

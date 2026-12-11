@@ -187,7 +187,42 @@ void main() {
       expect(ci, contains('just check-android-contract'));
       expect(ci, contains('just build-android-debug'));
       expect(ci, contains('just check-android-package'));
-      expect(ci, contains('just test-android-qualification'));
+      expect(
+        ci,
+        contains(
+          '- name: Test Android qualification verifier\n'
+          '        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest '
+          'scripts.android_qualification.test_packaging',
+        ),
+      );
+      expect(
+        ci,
+        contains(
+          '- name: Run host-only probe and qualification tests\n'
+          '        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover '
+          "-s scripts/android_qualification -p 'test_*.py' -t .",
+        ),
+      );
+      expect(ci, contains('          just check'));
+      final justfile = File('../justfile').readAsStringSync();
+      expect(
+        justfile,
+        matches(
+          RegExp(r'^check:[^#\n]*[ \t]test(?=[ \t#]|$)', multiLine: true),
+        ),
+      );
+      expect(
+        justfile,
+        contains('\ntest:\n    just test-android-qualification\n'),
+      );
+      expect(
+        justfile,
+        contains(
+          '\ntest-android-qualification:\n'
+          '    PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover '
+          "-s scripts/android_qualification -p 'test_*.py' -t .",
+        ),
+      );
       expect(ci, contains('actions/upload-artifact@v4'));
       expect(ci, contains('ripgrep'));
       expect(ci, isNot(contains('avdmanager')));

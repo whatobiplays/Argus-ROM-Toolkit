@@ -2,6 +2,7 @@ package com.argusromtoolkit.argus
 
 import android.app.Application
 import android.content.pm.ApplicationInfo
+import android.util.Log
 import java.io.File
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.FlutterEngineCache
@@ -40,6 +41,12 @@ class ArgusApplication : Application() {
     lateinit var qualificationBridge: ArgusQualificationBridge
         private set
 
+    internal lateinit var observerEndpointController: ObserverV1EndpointController
+        private set
+
+    internal lateinit var observerDiagnosticsBridge: ArgusObserverDiagnosticsBridge
+        private set
+
     private var nativeKeyringInitialized = false
 
     /**
@@ -51,6 +58,7 @@ class ArgusApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        observerEndpointController = ObserverV1EndpointController(this)
         flutterEngine = FlutterEngine(this)
         GeneratedPluginRegistrant.registerWith(flutterEngine)
         platformBridge = ArgusPlatformBridge(
@@ -75,6 +83,10 @@ class ArgusApplication : Application() {
             foregroundExecutionHost = foregroundExecutionHost,
             isDebugBuild = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0,
         )
+        observerDiagnosticsBridge = ArgusObserverDiagnosticsBridge(
+            messenger = flutterEngine.dartExecutor.binaryMessenger,
+            endpoint = observerEndpointController,
+        )
         flutterEngine.dartExecutor.executeDartEntrypoint(
             DartExecutor.DartEntrypoint.createDefault(),
         )
@@ -94,7 +106,15 @@ class ArgusApplication : Application() {
         nativeKeyringInitialized = true
     }
 
+    override fun onTerminate() {
+        if (!observerDiagnosticsBridge.closeAndAwait()) {
+            Log.w(TAG, "Observer endpoint retirement did not complete.")
+        }
+        super.onTerminate()
+    }
+
     companion object {
         const val ENGINE_ID = "argus_primary_engine"
+        private const val TAG = "ArgusApplication"
     }
 }

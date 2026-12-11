@@ -7,11 +7,19 @@
 //! values produced here.
 
 use std::collections::BTreeMap;
+#[cfg(feature = "test-support")]
+use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(feature = "test-support")]
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path, PathBuf};
 #[cfg(target_os = "android")]
 use std::sync::OnceLock;
+#[cfg(feature = "test-support")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+#[cfg(feature = "test-support")]
+use std::time::Instant;
 use std::time::UNIX_EPOCH;
 
 #[cfg(target_os = "macos")]
@@ -34,11 +42,235 @@ use argus_application::{
     ProviderError, RelativeSourceLocator, ResolvedRoot, RootLocator, RootRelationship,
     SourceAccessError, SourceLocatorKey, SourceObservation, SourceReadHandle, ValidatedLocalRoot,
 };
+#[cfg(feature = "test-support")]
+use argus_application::{
+    RootResolutionDiagnostic, RootResolutionDiagnosticBranch, RootResolutionDiagnosticOutcome,
+    RootResolutionDiagnosticPhase,
+};
 
 const ROOT_LOCATOR_PREFIX: &str = "argus-local-root-v2";
 const BROWSE_LOCATION_PREFIX: &str = "argus-local-browse-v1";
 const BROWSE_CURSOR_PREFIX: &str = "argus-local-cursor-v1";
 const PRIMARY_VOLUME_ID: &str = "primary";
+
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+enum RootResolutionPhase {
+    ResolverEntry,
+    ResolverBranch,
+    LocatorDecode,
+    BookmarkPreparation,
+    BookmarkRestoration,
+    SecurityScopeActivation,
+    AuthorizedPathExtraction,
+    FilesystemValidation,
+    ResolvedStateInstallation,
+    ResolverExit,
+}
+
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+enum RootResolutionBranch {
+    MountedVolumeCoordinate,
+    FilesystemPath,
+    MacosAuthorizedBookmark,
+}
+
+#[derive(Clone, Copy)]
+enum RootResolutionOutcome {
+    Started,
+    Succeeded,
+    Failed,
+    Selected,
+}
+
+#[cfg(feature = "test-support")]
+const ROOT_RESOLUTION_DIAGNOSTIC_CAPACITY: usize = 32;
+
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+struct RootResolutionDiagnosticState {
+    events: VecDeque<RootResolutionDiagnostic>,
+    observer: Option<Arc<dyn Fn(RootResolutionDiagnostic) + Send + Sync>>,
+}
+
+#[derive(Default)]
+struct RootResolutionDiagnostics {
+    #[cfg(feature = "test-support")]
+    state: Mutex<RootResolutionDiagnosticState>,
+    #[cfg(feature = "test-support")]
+    dropped_events: AtomicU64,
+}
+
+impl RootResolutionDiagnostics {
+    fn record(
+        &self,
+        phase: RootResolutionPhase,
+        outcome: RootResolutionOutcome,
+        branch: Option<RootResolutionBranch>,
+        elapsed_micros: Option<u64>,
+        resolution_finished: bool,
+    ) {
+        #[cfg(feature = "test-support")]
+        {
+            let mut event = RootResolutionDiagnostic {
+                phase: match phase {
+                    RootResolutionPhase::ResolverEntry => {
+                        RootResolutionDiagnosticPhase::ResolverEntry
+                    }
+                    RootResolutionPhase::ResolverBranch => {
+                        RootResolutionDiagnosticPhase::ResolverBranch
+                    }
+                    RootResolutionPhase::LocatorDecode => {
+                        RootResolutionDiagnosticPhase::LocatorDecode
+                    }
+                    RootResolutionPhase::BookmarkPreparation => {
+                        RootResolutionDiagnosticPhase::BookmarkPreparation
+                    }
+                    RootResolutionPhase::BookmarkRestoration => {
+                        RootResolutionDiagnosticPhase::BookmarkRestoration
+                    }
+                    RootResolutionPhase::SecurityScopeActivation => {
+                        RootResolutionDiagnosticPhase::SecurityScopeActivation
+                    }
+                    RootResolutionPhase::AuthorizedPathExtraction => {
+                        RootResolutionDiagnosticPhase::AuthorizedPathExtraction
+                    }
+                    RootResolutionPhase::FilesystemValidation => {
+                        RootResolutionDiagnosticPhase::FilesystemValidation
+                    }
+                    RootResolutionPhase::ResolvedStateInstallation => {
+                        RootResolutionDiagnosticPhase::ResolvedStateInstallation
+                    }
+                    RootResolutionPhase::ResolverExit => {
+                        RootResolutionDiagnosticPhase::ResolverExit
+                    }
+                },
+                outcome: match outcome {
+                    RootResolutionOutcome::Started => RootResolutionDiagnosticOutcome::Started,
+                    RootResolutionOutcome::Succeeded => RootResolutionDiagnosticOutcome::Succeeded,
+                    RootResolutionOutcome::Failed => RootResolutionDiagnosticOutcome::Failed,
+                    RootResolutionOutcome::Selected => RootResolutionDiagnosticOutcome::Selected,
+                },
+                branch: branch.map(|branch| match branch {
+                    RootResolutionBranch::MountedVolumeCoordinate => {
+                        RootResolutionDiagnosticBranch::MountedVolumeCoordinate
+                    }
+                    RootResolutionBranch::FilesystemPath => {
+                        RootResolutionDiagnosticBranch::FilesystemPath
+                    }
+                    RootResolutionBranch::MacosAuthorizedBookmark => {
+                        RootResolutionDiagnosticBranch::MacosAuthorizedBookmark
+                    }
+                }),
+                elapsed_micros,
+                diagnostics_complete: true,
+                dropped_events: self.dropped_events.load(Ordering::Relaxed),
+                resolution_finished,
+            };
+
+            let observer = match self.state.try_lock() {
+                Ok(mut state) => {
+                    if state.events.len() == ROOT_RESOLUTION_DIAGNOSTIC_CAPACITY {
+                        state.events.pop_front();
+                        self.dropped_events.fetch_add(1, Ordering::Relaxed);
+                    }
+                    event.dropped_events = self.dropped_events.load(Ordering::Relaxed);
+                    event.diagnostics_complete = event.dropped_events == 0;
+                    state.events.push_back(event);
+                    state.observer.clone()
+                }
+                Err(_) => {
+                    self.dropped_events.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            };
+            if let Some(observer) = observer
+                && catch_unwind(AssertUnwindSafe(|| observer(event))).is_err()
+            {
+                self.dropped_events.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        #[cfg(not(feature = "test-support"))]
+        let _ = (phase, outcome, branch, elapsed_micros, resolution_finished);
+    }
+
+    fn begin(&self) {
+        self.record(
+            RootResolutionPhase::ResolverEntry,
+            RootResolutionOutcome::Started,
+            None,
+            None,
+            false,
+        );
+    }
+
+    fn select_branch(&self, branch: RootResolutionBranch) {
+        self.record(
+            RootResolutionPhase::ResolverBranch,
+            RootResolutionOutcome::Selected,
+            Some(branch),
+            None,
+            false,
+        );
+    }
+
+    fn finish(&self, succeeded: bool, elapsed_micros: Option<u64>) {
+        self.record(
+            RootResolutionPhase::ResolverExit,
+            if succeeded {
+                RootResolutionOutcome::Succeeded
+            } else {
+                RootResolutionOutcome::Failed
+            },
+            None,
+            elapsed_micros,
+            true,
+        );
+    }
+
+    fn measure<T, E>(
+        &self,
+        phase: RootResolutionPhase,
+        operation: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        #[cfg(feature = "test-support")]
+        let started = Instant::now();
+        self.record(phase, RootResolutionOutcome::Started, None, None, false);
+        let result = operation();
+        #[cfg(feature = "test-support")]
+        let elapsed_micros = Some(duration_micros(started.elapsed()));
+        #[cfg(not(feature = "test-support"))]
+        let elapsed_micros = None;
+        self.record(
+            phase,
+            if result.is_ok() {
+                RootResolutionOutcome::Succeeded
+            } else {
+                RootResolutionOutcome::Failed
+            },
+            None,
+            elapsed_micros,
+            false,
+        );
+        result
+    }
+
+    #[cfg(feature = "test-support")]
+    fn set_observer(&self, observer: Arc<dyn Fn(RootResolutionDiagnostic) + Send + Sync>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.observer = Some(observer);
+        } else {
+            self.dropped_events.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(feature = "test-support")]
+fn duration_micros(duration: std::time::Duration) -> u64 {
+    duration.as_micros().min(u64::MAX as u128) as u64
+}
 
 #[cfg(target_os = "macos")]
 const MACOS_ROOT_LOCATOR_PREFIX: &str = "argus.local.macos-root.v1";
@@ -75,7 +307,8 @@ pub struct LocalFilesystemSourceAccess {
     locator: String,
     resolved_root: Mutex<Option<ResolvedRootState>>,
     mounted_volumes: Option<Arc<RwLock<MountedVolumeRegistry>>>,
-    #[cfg(all(test, target_os = "macos"))]
+    root_resolution_diagnostics: RootResolutionDiagnostics,
+    #[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
     test_bookmark_resolver: Option<TestBookmarkResolver>,
 }
 
@@ -88,15 +321,15 @@ struct ResolvedRootState {
 #[cfg(target_os = "macos")]
 struct MacosSecurityScope {
     url: Retained<NSURL>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     test_stop_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
 type TestBookmarkResolver =
     Arc<dyn Fn(&[u8]) -> Result<MacosSecurityScope, SourceAccessError> + Send + Sync>;
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
 impl MacosSecurityScope {
     fn test_started(url: Retained<NSURL>, stop_count: Arc<std::sync::atomic::AtomicUsize>) -> Self {
         Self {
@@ -110,7 +343,7 @@ impl MacosSecurityScope {
 #[allow(unsafe_code)]
 impl Drop for MacosSecurityScope {
     fn drop(&mut self) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(stop_count) = self.test_stop_count.take() {
             stop_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
@@ -276,9 +509,21 @@ impl LocalFilesystemSourceAccess {
             locator: locator.as_provider_value().to_owned(),
             resolved_root: Mutex::new(None),
             mounted_volumes,
-            #[cfg(all(test, target_os = "macos"))]
+            root_resolution_diagnostics: RootResolutionDiagnostics::default(),
+            #[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
             test_bookmark_resolver: None,
         }
+    }
+
+    #[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
+    fn new_with_registry_and_test_bookmark_resolver(
+        locator: &RootLocator,
+        mounted_volumes: Option<Arc<RwLock<MountedVolumeRegistry>>>,
+        resolver: TestBookmarkResolver,
+    ) -> Self {
+        let mut access = Self::new_with_registry(locator, mounted_volumes);
+        access.test_bookmark_resolver = Some(resolver);
+        access
     }
 
     #[cfg(all(test, target_os = "macos"))]
@@ -290,6 +535,7 @@ impl LocalFilesystemSourceAccess {
             locator: locator.as_provider_value().to_owned(),
             resolved_root: Mutex::new(None),
             mounted_volumes: None,
+            root_resolution_diagnostics: RootResolutionDiagnostics::default(),
             test_bookmark_resolver: Some(resolver),
         }
     }
@@ -297,23 +543,57 @@ impl LocalFilesystemSourceAccess {
 
 impl LibrarySourceAccess for LocalFilesystemSourceAccess {
     fn resolve_root(&self) -> Result<ResolvedRoot, SourceAccessError> {
-        #[cfg(all(test, target_os = "macos"))]
-        let resolved = match self.test_bookmark_resolver.as_deref() {
-            Some(resolver) => resolve_locator_path_with_bookmark_resolver(
+        #[cfg(feature = "test-support")]
+        let resolution_started = Instant::now();
+        self.root_resolution_diagnostics.begin();
+        let result = (|| -> Result<ResolvedRoot, SourceAccessError> {
+            #[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
+            let resolved = match self.test_bookmark_resolver.as_deref() {
+                Some(resolver) => resolve_locator_path_with_bookmark_resolver(
+                    &self.locator,
+                    self.mounted_volumes.as_ref(),
+                    resolver,
+                    &self.root_resolution_diagnostics,
+                )?,
+                None => resolve_locator_path(
+                    &self.locator,
+                    self.mounted_volumes.as_ref(),
+                    &self.root_resolution_diagnostics,
+                )?,
+            };
+            #[cfg(not(all(any(test, feature = "test-support"), target_os = "macos")))]
+            let resolved = resolve_locator_path(
                 &self.locator,
                 self.mounted_volumes.as_ref(),
-                resolver,
-            )?,
-            None => resolve_locator_path(&self.locator, self.mounted_volumes.as_ref())?,
-        };
-        #[cfg(not(all(test, target_os = "macos")))]
-        let resolved = resolve_locator_path(&self.locator, self.mounted_volumes.as_ref())?;
-        let token = resolved.path.to_string_lossy().into_owned();
-        *self
-            .resolved_root
-            .lock()
-            .map_err(|_| SourceAccessError::IoFailure)? = Some(resolved);
-        Ok(ResolvedRoot::from_provider(token))
+                &self.root_resolution_diagnostics,
+            )?;
+            self.root_resolution_diagnostics.measure(
+                RootResolutionPhase::ResolvedStateInstallation,
+                || {
+                    let token = resolved.path.to_string_lossy().into_owned();
+                    *self
+                        .resolved_root
+                        .lock()
+                        .map_err(|_| SourceAccessError::IoFailure)? = Some(resolved);
+                    Ok(ResolvedRoot::from_provider(token))
+                },
+            )
+        })();
+        #[cfg(feature = "test-support")]
+        let elapsed_micros = Some(duration_micros(resolution_started.elapsed()));
+        #[cfg(not(feature = "test-support"))]
+        let elapsed_micros = None;
+        self.root_resolution_diagnostics
+            .finish(result.is_ok(), elapsed_micros);
+        result
+    }
+
+    #[cfg(feature = "test-support")]
+    fn set_root_resolution_diagnostic_observer_for_tests(
+        &self,
+        observer: Arc<dyn Fn(RootResolutionDiagnostic) + Send + Sync>,
+    ) {
+        self.root_resolution_diagnostics.set_observer(observer);
     }
 
     fn enumerate_root_direct_children(
@@ -1056,7 +1336,7 @@ fn classify_access_error(error: std::io::Error) -> SourceAccessError {
 }
 
 /// The concrete local-filesystem provider adapter.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LocalFilesystemProvider {
     mounted_volumes: Arc<RwLock<MountedVolumeRegistry>>,
     /// One-shot forced failure for execution-scoped access opening.
@@ -1066,6 +1346,17 @@ pub struct LocalFilesystemProvider {
     /// access that cannot be opened.
     #[cfg(feature = "test-support")]
     forced_open_failure: Arc<std::sync::Mutex<Option<SourceAccessError>>>,
+    #[cfg(all(feature = "test-support", target_os = "macos"))]
+    test_bookmark_resolver: Option<TestBookmarkResolver>,
+}
+
+impl std::fmt::Debug for LocalFilesystemProvider {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LocalFilesystemProvider")
+            .field("mounted_volumes", &self.mounted_volumes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for LocalFilesystemProvider {
@@ -1074,6 +1365,8 @@ impl Default for LocalFilesystemProvider {
             mounted_volumes: mounted_volume_registry(),
             #[cfg(feature = "test-support")]
             forced_open_failure: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(all(feature = "test-support", target_os = "macos"))]
+            test_bookmark_resolver: None,
         }
     }
 }
@@ -1133,7 +1426,16 @@ impl LocalFilesystemProviderPort for LocalFilesystemProvider {
     }
 
     fn compare_roots(&self, left: &RootLocator, right: &RootLocator) -> RootRelationship {
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+        {
+            if let Some(resolve_bookmark) = self.test_bookmark_resolver.as_deref() {
+                compare_roots_with_bookmark_resolver(left, right, resolve_bookmark)
+            } else {
+                compare_roots_with_bookmark_resolver(left, right, &resolve_macos_bookmark)
+            }
+        }
+
+        #[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
         {
             compare_roots_with_bookmark_resolver(left, right, &resolve_macos_bookmark)
         }
@@ -1212,10 +1514,44 @@ impl LocalFilesystemProvider {
     /// interface. Keeping construction here ensures stable provider locators
     /// resolve against the same mount snapshot used by library operations.
     pub fn open_source_access(&self, locator: &RootLocator) -> LocalFilesystemSourceAccess {
+        #[cfg(all(feature = "test-support", target_os = "macos"))]
+        if let Some(resolver) = &self.test_bookmark_resolver {
+            return LocalFilesystemSourceAccess::new_with_registry_and_test_bookmark_resolver(
+                locator,
+                Some(Arc::clone(&self.mounted_volumes)),
+                Arc::clone(resolver),
+            );
+        }
         LocalFilesystemSourceAccess::new_with_registry(
             locator,
             Some(Arc::clone(&self.mounted_volumes)),
         )
+    }
+
+    /// Uses path-backed bookmark data in macOS runtime integration tests.
+    ///
+    /// This replaces only native bookmark restoration. Locator decoding,
+    /// authorization matching, filesystem validation, and scoped access
+    /// ownership continue through the production adapter.
+    #[cfg(all(feature = "test-support", target_os = "macos"))]
+    #[doc(hidden)]
+    pub fn with_test_bookmark_restoration_for_tests(mut self) -> Self {
+        let stopped_scopes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        self.test_bookmark_resolver = Some(Arc::new(move |authorization| {
+            let path = std::str::from_utf8(authorization)
+                .map(PathBuf::from)
+                .map_err(|_| SourceAccessError::AuthorizationUnavailable)?;
+            if !path.is_absolute() {
+                return Err(SourceAccessError::AuthorizationUnavailable);
+            }
+            let url = NSURL::from_directory_path(&path)
+                .ok_or(SourceAccessError::AuthorizationUnavailable)?;
+            Ok(MacosSecurityScope::test_started(
+                url,
+                Arc::clone(&stopped_scopes),
+            ))
+        }));
+        self
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1260,6 +1596,13 @@ impl LocalFilesystemProvider {
         if !path.is_absolute() {
             return Err(ProviderError::InvalidSelection);
         }
+        #[cfg(all(feature = "test-support", target_os = "macos"))]
+        let scope = match self.test_bookmark_resolver.as_deref() {
+            Some(resolver) => resolver(authorization),
+            None => resolve_macos_bookmark(authorization),
+        }
+        .map_err(|_| ProviderError::PermissionDenied)?;
+        #[cfg(not(all(feature = "test-support", target_os = "macos")))]
         let scope =
             resolve_macos_bookmark(authorization).map_err(|_| ProviderError::PermissionDenied)?;
         let authorized_path = macos_url_path(&scope.url).ok_or(ProviderError::PermissionDenied)?;
@@ -1503,7 +1846,7 @@ fn resolve_browse_path(
         .get(&coordinate.provider_volume_id)
         .cloned()
         .ok_or(ProviderError::Unavailable)?;
-    let path = resolve_volume_relative_path(&volume, &coordinate.relative)
+    let path = resolve_volume_relative_path(&volume, &coordinate.relative, None)
         .map_err(map_browse_access_error)?;
     Ok((volume, path))
 }
@@ -1511,34 +1854,51 @@ fn resolve_browse_path(
 fn resolve_volume_relative_path(
     volume: &MountedVolume,
     relative: &Path,
+    diagnostics: Option<&RootResolutionDiagnostics>,
 ) -> Result<PathBuf, SourceAccessError> {
-    let components = relative_components(relative).ok_or(SourceAccessError::InvalidLocator)?;
-    let mut candidate = volume.canonical_mount_path.clone();
-    for component in components {
-        candidate.push(&component);
-        let metadata = std::fs::symlink_metadata(&candidate).map_err(classify_access_error)?;
-        if is_link_like(&metadata) {
+    let validate = || {
+        let components = relative_components(relative).ok_or(SourceAccessError::InvalidLocator)?;
+        let mut candidate = volume.canonical_mount_path.clone();
+        for component in components {
+            candidate.push(&component);
+            let metadata = std::fs::symlink_metadata(&candidate).map_err(classify_access_error)?;
+            if is_link_like(&metadata) {
+                return Err(SourceAccessError::InvalidLocator);
+            }
+        }
+        let canonical = std::fs::canonicalize(&candidate).map_err(classify_access_error)?;
+        if !canonical.starts_with(&volume.canonical_mount_path) {
             return Err(SourceAccessError::InvalidLocator);
         }
+        let metadata = std::fs::symlink_metadata(&canonical).map_err(classify_access_error)?;
+        if is_link_like(&metadata) || !metadata.is_dir() {
+            return Err(SourceAccessError::InvalidLocator);
+        }
+        std::fs::read_dir(&canonical).map_err(classify_access_error)?;
+        Ok(canonical)
+    };
+    match diagnostics {
+        Some(diagnostics) => {
+            diagnostics.measure(RootResolutionPhase::FilesystemValidation, validate)
+        }
+        None => validate(),
     }
-    let canonical = std::fs::canonicalize(&candidate).map_err(classify_access_error)?;
-    if !canonical.starts_with(&volume.canonical_mount_path) {
-        return Err(SourceAccessError::InvalidLocator);
-    }
-    let metadata = std::fs::symlink_metadata(&canonical).map_err(classify_access_error)?;
-    if is_link_like(&metadata) || !metadata.is_dir() {
-        return Err(SourceAccessError::InvalidLocator);
-    }
-    std::fs::read_dir(&canonical).map_err(classify_access_error)?;
-    Ok(canonical)
 }
 
 #[cfg(target_os = "macos")]
 fn resolve_locator_path(
     locator: &str,
     mounted_volumes: Option<&Arc<RwLock<MountedVolumeRegistry>>>,
+    diagnostics: &RootResolutionDiagnostics,
 ) -> Result<ResolvedRootState, SourceAccessError> {
-    resolve_locator_path_with_bookmark_resolver(locator, mounted_volumes, &resolve_macos_bookmark)
+    let resolve_bookmark =
+        |authorization: &[u8]| resolve_macos_bookmark_with_diagnostics(authorization, diagnostics);
+    resolve_locator_path_with_bookmark_resolver(
+        locator,
+        mounted_volumes,
+        &resolve_bookmark,
+        diagnostics,
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -1546,47 +1906,57 @@ fn resolve_locator_path_with_bookmark_resolver(
     locator: &str,
     mounted_volumes: Option<&Arc<RwLock<MountedVolumeRegistry>>>,
     resolve_bookmark: &dyn Fn(&[u8]) -> Result<MacosSecurityScope, SourceAccessError>,
+    diagnostics: &RootResolutionDiagnostics,
 ) -> Result<ResolvedRootState, SourceAccessError> {
     if locator.starts_with(ROOT_LOCATOR_PREFIX) {
-        let coordinate = decode_coordinate(locator, ROOT_LOCATOR_PREFIX)
-            .ok_or(SourceAccessError::InvalidLocator)?;
+        diagnostics.select_branch(RootResolutionBranch::MountedVolumeCoordinate);
+        let coordinate = diagnostics.measure(RootResolutionPhase::LocatorDecode, || {
+            decode_coordinate(locator, ROOT_LOCATOR_PREFIX).ok_or(SourceAccessError::InvalidLocator)
+        })?;
         let registry = mounted_volumes.ok_or(SourceAccessError::SourceUnavailable)?;
         let registry = registry.read().map_err(|_| SourceAccessError::IoFailure)?;
         let volume = registry
             .volumes
             .get(&coordinate.provider_volume_id)
             .ok_or(SourceAccessError::SourceUnavailable)?;
-        return resolve_volume_relative_path(volume, &coordinate.relative).map(resolved_root_state);
+        return resolve_volume_relative_path(volume, &coordinate.relative, Some(diagnostics))
+            .map(resolved_root_state);
     }
 
-    let macos_locator =
-        decode_macos_root_locator(locator).ok_or(SourceAccessError::AuthorizationUnavailable)?;
+    diagnostics.select_branch(RootResolutionBranch::MacosAuthorizedBookmark);
+    let macos_locator = diagnostics.measure(RootResolutionPhase::LocatorDecode, || {
+        decode_macos_root_locator(locator).ok_or(SourceAccessError::AuthorizationUnavailable)
+    })?;
     let scope = resolve_bookmark(&macos_locator.authorization)?;
-    let authorized_path =
-        macos_url_path(&scope.url).ok_or(SourceAccessError::AuthorizationUnavailable)?;
-    let submitted_path = Path::new(&macos_locator.path);
-    let submitted_metadata = std::fs::symlink_metadata(submitted_path)
-        .map_err(|_| SourceAccessError::AuthorizationUnavailable)?;
-    if is_link_like(&submitted_metadata) || !submitted_metadata.is_dir() {
-        return Err(SourceAccessError::AuthorizationUnavailable);
-    }
-    let submitted_canonical = std::fs::canonicalize(submitted_path)
-        .map_err(|_| SourceAccessError::AuthorizationUnavailable)?;
-    let authorized_metadata = std::fs::symlink_metadata(&authorized_path)
-        .map_err(|_| SourceAccessError::AuthorizationUnavailable)?;
-    if is_link_like(&authorized_metadata) || !authorized_metadata.is_dir() {
-        return Err(SourceAccessError::AuthorizationUnavailable);
-    }
-    let authorized_canonical = std::fs::canonicalize(&authorized_path)
-        .map_err(|_| SourceAccessError::AuthorizationUnavailable)?;
-    if submitted_canonical != authorized_canonical {
-        return Err(SourceAccessError::AuthorizationUnavailable);
-    }
-    std::fs::read_dir(&submitted_canonical)
-        .map_err(|_| SourceAccessError::AuthorizationUnavailable)?;
-    Ok(ResolvedRootState {
-        path: submitted_canonical,
-        _security_scope: Some(scope),
+    let authorized_path = diagnostics
+        .measure(RootResolutionPhase::AuthorizedPathExtraction, || {
+            macos_url_path(&scope.url).ok_or(SourceAccessError::AuthorizationUnavailable)
+        })?;
+    diagnostics.measure(RootResolutionPhase::FilesystemValidation, || {
+        let submitted_path = Path::new(&macos_locator.path);
+        let submitted_metadata = std::fs::symlink_metadata(submitted_path)
+            .map_err(|_| SourceAccessError::AuthorizationUnavailable)?;
+        if is_link_like(&submitted_metadata) || !submitted_metadata.is_dir() {
+            return Err(SourceAccessError::AuthorizationUnavailable);
+        }
+        let submitted_canonical = std::fs::canonicalize(submitted_path)
+            .map_err(|_| SourceAccessError::AuthorizationUnavailable)?;
+        let authorized_metadata = std::fs::symlink_metadata(&authorized_path)
+            .map_err(|_| SourceAccessError::AuthorizationUnavailable)?;
+        if is_link_like(&authorized_metadata) || !authorized_metadata.is_dir() {
+            return Err(SourceAccessError::AuthorizationUnavailable);
+        }
+        let authorized_canonical = std::fs::canonicalize(&authorized_path)
+            .map_err(|_| SourceAccessError::AuthorizationUnavailable)?;
+        if submitted_canonical != authorized_canonical {
+            return Err(SourceAccessError::AuthorizationUnavailable);
+        }
+        std::fs::read_dir(&submitted_canonical)
+            .map_err(|_| SourceAccessError::AuthorizationUnavailable)?;
+        Ok(ResolvedRootState {
+            path: submitted_canonical,
+            _security_scope: Some(scope),
+        })
     })
 }
 
@@ -1594,30 +1964,39 @@ fn resolve_locator_path_with_bookmark_resolver(
 fn resolve_locator_path(
     locator: &str,
     mounted_volumes: Option<&Arc<RwLock<MountedVolumeRegistry>>>,
+    diagnostics: &RootResolutionDiagnostics,
 ) -> Result<ResolvedRootState, SourceAccessError> {
     if locator.starts_with(ROOT_LOCATOR_PREFIX) {
-        let coordinate = decode_coordinate(locator, ROOT_LOCATOR_PREFIX)
-            .ok_or(SourceAccessError::InvalidLocator)?;
+        diagnostics.select_branch(RootResolutionBranch::MountedVolumeCoordinate);
+        let coordinate = diagnostics.measure(RootResolutionPhase::LocatorDecode, || {
+            decode_coordinate(locator, ROOT_LOCATOR_PREFIX).ok_or(SourceAccessError::InvalidLocator)
+        })?;
         let registry = mounted_volumes.ok_or(SourceAccessError::SourceUnavailable)?;
         let registry = registry.read().map_err(|_| SourceAccessError::IoFailure)?;
         let volume = registry
             .volumes
             .get(&coordinate.provider_volume_id)
             .ok_or(SourceAccessError::SourceUnavailable)?;
-        return resolve_volume_relative_path(volume, &coordinate.relative).map(resolved_root_state);
+        return resolve_volume_relative_path(volume, &coordinate.relative, Some(diagnostics))
+            .map(resolved_root_state);
     }
-    let path = Path::new(locator);
-    let original_metadata = std::fs::symlink_metadata(path).map_err(classify_access_error)?;
-    if is_link_like(&original_metadata) {
-        return Err(SourceAccessError::InvalidLocator);
-    }
-    let canonical = std::fs::canonicalize(path).map_err(classify_access_error)?;
-    let metadata = std::fs::symlink_metadata(&canonical).map_err(classify_access_error)?;
-    if !metadata.is_dir() {
-        return Err(SourceAccessError::InvalidLocator);
-    }
-    std::fs::read_dir(&canonical).map_err(classify_access_error)?;
-    Ok(resolved_root_state(canonical))
+    diagnostics.select_branch(RootResolutionBranch::FilesystemPath);
+    let path = diagnostics.measure(RootResolutionPhase::LocatorDecode, || {
+        Ok::<_, SourceAccessError>(Path::new(locator))
+    })?;
+    diagnostics.measure(RootResolutionPhase::FilesystemValidation, || {
+        let original_metadata = std::fs::symlink_metadata(path).map_err(classify_access_error)?;
+        if is_link_like(&original_metadata) {
+            return Err(SourceAccessError::InvalidLocator);
+        }
+        let canonical = std::fs::canonicalize(path).map_err(classify_access_error)?;
+        let metadata = std::fs::symlink_metadata(&canonical).map_err(classify_access_error)?;
+        if !metadata.is_dir() {
+            return Err(SourceAccessError::InvalidLocator);
+        }
+        std::fs::read_dir(&canonical).map_err(classify_access_error)?;
+        Ok(resolved_root_state(canonical))
+    })
 }
 
 fn resolved_root_state(path: PathBuf) -> ResolvedRootState {
@@ -1686,38 +2065,66 @@ fn decode_macos_root_locator(value: &str) -> Option<MacosRootLocator> {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn resolve_macos_bookmark(authorization: &[u8]) -> Result<MacosSecurityScope, SourceAccessError> {
+    resolve_macos_bookmark_with_diagnostics(authorization, &RootResolutionDiagnostics::default())
+}
+
+/// Rejects stale bookmark results and URLs that do not point to files.
+#[cfg(target_os = "macos")]
+fn validate_macos_bookmark_resolution(
+    url: &NSURL,
+    is_stale: bool,
+) -> Result<(), SourceAccessError> {
+    if is_stale || !url.isFileURL() {
+        return Err(SourceAccessError::AuthorizationUnavailable);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn resolve_macos_bookmark_with_diagnostics(
+    authorization: &[u8],
+    diagnostics: &RootResolutionDiagnostics,
+) -> Result<MacosSecurityScope, SourceAccessError> {
     if authorization.is_empty() || authorization.len() > MAX_MACOS_BOOKMARK_BYTES {
         return Err(SourceAccessError::AuthorizationUnavailable);
     }
-    let bookmark = NSData::with_bytes(authorization);
-    let mut is_stale = Bool::NO;
-    // SAFETY: The generated Foundation call borrows `bookmark` for the
-    // duration of the call, writes only to the valid `is_stale` out-parameter,
-    // and returns an owned `Retained<NSURL>` on success.
-    let url = unsafe {
-        NSURL::URLByResolvingBookmarkData_options_relativeToURL_bookmarkDataIsStale_error(
-            &bookmark,
-            NSURLBookmarkResolutionOptions::WithoutUI
-                | NSURLBookmarkResolutionOptions::WithSecurityScope
-                | NSURLBookmarkResolutionOptions::WithoutImplicitStartAccessing,
-            None,
-            &mut is_stale,
-        )
-    }
-    .map_err(|_| SourceAccessError::AuthorizationUnavailable)?;
-    if is_stale.as_bool() || !url.isFileURL() {
-        return Err(SourceAccessError::AuthorizationUnavailable);
-    }
-    // SAFETY: `url` is the retained file URL returned by the successful
-    // bookmark resolution above. A `true` result transfers the matching stop
-    // obligation to the guard returned from this function.
-    let started = unsafe { url.startAccessingSecurityScopedResource() };
-    if !started {
-        return Err(SourceAccessError::AuthorizationUnavailable);
-    }
+    let bookmark = diagnostics.measure(RootResolutionPhase::BookmarkPreparation, || {
+        Ok::<_, SourceAccessError>(NSData::with_bytes(authorization))
+    })?;
+    let url = diagnostics.measure(RootResolutionPhase::BookmarkRestoration, || {
+        let mut is_stale = Bool::NO;
+        // SAFETY: The generated Foundation call borrows `bookmark` for the
+        // duration of the call, writes only to the valid `is_stale` out-parameter,
+        // and returns an owned `Retained<NSURL>` on success.
+        let url = unsafe {
+            NSURL::URLByResolvingBookmarkData_options_relativeToURL_bookmarkDataIsStale_error(
+                &bookmark,
+                NSURLBookmarkResolutionOptions::WithoutUI
+                    | NSURLBookmarkResolutionOptions::WithSecurityScope
+                    | NSURLBookmarkResolutionOptions::WithoutImplicitStartAccessing,
+                None,
+                &mut is_stale,
+            )
+        }
+        .map_err(|_| SourceAccessError::AuthorizationUnavailable)?;
+        validate_macos_bookmark_resolution(&url, is_stale.as_bool())?;
+        Ok(url)
+    })?;
+    diagnostics.measure(RootResolutionPhase::SecurityScopeActivation, || {
+        // SAFETY: `url` is the retained file URL returned by the successful
+        // bookmark resolution above. A `true` result transfers the matching stop
+        // obligation to the guard returned from this function.
+        let started = unsafe { url.startAccessingSecurityScopedResource() };
+        if started {
+            Ok(())
+        } else {
+            Err(SourceAccessError::AuthorizationUnavailable)
+        }
+    })?;
     Ok(MacosSecurityScope {
         url,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         test_stop_count: None,
     })
 }
@@ -2100,6 +2507,7 @@ fn classify_open_error(error: std::io::Error) -> ProviderError {
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests {
     use super::*;
+    use objc2_foundation::NSString;
     use std::fs;
     use std::sync::{
         Arc,
@@ -2297,5 +2705,82 @@ mod macos_tests {
 
         drop(access);
         assert_eq!(stops.load(Ordering::Relaxed), 2);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn provider_test_bookmark_restoration_keeps_first_party_root_checks() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().join("Library");
+        let other_root = directory.path().join("Other");
+        fs::create_dir(&root).expect("root");
+        fs::create_dir(&other_root).expect("other root");
+        fs::write(root.join("rom.bin"), b"fixture").expect("fixture");
+        let root_text = root.to_string_lossy().into_owned();
+        let provider =
+            LocalFilesystemProvider::default().with_test_bookmark_restoration_for_tests();
+        let selection = LocalFilesystemRootSelection::macos_authorized(
+            root_text.clone(),
+            root_text.as_bytes().to_vec(),
+        );
+
+        let validated = provider.validate(&selection).expect("root admission");
+        let access = provider.open_source_access(validated.locator());
+        let resolved = access.resolve_root().expect("locator resolution");
+        assert_eq!(
+            Path::new(resolved.as_provider_value()),
+            fs::canonicalize(&root).expect("canonical root")
+        );
+
+        let mismatch = LocalFilesystemRootSelection::macos_authorized(
+            other_root.to_string_lossy().into_owned(),
+            root_text.into_bytes(),
+        );
+        assert!(matches!(
+            provider.validate(&mismatch),
+            Err(ProviderError::PermissionDenied)
+        ));
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn provider_root_comparison_uses_its_bookmark_restoration_dependency() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().join("Library");
+        fs::create_dir(&root).expect("root");
+        let root_text = root.to_string_lossy().into_owned();
+        let provider =
+            LocalFilesystemProvider::default().with_test_bookmark_restoration_for_tests();
+        let selection = LocalFilesystemRootSelection::macos_authorized(
+            root_text.clone(),
+            root_text.into_bytes(),
+        );
+        let locator = provider
+            .validate(&selection)
+            .expect("fixture root admission")
+            .locator()
+            .clone();
+
+        assert_eq!(
+            provider.compare_roots(&locator, &locator),
+            RootRelationship::Same
+        );
+    }
+
+    #[test]
+    fn bookmark_restoration_rejects_stale_and_non_file_urls() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let file_url = NSURL::from_directory_path(directory.path()).expect("file URL");
+        assert_eq!(
+            validate_macos_bookmark_resolution(&file_url, true),
+            Err(SourceAccessError::AuthorizationUnavailable)
+        );
+
+        let web_url = NSURL::URLWithString(&NSString::from_str("https://example.invalid/library"))
+            .expect("web URL");
+        assert_eq!(
+            validate_macos_bookmark_resolution(&web_url, false),
+            Err(SourceAccessError::AuthorizationUnavailable)
+        );
     }
 }

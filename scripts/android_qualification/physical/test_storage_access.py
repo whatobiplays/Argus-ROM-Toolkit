@@ -84,6 +84,24 @@ class StorageAccessTests(unittest.TestCase):
                 self.assertEqual(snapshot.cleanup_status, 'RESTORED')
                 self.assertEqual(self.transport.storage_mode, 'default')
 
+    def test_rejects_empty_operation_marker_with_explicit_allow_mode(self):
+        snapshot = self.snapshot(
+            empty_output='No operations.\nMANAGE_EXTERNAL_STORAGE: allow\n'
+        )
+
+        with self.assertRaises(core.Blocked):
+            snapshot.mode()
+
+    def test_package_allow_mode_accepts_android_operation_metadata(self):
+        snapshot = self.snapshot(
+            empty_output=(
+                'MANAGE_EXTERNAL_STORAGE: allow; time=+17s0ms ago; '
+                'duration=+2s0ms\n'
+            )
+        )
+
+        self.assertEqual(snapshot.mode(), 'allow')
+
     def test_original_deny_and_ignore_are_restored_after_configuration(self):
         for mode in ('deny', 'ignore'):
             with self.subTest(mode=mode):

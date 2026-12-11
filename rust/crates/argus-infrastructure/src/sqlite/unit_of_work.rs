@@ -3,8 +3,8 @@
 use rusqlite::{OptionalExtension, Transaction, types::Value};
 
 use argus_application::{
-    ApplicationPortError, LogicalContentUnitOfWork, NewLibraryRoot, OperationContext,
-    PersistenceError, UnitOfWork,
+    ApplicationPortError, LogicalContentUnitOfWork, NewLibraryRoot, ObserverDiagnosticsUnitOfWork,
+    OperationContext, PersistenceError, UnitOfWork,
 };
 
 use super::appearance::SqliteAppearanceSettingsRepository;
@@ -18,6 +18,7 @@ use super::jobs::{
 };
 use super::logical::SqliteLogicalContentRepository;
 use super::metadata::SqliteMetadataRepository;
+use super::observer_settings::SqliteObserverDiagnosticsSettingsRepository;
 use super::sources::{SqliteLibraryRootRepository, SqliteLibrarySourceRepository};
 
 /// One top-level transaction that cannot be reused after terminal completion.
@@ -151,6 +152,47 @@ impl<'connection> SqliteUnitOfWork<'connection> {
             .execute(
                 "UPDATE appearance_settings SET theme_mode = ?1, updated_at = CURRENT_TIMESTAMP WHERE singleton_key = 1",
                 [theme_mode],
+            )
+            .map_err(map_persistence_operation_error)?;
+        match changed {
+            0 => Err(PersistenceError::PersistedSettingsInvalid(
+                argus_application::PersistedSettingsReason::Missing,
+            )),
+            1 => Ok(()),
+            _ => Err(PersistenceError::CorruptOrIncompatible),
+        }
+    }
+
+    /// Reads the required ObserverV1 diagnostics setting inside this transaction.
+    pub(crate) fn observer_diagnostics_enabled(
+        &mut self,
+    ) -> Result<Option<Value>, PersistenceError> {
+        self.transaction
+            .as_mut()
+            .ok_or(PersistenceError::Conflict)?
+            .query_row(
+                "SELECT enabled FROM observer_diagnostics_settings WHERE singleton_key = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_persistence_operation_error)
+    }
+
+    /// Updates the ObserverV1 diagnostics setting in this transaction.
+    pub(crate) fn save_observer_diagnostics_enabled(
+        &mut self,
+        enabled: bool,
+    ) -> Result<(), PersistenceError> {
+        let changed = self
+            .transaction
+            .as_mut()
+            .ok_or(PersistenceError::Conflict)?
+            .execute(
+                "UPDATE observer_diagnostics_settings
+                 SET enabled = ?1, updated_at = CURRENT_TIMESTAMP
+                 WHERE singleton_key = 1",
+                [i64::from(enabled)],
             )
             .map_err(map_persistence_operation_error)?;
         match changed {
@@ -296,6 +338,61 @@ impl<'connection> SqliteUnitOfWork<'connection> {
             .map_err(ApplicationPortError::Persistence)
     }
 
+    /// Executes SQL used to seed the isolated observer measurement fixture.
+    #[cfg(feature = "observer-measurement")]
+    pub(crate) fn execute_observer_measurement_batch(
+        &mut self,
+        sql: &str,
+    ) -> Result<(), ApplicationPortError> {
+        let transaction = self
+            .transaction
+            .as_mut()
+            .ok_or(ApplicationPortError::Persistence(
+                PersistenceError::Conflict,
+            ))?;
+        transaction.execute_batch(sql).map_err(|error| {
+            ApplicationPortError::Persistence(map_persistence_operation_error(error))
+        })
+    }
+
+    /// Reads an integer count while the fixture transaction is still open.
+    #[cfg(feature = "observer-measurement")]
+    pub(crate) fn observer_measurement_scalar_i64(
+        &self,
+        sql: &str,
+    ) -> Result<i64, ApplicationPortError> {
+        let transaction = self
+            .transaction
+            .as_ref()
+            .ok_or(ApplicationPortError::Persistence(
+                PersistenceError::Conflict,
+            ))?;
+        transaction
+            .query_row(sql, [], |row| row.get(0))
+            .map_err(|error| {
+                ApplicationPortError::Persistence(map_persistence_operation_error(error))
+            })
+    }
+
+    /// Reads text while the fixture transaction is still open.
+    #[cfg(feature = "observer-measurement")]
+    pub(crate) fn observer_measurement_scalar_text(
+        &self,
+        sql: &str,
+    ) -> Result<String, ApplicationPortError> {
+        let transaction = self
+            .transaction
+            .as_ref()
+            .ok_or(ApplicationPortError::Persistence(
+                PersistenceError::Conflict,
+            ))?;
+        transaction
+            .query_row(sql, [], |row| row.get(0))
+            .map_err(|error| {
+                ApplicationPortError::Persistence(map_persistence_operation_error(error))
+            })
+    }
+
     /// Executes test-owned SQL inside this transaction when test support is enabled.
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
@@ -399,6 +496,17 @@ impl<'connection> UnitOfWork for SqliteUnitOfWork<'connection> {
         Self: Sized,
     {
         SqliteUnitOfWork::rollback(self)
+    }
+}
+
+impl<'connection> ObserverDiagnosticsUnitOfWork for SqliteUnitOfWork<'connection> {
+    type ObserverDiagnosticsRepository<'scope>
+        = SqliteObserverDiagnosticsSettingsRepository<'scope, 'connection>
+    where
+        Self: 'scope;
+
+    fn observer_diagnostics_settings(&mut self) -> Self::ObserverDiagnosticsRepository<'_> {
+        SqliteObserverDiagnosticsSettingsRepository::new(self)
     }
 }
 

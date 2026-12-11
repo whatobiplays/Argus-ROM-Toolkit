@@ -71,9 +71,9 @@ check_apk() {
     fail "Required developer tool is missing: unzip"
 
   entries="$(unzip -Z1 "${apk_path}")"
-  printf '%s\n' "${entries}" | grep -qx 'lib/arm64-v8a/libargus_bridge.so' ||
+  printf '%s\n' "${entries}" | grep -x 'lib/arm64-v8a/libargus_bridge.so' >/dev/null ||
     fail "APK is missing lib/arm64-v8a/libargus_bridge.so"
-  printf '%s\n' "${entries}" | grep -qx 'lib/arm64-v8a/libandroid_native_keyring_store.so' ||
+  printf '%s\n' "${entries}" | grep -x 'lib/arm64-v8a/libandroid_native_keyring_store.so' >/dev/null ||
     fail "APK is missing lib/arm64-v8a/libandroid_native_keyring_store.so"
   unsupported="$(printf '%s\n' "${entries}" | awk -F/ '
     NF >= 3 && $1 == "lib" && $2 != "arm64-v8a" {
@@ -101,7 +101,7 @@ check_apk() {
     fail "APK package identity is not ${expected_package_id}"
   fi
   printf '%s\n' "${badging}" |
-    grep -Eq "sdkVersion:'30'|minSdkVersion:'30'" ||
+    grep -E "sdkVersion:'30'|minSdkVersion:'30'" >/dev/null ||
     fail "APK minSdk is not 30"
   printf 'Android package contract passed: %s (%s)\n' \
     "${expected_package_id}" "$(basename "${badging_tool}")"

@@ -210,6 +210,7 @@ pub enum TechnicalClass {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum SettingsDomain {
     Appearance,
+    ObserverDiagnostics,
 }
 
 /// Sanitized reason for a persisted settings integrity failure.

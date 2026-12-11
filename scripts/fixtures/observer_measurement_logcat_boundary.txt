@@ -1,0 +1,6 @@
+87600.001 101 201 E ArgusObserverMeasure: stale timeout from an earlier invocation
+87610.000 10 10 I ActivityManager: Start proc 101:com.argusromtoolkit.argus.observermeasurement/u0a102 for activity
+87610.050 10 10 I ActivityManager: Start proc 201:com.argusromtoolkit.observermeasurement/u0a103 for instrumentation
+87610.500 201 201 E ArgusObserverMeasure: native bridge initialization failed
+87610.700 201 201 E TestRunner: failed: instrumentationControlFreshProcess(com.argusromtoolkit.observermeasurement.ObserverResourceBenchmark)
+bad-time 201 201 E TestRunner: instrumentation failed

@@ -168,7 +168,14 @@ void main() {
     expect(releaseScript, isNot(contains('android-x64')));
     expect(releaseScript, isNot(contains('x86_64')));
     expect(releaseScript, contains('ARGUS_RELEASE_KEYSTORE'));
-    expect(releaseScript, contains('apksigner'));
+    expect(releaseScript, contains('ARGUS_RELEASE_CERTIFICATE_SHA256'));
+    expect(releaseScript, contains('outputs/apk/release'));
+    expect(
+      releaseScript,
+      isNot(contains('outputs/flutter-apk/app-release.apk')),
+    );
+    expect(releaseScript, contains('verify-release'));
+    expect(releaseScript, contains('--expected-signer-sha256'));
   });
 
   test(

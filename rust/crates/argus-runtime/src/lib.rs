@@ -100,6 +100,48 @@ pub use runtime::*;
 pub(crate) use startup::StartupPhaseObserver;
 pub use startup::{Clock, StartupCoordinator, StartupResult, SystemClock};
 
+#[cfg(feature = "observer-v1")]
+pub mod observer_v1 {
+    pub use argus_infrastructure::sqlite::observer_v1::{
+        ObserverV1DecodedCancellation, ObserverV1DecodedOperation, ObserverV1DecodedRequest,
+        ObserverV1FailureCode, ObserverV1FailureResponseMetadata, ObserverV1FailureStage,
+        ObserverV1RequestCorrelation, ObserverV1RequestDecodeError, ObserverV1RequestMetadata,
+        ObserverV1RequestOperation, ObserverV1SerializationError,
+        ObserverV1SuccessResponseMetadata, correlate_observer_request_v1,
+        decode_observer_cancellation_v1, decode_observer_request_v1,
+        frame_observer_message_v1_bounded, serialize_observer_cancel_v1_bounded,
+        serialize_observer_failure_response_v1_bounded, serialize_observer_request_v1_bounded,
+        serialize_observer_success_response_v1_bounded,
+        serialize_observer_success_response_v1_from_json_bounded,
+        serialize_observer_success_response_v1_from_json_owned_bounded,
+    };
+    pub use argus_infrastructure::sqlite::{
+        ObserverCancellationHandle, ObserverV1QueryError, ObserverV1ResourceLimits,
+        SqliteDatabaseExecutor, SqliteExecutorError, SqliteObserverV1Queries,
+    };
+}
+
+#[cfg(feature = "observer-measurement")]
+pub mod observer_measurement {
+    pub use argus_infrastructure::sqlite::observer_v1::{
+        ObserverV1FailureCode, ObserverV1FailureResponseMetadata, ObserverV1FailureStage,
+        ObserverV1RequestMetadata, ObserverV1RequestOperation, ObserverV1SerializationError,
+        ObserverV1SuccessResponseMetadata, frame_observer_message_v1_bounded,
+        serialize_observer_cancel_v1_bounded, serialize_observer_failure_response_v1_bounded,
+        serialize_observer_request_v1_bounded,
+        serialize_observer_success_response_v1_from_json_bounded,
+    };
+    pub use argus_infrastructure::sqlite::{
+        MeasurementWorkTimingSnapshot, ObserverCancellationHandle, ObserverCancellationMeasurement,
+        ObserverMeasurementFixtureIds, ObserverMeasurementFixtureManifest,
+        ObserverMeasurementFixtureProfile, ObserverMeasurementFixtureProgressEvent,
+        ObserverMeasurementPhase, ObserverMeasurementResourceEstimate,
+        ObserverMeasurementWalCheckpoint, ObserverV1QueryError, ObserverV1ResourceLimits,
+        SqliteDatabaseExecutor, SqliteExecutorError, SqliteObserverV1Queries,
+        take_observer_measurement_resource_estimate,
+    };
+}
+
 /// Test-only fixtures that preserve the production root-admission contract on
 /// every supported host platform.
 #[cfg(feature = "test-support")]
@@ -446,10 +488,41 @@ type EnrichmentSessionFactory =
 #[cfg(feature = "test-support")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
+/// Test-only checkpoints for refresh setup, root scans, and content refresh.
 pub enum RefreshExecutionCheckpoint {
     CommittedRoot,
     Game,
     LibraryResolution,
+    /// Enrichment provider session creation has started.
+    EnrichmentSessionsStarting,
+    /// Enrichment provider session creation returned its session count.
+    EnrichmentSessionsCreated {
+        session_count: usize,
+    },
+    /// Transformation session setup has started.
+    ParsingSessionStarted,
+    /// Transformation session setup returned a result.
+    ParsingSessionFinished {
+        succeeded: bool,
+    },
+    /// A committed root child scan is about to execute.
+    RootScanStarted {
+        root_ordinal: u32,
+    },
+    /// A committed root child scan returned from its handler.
+    RootScanFinished {
+        root_ordinal: u32,
+        returned: bool,
+    },
+    /// A child scan was terminalized before its handler started.
+    RootScanSkipped {
+        root_ordinal: u32,
+    },
+    /// A first-party scan event identifies the active root and bounded work unit.
+    LibraryScan {
+        root_ordinal: u32,
+        event: argus_application::LibraryScanDiagnosticEvent,
+    },
 }
 
 #[cfg(feature = "test-support")]
@@ -601,6 +674,8 @@ pub struct KernelBootstrapOptions {
     pub data_directory_override: Option<PathBuf>,
     /// Optional host-supplied standard application-data root (Android).
     pub standard_data_directory: Option<PathBuf>,
+    #[cfg(feature = "test-support")]
+    local_filesystem_provider_for_tests: Option<InfraLocalFilesystemProvider>,
 }
 
 impl KernelBootstrapOptions {
@@ -609,6 +684,8 @@ impl KernelBootstrapOptions {
         Self {
             data_directory_override: Some(directory.into()),
             standard_data_directory: None,
+            #[cfg(feature = "test-support")]
+            local_filesystem_provider_for_tests: None,
         }
     }
 
@@ -617,7 +694,20 @@ impl KernelBootstrapOptions {
         Self {
             data_directory_override: None,
             standard_data_directory: Some(directory.into()),
+            #[cfg(feature = "test-support")]
+            local_filesystem_provider_for_tests: None,
         }
+    }
+
+    /// Uses a provider instance configured for native-operation tests.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn with_local_filesystem_provider_for_tests(
+        mut self,
+        provider: InfraLocalFilesystemProvider,
+    ) -> Self {
+        self.local_filesystem_provider_for_tests = Some(provider);
+        self
     }
 
     /// Installs a deterministic provider-session factory for integration tests.
@@ -983,6 +1073,14 @@ impl argus_application::RefreshIssueRepository for KernelRefreshIssueRepository<
 /// Technology-neutral transaction-bound appearance repository wrapper.
 pub struct KernelAppearanceSettingsRepository<'scope, 'connection> {
     inner: SqliteAppearanceSettingsRepository<'scope, 'connection>,
+}
+
+/// Transaction-bound ObserverV1 settings adapter without SQLite type exposure.
+pub struct KernelObserverDiagnosticsSettingsRepository<'scope, 'connection> {
+    inner: argus_infrastructure::sqlite::SqliteObserverDiagnosticsSettingsRepository<
+        'scope,
+        'connection,
+    >,
 }
 
 /// Technology-neutral transaction-scoped library-source repository wrapper.
@@ -1589,6 +1687,21 @@ impl AppearanceSettingsRepository for KernelAppearanceSettingsRepository<'_, '_>
     }
 }
 
+impl argus_application::ObserverDiagnosticsSettingsRepository
+    for KernelObserverDiagnosticsSettingsRepository<'_, '_>
+{
+    fn get_enabled(&mut self) -> Result<bool, PersistenceError> {
+        argus_application::ObserverDiagnosticsSettingsRepository::get_enabled(&mut self.inner)
+    }
+
+    fn set_enabled(&mut self, enabled: bool) -> Result<(), PersistenceError> {
+        argus_application::ObserverDiagnosticsSettingsRepository::set_enabled(
+            &mut self.inner,
+            enabled,
+        )
+    }
+}
+
 impl<'connection> argus_application::UnitOfWork for KernelUnitOfWork<'connection> {
     type AppearanceSettingsRepository<'scope>
         = KernelAppearanceSettingsRepository<'scope, 'connection>
@@ -1679,6 +1792,23 @@ impl<'connection> argus_application::UnitOfWork for KernelUnitOfWork<'connection
 
     fn rollback(self) -> Result<(), ApplicationPortError> {
         self.inner.rollback()
+    }
+}
+
+impl<'connection> argus_application::ObserverDiagnosticsUnitOfWork
+    for KernelUnitOfWork<'connection>
+{
+    type ObserverDiagnosticsRepository<'scope>
+        = KernelObserverDiagnosticsSettingsRepository<'scope, 'connection>
+    where
+        Self: 'scope;
+
+    fn observer_diagnostics_settings(&mut self) -> Self::ObserverDiagnosticsRepository<'_> {
+        KernelObserverDiagnosticsSettingsRepository {
+            inner: argus_application::ObserverDiagnosticsUnitOfWork::observer_diagnostics_settings(
+                &mut self.inner,
+            ),
+        }
     }
 }
 
@@ -1914,6 +2044,17 @@ impl KernelBootstrap {
             .get_appearance_settings(GetAppearanceSettingsQuery, context.clone())
     }
 
+    /// Reads the authoritative ObserverV1 endpoint preference.
+    pub fn get_observer_diagnostics_enabled_with_context(
+        &self,
+        context: &OperationContext,
+    ) -> Result<bool, ApplicationError> {
+        self.settings_service.get_observer_diagnostics_enabled(
+            argus_application::GetObserverDiagnosticsSettingsQuery,
+            context.clone(),
+        )
+    }
+
     /// Updates the complete appearance aggregate and publishes after commit.
     pub fn update_appearance_settings(
         &self,
@@ -1958,6 +2099,29 @@ impl KernelBootstrap {
             collector,
             &self.event_bus,
             &self.publication_diagnostics,
+        )
+    }
+
+    /// Persists the ObserverV1 endpoint preference before the host applies it.
+    pub fn update_observer_diagnostics_enabled_with_context(
+        &self,
+        context: &OperationContext,
+        enabled: bool,
+        is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+        pre_commit: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<(), ApplicationError> {
+        if is_cancelled() {
+            return Err(ApplicationError::from_code(
+                ErrorCode::OperationCancelled,
+                context.trace_id(),
+                SafeContext::new(),
+            )
+            .expect("operation cancelled uses an allowlisted empty context"));
+        }
+        self.settings_service.update_observer_diagnostics_enabled(
+            argus_application::UpdateObserverDiagnosticsSettingsCommand { enabled },
+            context.clone(),
+            pre_commit,
         )
     }
 
@@ -2523,6 +2687,11 @@ impl LibraryExecutionContext {
         if let Some(hook) = &self.refresh_execution_hook {
             hook(checkpoint);
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    fn refresh_execution_hook_for_tests(&self) -> Option<Arc<RefreshExecutionHook>> {
+        self.refresh_execution_hook.clone()
     }
 
     fn list_games_with_context(
@@ -5242,6 +5411,12 @@ pub fn bootstrap_kernel_with_event_bus(
         SqliteAppearanceSettingsQueries::new(executor.clone()),
         executor.clone(),
     );
+    #[cfg(feature = "test-support")]
+    let local_filesystem_provider = options
+        .local_filesystem_provider_for_tests
+        .clone()
+        .unwrap_or_default();
+    #[cfg(not(feature = "test-support"))]
     let local_filesystem_provider = InfraLocalFilesystemProvider::default();
     let library_service = LibraryService::new(
         SqliteLibraryRootQueries::new(executor.clone()),

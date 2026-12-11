@@ -344,7 +344,7 @@ run_integration_attempt() {
     for _ in 1 2 3 4 5 6 7 8 9 10; do
       if "${ARGUS_ANDROID_SCENARIO_ADB}" -s "${ARGUS_ANDROID_SCENARIO_DEVICE}" \
         shell dumpsys activity activities 2>/dev/null |
-        grep -Eq 'topResumedActivity=.*com\.android\.settings|mCurrentFocus=.*com\.android\.settings'; then
+        grep -E 'topResumedActivity=.*com\.android\.settings|mCurrentFocus=.*com\.android\.settings' >/dev/null; then
         settings_overlay_visible=1
         break
       fi

@@ -13,6 +13,8 @@ stream, and deterministic review packet are described in
 [Durable qualification evidence](evidence-records.md).
 The separately identified Android qualification APK can be built and inspected
 without a device; see [Android qualification artifact packaging](android-qualification-artifact.md).
+The owner-adopted ObserverV1 resource limits and their current enforcement
+status are recorded in [ObserverResourceBudgetV1](observer-resource-budget-v1.md).
 
 The host-only owner fixture preparation contract is described in
 [Owner fixture preparation](fixture-staging.md).
@@ -158,6 +160,10 @@ Android Gradle wrapper and local configuration, then captures the source-state
 fingerprint and packages the isolated qualification variant. Generated Kotlin
 session files under `flutter/android/.kotlin/` are ignored and do not make the
 source appear dirty.
+
+## Observer resource measurement
+
+The in-process Android measurement artifact, its build isolation, measured paths, and current evidence limits are documented in [Observer resource measurement](observer-resource-measurement.md).
 
 ## Deferred follow-on work
 

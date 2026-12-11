@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use crate::{
     ApplicationError, ApplicationEvent, ApplicationPortError, ErrorCode, EventRecorder,
-    OperationContext, PersistenceError, SafeContext, SafeContextField, SafeContextValue,
-    SettingsDomain, UnitOfWork, UnitOfWorkFactory,
+    ObserverDiagnosticsUnitOfWork, OperationContext, PersistenceError, SafeContext,
+    SafeContextField, SafeContextValue, SettingsDomain, UnitOfWork, UnitOfWorkFactory,
 };
 
 /// Transaction-bound appearance-settings repository contract.
@@ -22,6 +22,50 @@ pub trait AppearanceSettingsRepository {
 pub trait AppearanceSettingsQueries {
     /// Reads the aggregate without opening a mutation Unit of Work.
     fn get(&self, context: &OperationContext) -> Result<AppearanceSettings, PersistenceError>;
+}
+
+/// Authoritative preference controlling the optional ObserverV1 endpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ObserverDiagnosticsSettings {
+    enabled: bool,
+}
+
+impl ObserverDiagnosticsSettings {
+    /// Creates the complete persisted preference value.
+    pub const fn new(enabled: bool) -> Self {
+        Self { enabled }
+    }
+
+    /// Returns whether the user has enabled the diagnostics endpoint.
+    pub const fn enabled(self) -> bool {
+        self.enabled
+    }
+}
+
+/// Independent authoritative query for the ObserverV1 endpoint preference.
+pub trait ObserverDiagnosticsSettingsQueries {
+    /// Reads the required persisted value without repairing missing state.
+    fn get_enabled(&self, context: &OperationContext) -> Result<bool, PersistenceError>;
+}
+
+/// Transaction-bound repository for the ObserverV1 endpoint preference.
+pub trait ObserverDiagnosticsSettingsRepository {
+    /// Reads the required persisted value without repairing missing state.
+    fn get_enabled(&mut self) -> Result<bool, PersistenceError>;
+
+    /// Updates the value in the active transaction.
+    fn set_enabled(&mut self, enabled: bool) -> Result<(), PersistenceError>;
+}
+
+/// Parameterless authoritative ObserverV1 preference read.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GetObserverDiagnosticsSettingsQuery;
+
+/// Complete desired ObserverV1 endpoint preference.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UpdateObserverDiagnosticsSettingsCommand {
+    /// Whether the endpoint preference should be enabled.
+    pub enabled: bool,
 }
 
 /// Parameterless authoritative appearance read request.
@@ -160,6 +204,69 @@ where
 
 impl<Q, U> SettingsService<Q, U>
 where
+    Q: ObserverDiagnosticsSettingsQueries,
+{
+    /// Reads the authoritative persisted ObserverV1 endpoint preference.
+    pub fn get_observer_diagnostics_enabled(
+        &self,
+        _query: GetObserverDiagnosticsSettingsQuery,
+        context: OperationContext,
+    ) -> Result<bool, ApplicationError> {
+        self.get_handler
+            .queries
+            .get_enabled(&context)
+            .map_err(|error| {
+                map_persistence_error_for_domain(
+                    context.trace_id(),
+                    error,
+                    SettingsDomain::ObserverDiagnostics,
+                )
+            })
+    }
+}
+
+impl<Q, U> SettingsService<Q, U>
+where
+    U: UnitOfWorkFactory + Clone,
+    for<'scope> U::Scope<'scope>: ObserverDiagnosticsUnitOfWork,
+{
+    /// Persists the endpoint preference before the host applies it.
+    pub fn update_observer_diagnostics_enabled(
+        &self,
+        command: UpdateObserverDiagnosticsSettingsCommand,
+        context: OperationContext,
+        pre_commit: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<(), ApplicationError> {
+        self.update_handler
+            .unit_of_work
+            .clone()
+            .execute(&context, move |mut scope| {
+                {
+                    let mut repository = scope.observer_diagnostics_settings();
+                    ObserverDiagnosticsSettingsRepository::set_enabled(
+                        &mut repository,
+                        command.enabled,
+                    )?;
+                }
+                if pre_commit() {
+                    return Err(ApplicationPortError::Persistence(
+                        PersistenceError::Cancelled,
+                    ));
+                }
+                scope.commit()
+            })
+            .map_err(|error| {
+                map_port_error_for_domain(
+                    context.trace_id(),
+                    error,
+                    SettingsDomain::ObserverDiagnostics,
+                )
+            })
+    }
+}
+
+impl<Q, U> SettingsService<Q, U>
+where
     U: UnitOfWorkFactory + Clone,
 {
     /// Delegates one complete-aggregate transactional appearance update.
@@ -179,8 +286,18 @@ where
 }
 
 fn map_port_error(trace_id: crate::TraceId, error: ApplicationPortError) -> ApplicationError {
+    map_port_error_for_domain(trace_id, error, SettingsDomain::Appearance)
+}
+
+fn map_port_error_for_domain(
+    trace_id: crate::TraceId,
+    error: ApplicationPortError,
+    domain: SettingsDomain,
+) -> ApplicationError {
     match error {
-        ApplicationPortError::Persistence(error) => map_persistence_error(trace_id, error),
+        ApplicationPortError::Persistence(error) => {
+            map_persistence_error_for_domain(trace_id, error, domain)
+        }
         ApplicationPortError::EventRecording => {
             application_error(trace_id, ErrorCode::InternalUnexpected, SafeContext::new())
         }
@@ -193,13 +310,21 @@ fn map_port_error(trace_id: crate::TraceId, error: ApplicationPortError) -> Appl
 }
 
 fn map_persistence_error(trace_id: crate::TraceId, error: PersistenceError) -> ApplicationError {
+    map_persistence_error_for_domain(trace_id, error, SettingsDomain::Appearance)
+}
+
+fn map_persistence_error_for_domain(
+    trace_id: crate::TraceId,
+    error: PersistenceError,
+    domain: SettingsDomain,
+) -> ApplicationError {
     let (code, context) = match error {
         PersistenceError::PersistedSettingsInvalid(reason) => {
             let mut context = SafeContext::new();
             insert(
                 &mut context,
                 SafeContextField::SettingsDomain,
-                SafeContextValue::SettingsDomain(SettingsDomain::Appearance),
+                SafeContextValue::SettingsDomain(domain),
             );
             insert(
                 &mut context,

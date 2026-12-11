@@ -1,0 +1,4 @@
+  1934.088   530   580 I ActivityManager: Start proc 9550:com.argusromtoolkit.argus.observermeasurement/u0a146 for pre-top-activity {com.argusromtoolkit.argus.observermeasurement/com.argusromtoolkit.argus.MainActivity}
+  1937.893  9550  9550 I ArgusObserverMeasure: state=fixture_verified profile=correctness-anchor priorIdCount=3 manifestSha256=1e63affa33889552a55211a1ad861c410edbb86f69b1e2c4da73fd6dd08fda2c
+  1939.779  8709  8726 I ArgusObserverMeasure: state=wait_satisfied expected=Fixture ready after cancellation timeoutMs=1866000 elapsedMs=11
+  3805.800  8709  8726 E ArgusObserverMeasure: state=terminal_report_wait_timeout expectedStatus=Cancelled and executor reused timeoutMs=1866000 elapsedMs=1866018 lastHarnessState=Fixture ready after cancellation

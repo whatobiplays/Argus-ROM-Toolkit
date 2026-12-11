@@ -141,8 +141,10 @@ pub use phase_003::{
 };
 pub use settings::{
     AppearanceSettingsQueries, AppearanceSettingsRepository, GetAppearanceSettingsHandler,
-    GetAppearanceSettingsQuery, SettingsService, UpdateAppearanceSettingsCommand,
-    UpdateAppearanceSettingsHandler,
+    GetAppearanceSettingsQuery, GetObserverDiagnosticsSettingsQuery, ObserverDiagnosticsSettings,
+    ObserverDiagnosticsSettingsQueries, ObserverDiagnosticsSettingsRepository, SettingsService,
+    UpdateAppearanceSettingsCommand, UpdateAppearanceSettingsHandler,
+    UpdateObserverDiagnosticsSettingsCommand,
 };
 pub use sources::{
     AddLocalLibraryRootAndScanCommand, AddLocalLibraryRootAndScanHandler,
@@ -174,8 +176,17 @@ pub use sources::{
     ArchiveAdmissionError, ArchiveEligibility, DerivedScopeIdentity, evaluate_archive_eligibility,
     reconcile_derived_scope,
 };
+#[cfg(feature = "test-support")]
+pub use sources::{
+    LibraryScanDiagnosticEvent, LibraryScanDiagnosticOutcome, LibraryScanDiagnosticStopReason,
+    RootResolutionDiagnostic, RootResolutionDiagnosticBranch, RootResolutionDiagnosticOutcome,
+    RootResolutionDiagnosticPhase,
+};
 pub use transformation::{
     DerivedEntryKey, DerivedEntryObservation, DerivedFingerprint, DerivedLocator,
     DerivedScopeOutcome, TransformationBudget, TransformationFailure, TransformationOutput,
 };
-pub use unit_of_work::{EnrichmentUnitOfWork, RefreshUnitOfWork, UnitOfWork, UnitOfWorkFactory};
+pub use unit_of_work::{
+    EnrichmentUnitOfWork, ObserverDiagnosticsUnitOfWork, RefreshUnitOfWork, UnitOfWork,
+    UnitOfWorkFactory,
+};

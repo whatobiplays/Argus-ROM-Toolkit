@@ -36,11 +36,33 @@ pub enum SqliteExecutorError {
     /// A callback attempted to submit work from the database worker.
     ReentrantSubmission,
     /// The observer queue is full or SQLite cannot acquire its lock immediately.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(
+        feature = "test-support",
+        feature = "observer-measurement",
+        feature = "observer-v1"
+    ))]
     ObserverBusy,
     /// The observer operation was cancelled before it completed.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(
+        feature = "test-support",
+        feature = "observer-measurement",
+        feature = "observer-v1"
+    ))]
     ObserverCancelled,
+    /// The observer operation exceeded its configured monotonic deadline.
+    #[cfg(any(
+        feature = "test-support",
+        feature = "observer-measurement",
+        feature = "observer-v1"
+    ))]
+    ObserverTimedOut,
+    /// An observer read connection did not retire within the shutdown bound.
+    #[cfg(any(
+        feature = "test-support",
+        feature = "observer-measurement",
+        feature = "observer-v1"
+    ))]
+    ObserverCleanupIncomplete,
     /// The worker unexpectedly disconnected.
     Disconnected,
     /// An unclassified internal failure occurred.
@@ -84,10 +106,32 @@ impl fmt::Display for SqliteExecutorError {
             Self::Poisoned => formatter.write_str("database executor poisoned"),
             Self::Shutdown => formatter.write_str("database executor shut down"),
             Self::ReentrantSubmission => formatter.write_str("re-entrant database submission"),
-            #[cfg(feature = "test-support")]
+            #[cfg(any(
+                feature = "test-support",
+                feature = "observer-measurement",
+                feature = "observer-v1"
+            ))]
             Self::ObserverBusy => formatter.write_str("observer database operation is busy"),
-            #[cfg(feature = "test-support")]
+            #[cfg(any(
+                feature = "test-support",
+                feature = "observer-measurement",
+                feature = "observer-v1"
+            ))]
             Self::ObserverCancelled => formatter.write_str("observer database operation cancelled"),
+            #[cfg(any(
+                feature = "test-support",
+                feature = "observer-measurement",
+                feature = "observer-v1"
+            ))]
+            Self::ObserverTimedOut => formatter.write_str("observer database operation timed out"),
+            #[cfg(any(
+                feature = "test-support",
+                feature = "observer-measurement",
+                feature = "observer-v1"
+            ))]
+            Self::ObserverCleanupIncomplete => {
+                formatter.write_str("observer read connection cleanup is incomplete")
+            }
             Self::Disconnected => formatter.write_str("database worker disconnected"),
             Self::Internal => formatter.write_str("internal database executor failure"),
             Self::ApplicationCallback(_) => formatter.write_str("application callback failed"),

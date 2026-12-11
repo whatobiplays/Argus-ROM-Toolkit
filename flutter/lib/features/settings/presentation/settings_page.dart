@@ -1,5 +1,8 @@
+import 'dart:async';
 import 'package:argus/core/client/client.dart';
 import 'package:argus/core/responsive/window_size_class.dart';
+import 'package:argus/app/platform/application/platform_readiness_controller.dart';
+import 'package:argus/app/bootstrap/observer_diagnostics_coordinator.dart';
 import 'package:argus/features/settings/application/appearance_settings_state.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -55,6 +58,8 @@ class SettingsPage extends ConsumerWidget {
                     )
                   else
                     _AppearanceSection(state: state, notifier: notifier),
+                  if (ref.watch(platformReadinessRequiredProvider))
+                    const _ObserverDiagnosticsSection(),
                   if (ref.watch(settingsMetadataApiProvider) != null)
                     _MetadataPreferencesSection(onOpenJob: onOpenJob),
                 ],
@@ -62,6 +67,61 @@ class SettingsPage extends ConsumerWidget {
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _ObserverDiagnosticsSection extends ConsumerWidget {
+  const _ObserverDiagnosticsSection();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final state = ref.watch(observerDiagnosticsControllerProvider);
+    final controller = ref.read(observerDiagnosticsControllerProvider.notifier);
+    final enabled = state.persistedPreference ?? false;
+    final endpointStatus = switch (state.listenerState) {
+      'listening' => 'Local endpoint listening',
+      'stopped' => 'Endpoint stopped',
+      'runtime_not_ready' => 'Runtime not ready',
+      'preference_unavailable' => 'Saved setting unavailable',
+      'failed' => 'Endpoint failed',
+      _ => 'Endpoint unavailable',
+    };
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 28),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Observer diagnostics',
+            style: Theme.of(context).textTheme.titleLarge,
+          ),
+          SwitchListTile.adaptive(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Allow the local diagnostics endpoint'),
+            subtitle: const Text(
+              'Off by default. The endpoint is available only while the runtime is ready and an approved peer policy is present.',
+            ),
+            value: enabled,
+            onChanged:
+                state.runtimeReady &&
+                    state.persistedPreference != null &&
+                    !state.saving
+                ? (value) => unawaited(controller.setEnabled(value))
+                : null,
+          ),
+          Semantics(
+            liveRegion: true,
+            child: Text('Endpoint status: $endpointStatus'),
+          ),
+          if (state.errorMessage != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(state.errorMessage!),
+            ),
+        ],
       ),
     );
   }

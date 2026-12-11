@@ -13,10 +13,7 @@ fn persistence_startup_failure_is_sanitized_and_classified() {
     let directory = tempdir().expect("temporary directory");
     let data_root = directory.path().join("persistence-failure");
     std::fs::create_dir_all(data_root.join("argus.sqlite3")).expect("database path directory");
-    let options = KernelBootstrapOptions {
-        data_directory_override: Some(data_root.clone()),
-        standard_data_directory: None,
-    };
+    let options = KernelBootstrapOptions::with_data_directory(data_root.clone());
     let failure = match bootstrap_kernel(options) {
         Ok(kernel) => {
             let _ = kernel.shutdown();
@@ -71,7 +68,7 @@ fn bootstrap_reports_sanitized_path_class_and_ordered_startup_diagnostics() {
         "00000000000000000000000000000000"
     );
     assert_eq!(kernel.path_class(), PathClass::ExplicitOverride);
-    assert_eq!(kernel.migration_summary().current_version, 21);
+    assert_eq!(kernel.migration_summary().current_version, 22);
 
     let names: Vec<_> = kernel
         .startup_events()

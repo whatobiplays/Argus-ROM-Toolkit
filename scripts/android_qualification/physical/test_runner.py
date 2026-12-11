@@ -206,7 +206,7 @@ class OrchestrationTests(unittest.TestCase):
         verified_paths = []
         verified_bytes = []
 
-        def verify_and_replace_source(private_apk, *_, command_executor):
+        def verify_and_replace_source(private_apk, *_, command_executor, **kwargs):
             private_apk = Path(private_apk)
             verified_paths.append(private_apk)
             self.assertEqual(len(list(private_apk.parent.iterdir())), 1)
@@ -364,7 +364,8 @@ class OrchestrationTests(unittest.TestCase):
         return {'ARGUS_RELEASE_KEYSTORE': str(keystore),
                 'ARGUS_RELEASE_STORE_PASSWORD': 'synthetic-store-password',
                 'ARGUS_RELEASE_KEY_ALIAS': 'synthetic-alias',
-                'ARGUS_RELEASE_KEY_PASSWORD': 'synthetic-key-password'}
+                'ARGUS_RELEASE_KEY_PASSWORD': 'synthetic-key-password',
+                'ARGUS_RELEASE_CERTIFICATE_SHA256': 'a' * 64}
 
     def test_failed_or_timed_out_release_build_cannot_install_clear_or_upload(self):
         self.args.build = True
@@ -378,7 +379,7 @@ class OrchestrationTests(unittest.TestCase):
                 self.assert_owner_untouched(report)
 
     def test_successful_local_build_uses_its_artifact_before_preparing_app(self):
-        artifact = self.root / 'flutter/build/app/outputs/flutter-apk/app-release.apk'
+        artifact = self.root / 'flutter/build/app/outputs/apk/release/app-release.apk'
         artifact.parent.mkdir(parents=True)
         artifact.write_bytes(b'Synthetic build output')
         self.args.build = True
@@ -907,6 +908,10 @@ class ArtifactTests(unittest.TestCase):
         (self.root / 'flutter').mkdir()
         (self.root / 'flutter/pubspec.yaml').write_text('name: synthetic\nversion: 0.1.0+1\n')
         self.apk = self.root / 'temporary.apk'
+        self.native_metadata = self.root / 'native-build.json'
+        self.gradle_output_metadata = self.root / 'output-metadata.json'
+        self.native_metadata.write_text('{}\n')
+        self.gradle_output_metadata.write_text('{}\n')
         self.entries = ['lib/arm64-v8a/libargus_bridge.so',
                         'lib/arm64-v8a/libandroid_native_keyring_store.so']
         self.badging = "package: name='com.argusromtoolkit.argus' versionCode='1' versionName='0.1.0'\nminSdkVersion:'30'\nnative-code: 'arm64-v8a'\n"
@@ -922,6 +927,8 @@ class ArtifactTests(unittest.TestCase):
 
     def external_tool(self, arguments, **kwargs):
         self.commands.append(arguments)
+        if len(arguments) > 2 and arguments[2] == 'verify-release':
+            return ''
         if arguments == ['aapt2', 'dump', 'badging', str(self.apk)]:
             return self.badging
         if arguments == ['apksigner', 'verify', '--verbose', '--print-certs',
@@ -957,12 +964,17 @@ class ArtifactTests(unittest.TestCase):
         self.assertFalse(any(command[0] == 'git' for command in self.commands))
         self.assertTrue(facts['signature_valid'])
         self.assertNotIn('native_profile', facts)
+        verifier = next(command for command in self.commands if 'verify-release' in command)
+        self.assertIn(str(self.native_metadata), verifier)
+        self.assertIn(str(self.gradle_output_metadata), verifier)
 
-    def test_local_build_requires_manifest_version_and_records_unavailable_independent_reference(self):
-        facts = self.verify(built_here=True)
+    def test_local_build_requires_an_independent_certificate_reference(self):
+        with self.assertRaises(core.Blocked):
+            self.verify(built_here=True)
+        facts = self.verify(reference='a' * 64, built_here=True)
         self.assertEqual(facts['version'], '0.1.0')
         self.assertEqual(facts['version_code'], 1)
-        self.assertEqual(facts['release_certificate_reference'], 'UNAVAILABLE')
+        self.assertEqual(facts['release_certificate_reference'], 'MATCHED')
         self.assertEqual(facts['provenance'], 'built_from_recorded_commit')
         self.assertEqual(facts['source_commit'], 'f' * 40)
         self.assertTrue(facts['source_tree_clean'])
@@ -972,7 +984,7 @@ class ArtifactTests(unittest.TestCase):
     def test_local_build_does_not_attribute_dirty_sources_to_head_commit(self):
         self.git_status = ' M flutter/lib/main.dart\n?? synthetic-untracked-source.dart\n'
 
-        facts = self.verify(built_here=True)
+        facts = self.verify(reference='a' * 64, built_here=True)
 
         self.assertEqual(facts['provenance'], 'built_from_dirty_worktree_commit_unavailable')
         self.assertIsNone(facts['source_commit'])
@@ -984,7 +996,7 @@ class ArtifactTests(unittest.TestCase):
             with self.subTest(text=text):
                 (self.root / 'flutter/pubspec.yaml').write_text(text)
                 with self.assertRaises(core.Blocked):
-                    self.verify(built_here=True)
+                    self.verify(reference='a' * 64, built_here=True)
 
     def test_missing_or_invalid_apk_is_rejected_before_external_tool_execution(self):
         self.apk.unlink()

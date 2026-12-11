@@ -95,6 +95,23 @@ impl<'connection> SqliteConnection<'connection> {
         &self.context
     }
 
+    /// Returns whether the SQLite connection has an active transaction.
+    pub(crate) fn is_autocommit(&self) -> bool {
+        self.connection.is_autocommit()
+    }
+
+    /// Runs SQLite's passive checkpoint probe for measurement builds only.
+    #[cfg(feature = "observer-measurement")]
+    pub(crate) fn measurement_wal_checkpoint_passive(
+        &mut self,
+    ) -> Result<(i64, i64, i64), SqliteOperationError> {
+        self.connection
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|_| SqliteOperationError::Failed)
+    }
+
     /// Executes a bounded SQL statement and returns changed-row count.
     pub fn execute(&mut self, sql: &str) -> Result<usize, SqliteOperationError> {
         self.connection

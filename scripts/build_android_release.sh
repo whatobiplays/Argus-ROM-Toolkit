@@ -35,60 +35,62 @@ if [[ ! -f "${ARGUS_RELEASE_KEYSTORE}" || ! -r "${ARGUS_RELEASE_KEYSTORE}" ]]; t
     'ARGUS_RELEASE_KEYSTORE' >&2
   exit 1
 fi
+signer_reference="${ARGUS_RELEASE_CERTIFICATE_SHA256:-}"
+normalized_signer_reference="${signer_reference//:/}"
+if [[ ! "${normalized_signer_reference}" =~ ^[[:xdigit:]]{64}$ ]]; then
+  printf 'Release admission requires ARGUS_RELEASE_CERTIFICATE_SHA256 as a 64-digit SHA-256 reference\n' >&2
+  exit 1
+fi
+
+# Keep both source snapshots outside the repository.
+source_state_dir="$(mktemp -d "${TMPDIR:-/tmp}/argus-release-source-state.XXXXXX")"
+trap 'rm -rf "${source_state_dir}"' EXIT
+capture_source_state() {
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${ROOT_DIR}" python3 \
+    -m scripts.android_qualification.packaging source-state \
+    --root "${ROOT_DIR}" \
+    --output "$1"
+}
+source_state_before="${source_state_dir}/before.json"
+source_state_after="${source_state_dir}/after.json"
+capture_source_state "${source_state_before}"
 
 (
   cd "${ROOT_DIR}/flutter"
   fvm flutter build apk --release --target-platform android-arm64
 )
+capture_source_state "${source_state_after}"
+if ! cmp -s "${source_state_before}" "${source_state_after}"; then
+  printf 'Release build changed source state; rejecting package\n' >&2
+  exit 1
+fi
 
-apk_path="${ROOT_DIR}/flutter/build/app/outputs/flutter-apk/app-release.apk"
+release_output="${ROOT_DIR}/flutter/build/app/outputs/apk/release"
+apk_path="${release_output}/app-release.apk"
+gradle_metadata="${release_output}/output-metadata.json"
+native_metadata_source="${ROOT_DIR}/flutter/build/native-jni/release/native-build.json"
+native_metadata="${release_output}/native-build.json"
+release_record="${release_output}/release-build.json"
 if [[ ! -f "${apk_path}" ]]; then
   printf 'Expected release APK was not produced: %s\n' "${apk_path}" >&2
   exit 1
 fi
-
-bash "${ROOT_DIR}/scripts/check_android_package.sh" \
-  --require-metadata "${apk_path}"
-
-version_line="$(sed -n 's/^version: //p' \
-  "${ROOT_DIR}/flutter/pubspec.yaml" | head -n 1)"
-expected_version_name="${version_line%+*}"
-expected_version_code="${version_line##*+}"
-if [[ -z "${expected_version_name}" || -z "${expected_version_code}" || \
-  ! "${expected_version_code}" =~ ^[0-9]+$ ]]; then
-  printf 'Release verification could not read flutter/pubspec.yaml version\n' >&2
+if [[ ! -f "${gradle_metadata}" ]]; then
+  printf 'Release Gradle output metadata is missing: %s\n' "${gradle_metadata}" >&2
   exit 1
 fi
+if [[ ! -f "${native_metadata_source}" ]]; then
+  printf 'Release native Cargo build metadata is missing: %s\n' \
+    "${native_metadata_source}" >&2
+  exit 1
+fi
+cp "${native_metadata_source}" "${native_metadata}"
 
-badging_tool_binary="$(argus_resolve_build_tool aapt2 || true)"
-if [[ -z "${badging_tool_binary}" ]]; then
-  badging_tool_binary="$(argus_resolve_build_tool aapt || true)"
-fi
-if [[ -z "${badging_tool_binary}" || ! -x "${badging_tool_binary}" ]]; then
-  printf 'Release verification requires Android aapt2/aapt\n' >&2
-  exit 1
-fi
-badging="$("${badging_tool_binary}" dump badging "${apk_path}" 2>/dev/null || true)"
-actual_version_code="$(printf '%s\n' "${badging}" |
-  sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -n 1)"
-actual_version_name="$(printf '%s\n' "${badging}" |
-  sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1)"
-if [[ "${actual_version_code}" != "${expected_version_code}" || \
-  "${actual_version_name}" != "${expected_version_name}" ]]; then
-  printf 'Release APK version metadata mismatch: expected versionCode=%s versionName=%s\n' \
-    "${expected_version_code}" "${expected_version_name}" >&2
-  exit 1
-fi
-
-apksigner_binary="$(argus_resolve_build_tool apksigner || true)"
-if [[ -z "${apksigner_binary}" || ! -x "${apksigner_binary}" ]]; then
-  printf 'Release verification requires Android apksigner\n' >&2
-  exit 1
-fi
-if ! "${apksigner_binary}" verify --min-sdk-version 30 "${apk_path}" \
-  >/dev/null 2>&1; then
-  printf 'Release APK signature verification failed\n' >&2
-  exit 1
-fi
-
-printf 'Signed ARM64 release APK verified: %s\n' "${apk_path}"
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${ROOT_DIR}" python3 \
+  -m scripts.android_qualification.packaging verify-release \
+  --root "${ROOT_DIR}" \
+  --apk "${apk_path}" \
+  --native-metadata "${native_metadata}" \
+  --gradle-output-metadata "${gradle_metadata}" \
+  --expected-signer-sha256 "${normalized_signer_reference}" \
+  --release-record "${release_record}"

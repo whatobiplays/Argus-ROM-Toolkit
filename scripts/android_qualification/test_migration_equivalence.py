@@ -52,6 +52,14 @@ SAFETY_BOUNDARY_REPLACEMENTS = {
         "scripts.android_qualification.physical.test_runner.CLITests."
         "test_script_entrypoint_fails_closed_before_device_construction",
     ),
+    (
+        "test_runner.py",
+        "ArtifactTests",
+        "test_local_build_requires_manifest_version_and_records_unavailable_independent_reference",
+    ): (
+        "scripts.android_qualification.physical.test_runner.ArtifactTests."
+        "test_local_build_requires_an_independent_certificate_reference",
+    ),
 }
 SAFETY_BOUNDARY_REQUIRED_ASSERTIONS = {
     "scripts.android_qualification.physical.test_execution_isolation."
@@ -78,6 +86,11 @@ SAFETY_BOUNDARY_REQUIRED_ASSERTIONS = {
         "assertIn",
         "assert_not_called",
     ),
+    "scripts.android_qualification.physical.test_runner.ArtifactTests."
+    "test_local_build_requires_an_independent_certificate_reference": (
+        "assertRaises",
+        "assertEqual",
+    ),
     "scripts.android_qualification.test_entrypoints.EntrypointTests."
     "test_archived_physical_entrypoint_is_not_active": (
         "assertFalse",
@@ -88,6 +101,11 @@ ADDITIONAL_ASSERTIONS = {
     "scripts.android_qualification.physical.test_runner.RunnerTests."
     "test_explicit_trusted_source_resolves_shell_assignments_without_exposing_other_fields": (
         "assert_called_once",
+    ),
+    "scripts.android_qualification.physical.test_runner.ArtifactTests."
+    "test_matching_external_artifact_records_identity_without_claiming_local_build": (
+        "native_metadata",
+        "gradle_output_metadata",
     ),
 }
 

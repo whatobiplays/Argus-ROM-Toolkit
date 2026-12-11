@@ -14,6 +14,12 @@ final class ArgusClient implements ClientBootstrap {
     : _gateway = gateway {
     runtime = _RuntimeApi(this);
     settings = _SettingsApi(this);
+    final observerDiagnosticsGateway = gateway is ObserverDiagnosticsGateway
+        ? gateway as ObserverDiagnosticsGateway
+        : null;
+    observerDiagnostics = observerDiagnosticsGateway == null
+        ? null
+        : _ObserverDiagnosticsApi(this);
     sources = _SourcesApi(this);
     library = _LibraryReads(this);
     onboarding = _LibraryOnboardingApi(this);
@@ -44,6 +50,9 @@ final class ArgusClient implements ClientBootstrap {
 
   /// Appearance-settings operations owned by this root client.
   late final SettingsApi settings;
+
+  /// Optional persisted setting for the app-owned ObserverV1 endpoint.
+  late final ObserverDiagnosticsApi? observerDiagnostics;
 
   /// Configured library-root operations owned by this root client.
   late final SourcesApi sources;
@@ -247,6 +256,42 @@ final class ArgusClient implements ClientBootstrap {
 
   Future<void> _updateAppearanceSettings(AppearanceSettings settings) =>
       _requestVoid(() => _gateway.updateAppearanceSettings(settings));
+
+  Future<bool> _getObserverDiagnosticsEnabled(
+    RuntimeInstanceId expectedRuntimeInstanceId,
+  ) {
+    final gateway = _gateway;
+    if (gateway is! ObserverDiagnosticsGateway) {
+      throw const TransportFailure(
+        'Observer diagnostics settings are unavailable',
+      );
+    }
+    final diagnosticsGateway = gateway as ObserverDiagnosticsGateway;
+    return _request(
+      () => diagnosticsGateway.getObserverDiagnosticsEnabled(
+        expectedRuntimeInstanceId,
+      ),
+    );
+  }
+
+  Future<void> _updateObserverDiagnosticsEnabled(
+    RuntimeInstanceId expectedRuntimeInstanceId,
+    bool enabled,
+  ) {
+    final gateway = _gateway;
+    if (gateway is! ObserverDiagnosticsGateway) {
+      throw const TransportFailure(
+        'Observer diagnostics settings are unavailable',
+      );
+    }
+    final diagnosticsGateway = gateway as ObserverDiagnosticsGateway;
+    return _requestVoid(
+      () => diagnosticsGateway.updateObserverDiagnosticsEnabled(
+        expectedRuntimeInstanceId,
+        enabled,
+      ),
+    );
+  }
 
   Future<PrivacyConsent> _getPrivacyConsent() => _request(() {
     final gateway = _gateway;
@@ -867,6 +912,25 @@ final class _SettingsApi implements SettingsApi {
   @override
   Future<PrivacyConsent> acceptPrivacyTerms(PrivacyTermsVersion termsVersion) =>
       _client._acceptPrivacyTerms(termsVersion);
+}
+
+final class _ObserverDiagnosticsApi implements ObserverDiagnosticsApi {
+  _ObserverDiagnosticsApi(this._client);
+
+  final ArgusClient _client;
+
+  @override
+  Future<bool> getEnabled(RuntimeInstanceId expectedRuntimeInstanceId) =>
+      _client._getObserverDiagnosticsEnabled(expectedRuntimeInstanceId);
+
+  @override
+  Future<void> setEnabled(
+    RuntimeInstanceId expectedRuntimeInstanceId,
+    bool enabled,
+  ) => _client._updateObserverDiagnosticsEnabled(
+    expectedRuntimeInstanceId,
+    enabled,
+  );
 }
 
 final class _SourcesApi implements SourcesApi {

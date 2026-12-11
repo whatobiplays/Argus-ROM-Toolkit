@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build the ARM64 Argus native libraries used by one Android Cargo profile.
-# Debug and Release outputs are kept in separate directories so a stale build
-# can never be packaged under the other profile.
+# Build the ARM64 Argus libraries for one Android variant. Native outputs use
+# separate directories so one Cargo feature set cannot leak into another APK.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TOOL_ROOT="$ROOT_DIR/.dart_tool/cargo-ndk"
@@ -13,11 +12,12 @@ CARGO_NDK_VERSION="4.1.2"
 source "$ROOT_DIR/scripts/android_sdk_common.sh"
 
 usage() {
-  printf 'Usage: %s [--debug|--release] [--output-dir <directory>]\n' "$0" >&2
+  printf 'Usage: %s [--debug|--release|--observer-measurement] [--output-dir <directory>]\n' "$0" >&2
   printf 'Defaults to the Debug profile under flutter/build/native-jni/debug.\n' >&2
 }
 
 build_mode="debug"
+observer_measurement=false
 output_directory=""
 while (( $# > 0 )); do
   case "$1" in
@@ -27,6 +27,11 @@ while (( $# > 0 )); do
       ;;
     --release)
       build_mode="release"
+      shift
+      ;;
+    --observer-measurement)
+      build_mode="release"
+      observer_measurement=true
       shift
       ;;
     --output-dir)
@@ -49,7 +54,15 @@ while (( $# > 0 )); do
   esac
 done
 
+if [[ "$observer_measurement" == true && "$build_mode" != "release" ]]; then
+  printf 'The observer measurement build requires the Release Cargo profile\n' >&2
+  exit 2
+fi
+
 default_output_directory="$ROOT_DIR/flutter/build/native-jni/$build_mode"
+if [[ "$observer_measurement" == true ]]; then
+  default_output_directory="$ROOT_DIR/flutter/build/native-jni/observer-measurement"
+fi
 if [[ -z "$output_directory" ]]; then
   output_directory="$default_output_directory"
 fi
@@ -171,6 +184,9 @@ cargo_arguments=(
   --package argus-bridge
   --locked
 )
+if [[ "$observer_measurement" == true ]]; then
+  cargo_arguments+=(--features observer-measurement)
+fi
 if [[ -n "$profile_flag" ]]; then
   cargo_arguments+=("$profile_flag")
 fi
@@ -240,6 +256,9 @@ metadata_temporary="$staging_root/native-build.json"
   # Record every build-affecting argument while replacing the unpredictable
   # temporary staging path with a stable, non-private placeholder.
   recorded_command=(cargo ndk -t arm64-v8a -o '<temporary-staging-directory>' --manifest-path rust/Cargo.toml build --package argus-bridge --locked)
+  if [[ "$observer_measurement" == true ]]; then
+    recorded_command+=(--features observer-measurement)
+  fi
   if [[ -n "$profile_flag" ]]; then
     recorded_command+=("$profile_flag")
   fi
@@ -253,7 +272,11 @@ metadata_temporary="$staging_root/native-build.json"
     printf '"%s"' "$(json_escape "$argument")"
   done
   printf '],\n'
-  printf '  "features": "default",\n'
+  feature_record="default"
+  if [[ "$observer_measurement" == true ]]; then
+    feature_record="observer-measurement"
+  fi
+  printf '  "features": "%s",\n' "$feature_record"
   printf '  "rust_toolchain": "%s",\n' "$(json_escape "$rust_channel")"
   printf '  "rustc_version": "%s",\n' "$(json_escape "$rustc_version")"
   printf '  "cargo_ndk_version": "%s",\n' "$(json_escape "$cargo_ndk_version")"

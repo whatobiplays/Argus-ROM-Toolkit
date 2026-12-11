@@ -17,7 +17,9 @@ getrandom.workspace = true
 zeroize.workspace = true
 
 [features]
-test-support = ["argus-infrastructure/test-support"]
+observer-v1 = ["argus-infrastructure/observer-v1"]
+observer-measurement = ["observer-v1", "argus-infrastructure/observer-measurement"]
+test-support = ["argus-application/test-support", "argus-infrastructure/test-support"]
 
 [dev-dependencies]
 argus-infrastructure = { path = "../argus-infrastructure", features = ["test-support"] }

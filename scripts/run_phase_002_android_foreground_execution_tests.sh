@@ -600,7 +600,7 @@ wait_for_notification_record() {
   local deadline=$((SECONDS + 15))
   while (( SECONDS < deadline )); do
     if "${adb_command}" -s "${device_id}" shell cmd notification list \
-      | tr -d '\r' | grep -Fq "|${PACKAGE_ID}|"; then
+      | tr -d '\r' | grep -F "|${PACKAGE_ID}|" >/dev/null; then
       return 0
     fi
     sleep 0.25
@@ -676,7 +676,7 @@ start_mode() {
 notification_permission_prompt_active() {
   "${adb_command}" -s "${device_id}" shell dumpsys window windows \
     | tr -d '\r' \
-    | grep -Eq 'com\.google\.android\.permissioncontroller'
+    | grep -E 'com\.google\.android\.permissioncontroller' >/dev/null
 }
 
 wait_for_notification_permission_prompt_absent() {
@@ -841,7 +841,7 @@ tap_notification_permission_action() {
 service_is_live() {
   ${adb_command} -s "${device_id}" shell dumpsys activity services \
     "${PACKAGE_ID}/.ArgusForegroundExecutionService" \
-    | tr -d '\r' | grep -q 'ArgusForegroundExecutionService'
+    | tr -d '\r' | grep 'ArgusForegroundExecutionService' >/dev/null
 }
 
 wait_for_service_absent() {

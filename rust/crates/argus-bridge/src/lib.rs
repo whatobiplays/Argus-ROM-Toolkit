@@ -53,6 +53,12 @@ use argus_runtime::{
 mod frb_generated;
 use crate::frb_generated::StreamSink;
 
+#[cfg(feature = "observer-measurement")]
+mod observer_measurement_jni;
+
+#[cfg(feature = "observer-v1")]
+mod observer_v1_jni;
+
 /// First major version of the application bridge contract.
 pub const BRIDGE_CONTRACT_MAJOR: u32 = 1;
 
@@ -1792,6 +1798,41 @@ pub fn update_appearance_settings(
         .update_appearance_settings_with_context(
             &context,
             appearance_settings_from_dto(request.theme_mode),
+        )
+        .map_err(|error| application_error_dto(&error))
+}
+
+/// Reads the ObserverV1 preference only from the caller's expected runtime.
+#[allow(clippy::result_large_err)]
+pub fn get_observer_diagnostics_enabled(
+    expected_runtime_instance_id: String,
+) -> Result<bool, ApplicationErrorDto> {
+    let (context, _guard) = host()
+        .begin_operation("settings", "get_observer_diagnostics_enabled")
+        .map_err(|error| application_error_dto(&error))?;
+    let expected_runtime_instance_id =
+        parse_runtime_id(&expected_runtime_instance_id, context.trace_id())?;
+    host()
+        .get_observer_diagnostics_enabled_with_context(expected_runtime_instance_id, &context)
+        .map_err(|error| application_error_dto(&error))
+}
+
+/// Saves the ObserverV1 preference only while the expected runtime is current.
+#[allow(clippy::result_large_err)]
+pub fn update_observer_diagnostics_enabled(
+    expected_runtime_instance_id: String,
+    enabled: bool,
+) -> Result<(), ApplicationErrorDto> {
+    let (context, _guard) = host()
+        .begin_operation("settings", "update_observer_diagnostics_enabled")
+        .map_err(|error| application_error_dto(&error))?;
+    let expected_runtime_instance_id =
+        parse_runtime_id(&expected_runtime_instance_id, context.trace_id())?;
+    host()
+        .update_observer_diagnostics_enabled_with_context(
+            expected_runtime_instance_id,
+            &context,
+            enabled,
         )
         .map_err(|error| application_error_dto(&error))
 }
@@ -4962,6 +5003,7 @@ fn safe_context_value_name(value: &SafeContextValue) -> String {
         },
         SafeContextValue::SettingsDomain(domain) => match domain {
             SettingsDomain::Appearance => "appearance".to_owned(),
+            SettingsDomain::ObserverDiagnostics => "observer_diagnostics".to_owned(),
         },
         SafeContextValue::PersistedSettingsReason(reason) => match reason {
             PersistedSettingsReason::Missing => "missing".to_owned(),

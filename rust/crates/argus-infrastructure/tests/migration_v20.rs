@@ -60,7 +60,7 @@ fn v19_upgrade_preserves_data_and_history_and_initializes_one_view_state_row() {
 
     let connection = Connection::open(database).expect("inspect current schema database");
     let history = migration_history(&connection);
-    assert_eq!(history.len(), 21);
+    assert_eq!(history.len(), 22);
     assert_eq!(&history[..19], prior_history.as_slice());
     assert_eq!(history[19].0, 20);
 

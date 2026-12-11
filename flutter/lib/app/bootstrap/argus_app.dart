@@ -1,5 +1,6 @@
 import 'package:argus/app/bootstrap/application_presentation.dart';
 import 'package:argus/app/bootstrap/application_lifecycle_coordinator.dart';
+import 'package:argus/app/bootstrap/observer_diagnostics_coordinator.dart';
 import 'package:argus/app/bootstrap/application_presentation_gate.dart';
 import 'package:argus/app/platform/platform_host.dart';
 import 'package:argus/app/routing/app_router.dart';
@@ -27,6 +28,9 @@ class ArgusApp extends ConsumerWidget {
         !platformReadinessRequired ||
         ref.watch(platformReadinessControllerProvider)
             is PlatformReadinessReady;
+    if (platformReadinessRequired && platformReady) {
+      ref.watch(observerDiagnosticsControllerProvider);
+    }
     // The theme chain reaches appearance settings and therefore the startup
     // runtime; it must not be watched before platform readiness.
     final authoritativeThemeMode = platformReady

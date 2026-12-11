@@ -382,6 +382,9 @@ fn safe_context_value_name(value: &argus_application::SafeContextValue) -> Strin
         },
         argus_application::SafeContextValue::SettingsDomain(value) => match value {
             argus_application::SettingsDomain::Appearance => "appearance".to_owned(),
+            argus_application::SettingsDomain::ObserverDiagnostics => {
+                "observer_diagnostics".to_owned()
+            }
         },
         argus_application::SafeContextValue::PersistedSettingsReason(value) => match value {
             argus_application::PersistedSettingsReason::Missing => "missing".to_owned(),

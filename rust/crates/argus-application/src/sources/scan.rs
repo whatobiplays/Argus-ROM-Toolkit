@@ -6,6 +6,8 @@
 //! one native scope at a time and never recurses on its own.
 
 use crate::jobs::{ScanRunRepository, SourceEntryRepository};
+#[cfg(feature = "test-support")]
+use crate::sources::RootResolutionDiagnostic;
 use crate::sources::library::LibraryRootRepository;
 use crate::sources::library::{map_persistence_error, now_millis};
 use crate::sources::{
@@ -22,6 +24,8 @@ use crate::{
     OperationCompletion, OperationContext, PersistenceError, SafeContext, ScanRunId, ScanRunStatus,
     SourceEntriesChangeScope, SourceEntriesChanged, SourceEntryId, UnitOfWorkFactory,
 };
+#[cfg(feature = "test-support")]
+use std::sync::Arc;
 
 /// One pending positive observation with its committed parent identity.
 struct PendingObservation {
@@ -69,6 +73,88 @@ enum FinalizeWork {
     Suppressed,
 }
 
+/// Reports scan milestones to integration tests without recording source paths.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum LibraryScanDiagnosticEvent {
+    RootResolutionStarted,
+    RootResolutionProgress {
+        diagnostic: RootResolutionDiagnostic,
+    },
+    RootResolutionFinished {
+        succeeded: bool,
+    },
+    AvailabilityCommitStarted,
+    AvailabilityCommitFinished {
+        succeeded: bool,
+    },
+    ScopeEnumerationStarted {
+        ordinal: u32,
+        root_scope: bool,
+    },
+    ScopeEnumerationFinished {
+        ordinal: u32,
+        observation_count: usize,
+        outcome: LibraryScanDiagnosticOutcome,
+    },
+    CheckpointCommitStarted {
+        pending_count: usize,
+        observed_count: u64,
+    },
+    CheckpointCommitFinished {
+        pending_count: usize,
+        observed_count: u64,
+        committed_count: usize,
+        succeeded: bool,
+    },
+    ScopeFinalizationStarted {
+        scope_count: usize,
+    },
+    ScopeFinalizationFinished {
+        scope_count: usize,
+        succeeded: bool,
+    },
+    StopObserved {
+        scope_ordinal: u32,
+        reason: LibraryScanDiagnosticStopReason,
+    },
+}
+
+/// Classifies the provider's bounded enumeration result.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum LibraryScanDiagnosticOutcome {
+    Complete,
+    Partial,
+    Failed,
+    Unavailable,
+    Cancelled,
+    ReturnedError,
+}
+
+/// Identifies the bounded cancellation source without exposing runtime details.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum LibraryScanDiagnosticStopReason {
+    CancellationRequested,
+    ExecutionHostTimeout,
+    ExecutionHostLost,
+}
+
+#[cfg(feature = "test-support")]
+impl From<BackgroundOperationStopReason> for LibraryScanDiagnosticStopReason {
+    fn from(reason: BackgroundOperationStopReason) -> Self {
+        match reason {
+            BackgroundOperationStopReason::CancellationRequested => Self::CancellationRequested,
+            BackgroundOperationStopReason::ExecutionHostTimeout => Self::ExecutionHostTimeout,
+            BackgroundOperationStopReason::ExecutionHostLost => Self::ExecutionHostLost,
+        }
+    }
+}
+
 /// Application-owned library scan execution handler.
 pub struct LibraryScanOperationHandler<A, U, S> {
     plan: crate::LibraryScanExecutionPlan,
@@ -76,6 +162,8 @@ pub struct LibraryScanOperationHandler<A, U, S> {
     unit_of_work: U,
     event_sink: S,
     checkpoint_size: usize,
+    #[cfg(feature = "test-support")]
+    diagnostic_hook: Option<Arc<dyn Fn(LibraryScanDiagnosticEvent) + Send + Sync>>,
 }
 
 impl<A, U, S> LibraryScanOperationHandler<A, U, S>
@@ -112,6 +200,26 @@ where
             unit_of_work,
             event_sink,
             checkpoint_size: checkpoint_size.max(1),
+            #[cfg(feature = "test-support")]
+            diagnostic_hook: None,
+        }
+    }
+
+    /// Installs a test-only callback for bounded scan execution milestones.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn with_diagnostic_hook_for_tests<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(LibraryScanDiagnosticEvent) + Send + Sync + 'static,
+    {
+        self.diagnostic_hook = Some(Arc::new(hook));
+        self
+    }
+
+    #[cfg(feature = "test-support")]
+    fn record_diagnostic(&self, event: LibraryScanDiagnosticEvent) {
+        if let Some(hook) = &self.diagnostic_hook {
+            hook(event);
         }
     }
 
@@ -167,7 +275,21 @@ where
                 return self.root_failure(context, *error);
             }
         };
-        let root = match access.resolve_root() {
+        #[cfg(feature = "test-support")]
+        if let Some(hook) = &self.diagnostic_hook {
+            let hook = Arc::clone(hook);
+            access.set_root_resolution_diagnostic_observer_for_tests(Arc::new(move |diagnostic| {
+                hook(LibraryScanDiagnosticEvent::RootResolutionProgress { diagnostic });
+            }));
+        }
+        #[cfg(feature = "test-support")]
+        self.record_diagnostic(LibraryScanDiagnosticEvent::RootResolutionStarted);
+        let root_result = access.resolve_root();
+        #[cfg(feature = "test-support")]
+        self.record_diagnostic(LibraryScanDiagnosticEvent::RootResolutionFinished {
+            succeeded: root_result.is_ok(),
+        });
+        let root = match root_result {
             Ok(root) => root,
             Err(error) => {
                 if let Some(reason) = stop_reason() {
@@ -176,8 +298,20 @@ where
                 return self.root_failure(context, error);
             }
         };
-        self.commit_availability_available(context)?;
+        #[cfg(feature = "test-support")]
+        self.record_diagnostic(LibraryScanDiagnosticEvent::AvailabilityCommitStarted);
+        let availability_result = self.commit_availability_available(context);
+        #[cfg(feature = "test-support")]
+        self.record_diagnostic(LibraryScanDiagnosticEvent::AvailabilityCommitFinished {
+            succeeded: availability_result.is_ok(),
+        });
+        availability_result?;
         if let Some(reason) = stop_reason() {
+            #[cfg(feature = "test-support")]
+            self.record_diagnostic(LibraryScanDiagnosticEvent::StopObserved {
+                scope_ordinal: 0,
+                reason: reason.into(),
+            });
             return self.finish_stopped(context, reason, 0, 0, 0);
         }
 
@@ -190,20 +324,60 @@ where
         let mut completed_scopes: Vec<CompletedScope> = Vec::new();
         let mut pending: Vec<PendingObservation> = Vec::new();
         let mut stack = vec![Scope::Root];
+        #[cfg(feature = "test-support")]
+        let mut scope_ordinal = 0_u32;
 
         while let Some(scope) = stack.pop() {
             if let Some(reason) = stop_reason() {
+                #[cfg(feature = "test-support")]
+                self.record_diagnostic(LibraryScanDiagnosticEvent::StopObserved {
+                    scope_ordinal,
+                    reason: reason.into(),
+                });
                 stopped = Some(reason);
                 break;
             }
+            #[cfg(feature = "test-support")]
+            {
+                scope_ordinal = scope_ordinal.saturating_add(1);
+                self.record_diagnostic(LibraryScanDiagnosticEvent::ScopeEnumerationStarted {
+                    ordinal: scope_ordinal,
+                    root_scope: matches!(&scope, Scope::Root),
+                });
+            }
             let should_stop = || stop_reason().is_some();
-            let enumeration = match &scope {
+            let enumeration_result = match &scope {
                 Scope::Root => access.enumerate_root_direct_children(&root, &should_stop),
                 Scope::Child {
                     relative_locator, ..
                 } => access.enumerate_direct_children(&root, relative_locator, &should_stop),
             };
-            let enumeration = match enumeration {
+            #[cfg(feature = "test-support")]
+            {
+                let (observation_count, outcome) = match &enumeration_result {
+                    Ok(result) => (
+                        result.observations().len(),
+                        match result.outcome() {
+                            EnumerationOutcome::Complete => LibraryScanDiagnosticOutcome::Complete,
+                            EnumerationOutcome::Partial => LibraryScanDiagnosticOutcome::Partial,
+                            EnumerationOutcome::Failed => LibraryScanDiagnosticOutcome::Failed,
+                            EnumerationOutcome::Unavailable => {
+                                LibraryScanDiagnosticOutcome::Unavailable
+                            }
+                            EnumerationOutcome::Cancelled => {
+                                LibraryScanDiagnosticOutcome::Cancelled
+                            }
+                        },
+                    ),
+                    Err(_) => (0, LibraryScanDiagnosticOutcome::ReturnedError),
+                };
+                self.record_diagnostic(LibraryScanDiagnosticEvent::ScopeEnumerationFinished {
+                    ordinal: scope_ordinal,
+                    observation_count,
+                    outcome,
+                });
+            }
+            let enumeration = match enumeration_result {
                 Ok(result) => result,
                 Err(error) => {
                     if let Some(reason) = stop_reason() {
@@ -262,7 +436,7 @@ where
                     observation: observation.clone(),
                 });
                 if pending.len() >= self.checkpoint_size {
-                    let committed = self.commit_checkpoint(
+                    let committed = self.commit_checkpoint_with_diagnostics(
                         context,
                         progress,
                         &mut pending,
@@ -279,7 +453,7 @@ where
                 }
             }
             if !pending.is_empty() {
-                let committed = self.commit_checkpoint(
+                let committed = self.commit_checkpoint_with_diagnostics(
                     context,
                     progress,
                     &mut pending,
@@ -301,7 +475,7 @@ where
         }
 
         if stopped.is_none() && !pending.is_empty() {
-            let committed = self.commit_checkpoint(
+            let committed = self.commit_checkpoint_with_diagnostics(
                 context,
                 progress,
                 &mut pending,
@@ -318,6 +492,11 @@ where
         }
 
         if let Some(reason) = stopped.or_else(stop_reason) {
+            #[cfg(feature = "test-support")]
+            self.record_diagnostic(LibraryScanDiagnosticEvent::StopObserved {
+                scope_ordinal,
+                reason: reason.into(),
+            });
             return self.finish_stopped(
                 context,
                 reason,
@@ -335,9 +514,24 @@ where
             );
         }
 
-        let finalization =
-            self.finalize_completed_scopes(context, &completed_scopes, stop_reason)?;
+        #[cfg(feature = "test-support")]
+        self.record_diagnostic(LibraryScanDiagnosticEvent::ScopeFinalizationStarted {
+            scope_count: completed_scopes.len(),
+        });
+        let finalization_result =
+            self.finalize_completed_scopes(context, &completed_scopes, stop_reason);
+        #[cfg(feature = "test-support")]
+        self.record_diagnostic(LibraryScanDiagnosticEvent::ScopeFinalizationFinished {
+            scope_count: completed_scopes.len(),
+            succeeded: finalization_result.is_ok(),
+        });
+        let finalization = finalization_result?;
         if let Some(reason) = finalization.stop_reason {
+            #[cfg(feature = "test-support")]
+            self.record_diagnostic(LibraryScanDiagnosticEvent::StopObserved {
+                scope_ordinal,
+                reason: reason.into(),
+            });
             return self.finish_stopped(
                 context,
                 reason,
@@ -368,6 +562,40 @@ where
             );
         }
         self.finish_complete(context, observed_entries, committed_entries, issues)
+    }
+
+    fn commit_checkpoint_with_diagnostics(
+        &self,
+        context: &OperationContext,
+        progress: &dyn JobProgressReporter,
+        pending: &mut Vec<PendingObservation>,
+        committed_entries: &mut u64,
+        observed_entries: u64,
+        issues: u64,
+    ) -> Result<Vec<CommittedEntry>, ApplicationError> {
+        #[cfg(feature = "test-support")]
+        let pending_count = pending.len();
+        #[cfg(feature = "test-support")]
+        self.record_diagnostic(LibraryScanDiagnosticEvent::CheckpointCommitStarted {
+            pending_count,
+            observed_count: observed_entries,
+        });
+        let result = self.commit_checkpoint(
+            context,
+            progress,
+            pending,
+            committed_entries,
+            observed_entries,
+            issues,
+        );
+        #[cfg(feature = "test-support")]
+        self.record_diagnostic(LibraryScanDiagnosticEvent::CheckpointCommitFinished {
+            pending_count,
+            observed_count: observed_entries,
+            committed_count: result.as_ref().map_or(0, Vec::len),
+            succeeded: result.is_ok(),
+        });
+        result
     }
 
     fn commit_checkpoint(

@@ -36,6 +36,8 @@ use super::errors::SqliteOperationError;
 use super::executor::ObserverCancellationHandle;
 use super::executor::SqliteDatabaseExecutor;
 use super::logical::finalize_sources;
+#[cfg(any(feature = "observer-measurement", feature = "observer-v1"))]
+use super::observer::ObserverV1ResourceLimits;
 use super::unit_of_work::SqliteUnitOfWork;
 
 type RootLastScanRaw = (
@@ -2204,7 +2206,260 @@ fn read_job_summaries(
         .collect()
 }
 
-fn read_job_detail(
+#[cfg(any(feature = "observer-measurement", feature = "observer-v1"))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct ObserverJobDetailResourceUsage {
+    pub(super) scan_runs: usize,
+    pub(super) requested_roots: usize,
+    pub(super) root_outcomes: usize,
+    pub(super) exclusions: usize,
+    pub(super) refresh_issues: usize,
+    pub(super) retry_endpoints: usize,
+    pub(super) game_refresh_ids: usize,
+    pub(super) game_refresh_id_bytes: usize,
+    pub(super) requested_root_bytes: usize,
+    pub(super) scalar_bytes: usize,
+    pub(super) scalar_field_bytes: usize,
+    pub(super) error_context_bytes: usize,
+    pub(super) error_context_field_bytes: usize,
+    pub(super) nested_bytes: usize,
+    pub(super) allocation_bytes: usize,
+    pub(super) response_bytes: usize,
+}
+
+#[cfg(any(feature = "observer-measurement", feature = "observer-v1"))]
+impl ObserverJobDetailResourceUsage {
+    pub(super) fn within_limits(
+        self,
+        limits: ObserverV1ResourceLimits,
+        retained_history: bool,
+    ) -> bool {
+        self.scan_runs <= limits.max_scan_runs_per_job
+            && self.requested_roots <= limits.max_roots_per_job
+            && self.root_outcomes <= limits.max_roots_per_job
+            && self.exclusions <= limits.max_exclusions_per_job
+            && self.refresh_issues <= limits.max_issues_per_job
+            && self.retry_endpoints <= limits.max_retry_endpoints_per_job
+            && self.game_refresh_ids <= limits.max_game_refresh_ids
+            && self.game_refresh_id_bytes <= limits.max_game_refresh_id_bytes
+            && self.requested_root_bytes <= limits.max_nested_parent_bytes
+            && self.scalar_bytes <= limits.max_scalar_parent_bytes
+            && self.scalar_field_bytes <= limits.max_scalar_field_bytes
+            && self.error_context_bytes <= limits.max_scalar_parent_bytes
+            && self.error_context_field_bytes <= limits.max_error_context_bytes
+            && (!retained_history || self.nested_bytes <= limits.max_nested_parent_bytes)
+            && self.response_bytes <= limits.max_response_bytes
+            && self.response_bytes.saturating_add(4) <= limits.max_response_frame_bytes
+            && super::observer_v1::accounted_response_allocation_bytes(self.response_bytes)
+                .and_then(|response_allocation| {
+                    self.allocation_bytes.checked_add(response_allocation)
+                })
+                .is_some_and(|total| total <= limits.max_accounted_allocation_bytes)
+    }
+}
+
+#[cfg(any(feature = "observer-measurement", feature = "observer-v1"))]
+pub(super) fn observer_job_detail_resource_usage(
+    connection: &mut SqliteConnection<'_>,
+    job_run_id: &str,
+) -> Result<Option<ObserverJobDetailResourceUsage>, SqliteOperationError> {
+    let query = r#"
+        WITH scalar_values(byte_count) AS (
+            SELECT length(CAST(operation_type AS BLOB)) FROM job_run WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(current_phase AS BLOB)) FROM job_run WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(status_key AS BLOB)) FROM job_run WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(terminal_error_code AS BLOB)) FROM job_run WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(scan_run_id AS BLOB)) FROM scan_run WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(job_run_id AS BLOB)) FROM scan_run WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(historical_library_root_id AS BLOB)) FROM scan_run WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(root_display_name AS BLOB)) FROM scan_run WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(safe_location_display AS BLOB)) FROM scan_run WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(status AS BLOB)) FROM scan_run WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(failure_reason AS BLOB)) FROM scan_run WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(target_kind AS BLOB)) FROM library_scan_target WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(historical_library_root_id AS BLOB)) FROM library_scan_target WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(display_name AS BLOB)) FROM library_scan_target WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(safe_location_display AS BLOB)) FROM library_scan_target WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(scan_run_id AS BLOB)) FROM library_scan_target WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(exclusion_reason AS BLOB)) FROM library_scan_target WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(related_job_run_id AS BLOB)) FROM library_scan_target WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(related_scan_run_id AS BLOB)) FROM library_scan_target WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(exclusion_error_code AS BLOB)) FROM library_scan_target WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(exclusion_error_trace_id AS BLOB)) FROM library_scan_target WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(retry_source_job_run_id AS BLOB))
+              FROM library_scan_admission_context WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(successor_job_run_id AS BLOB))
+              FROM job_retry_link WHERE source_job_run_id = ?1
+            UNION ALL SELECT length(CAST(issue_kind AS BLOB)) FROM library_refresh_issue_fact WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(issue_reason AS BLOB)) FROM library_refresh_issue_fact WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(provider_id AS BLOB)) FROM library_refresh_issue_fact WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(trigger_kind AS BLOB)) FROM library_refresh_intent WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(trigger_root_id AS BLOB)) FROM library_refresh_intent WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(mode AS BLOB)) FROM library_refresh_intent WHERE job_run_id = ?1
+            UNION ALL SELECT length(CAST(mode AS BLOB)) FROM game_refresh_intent WHERE job_run_id = ?1
+        )
+        SELECT job.operation_type,
+               (SELECT COUNT(*) FROM scan_run WHERE job_run_id = ?1),
+               (SELECT COUNT(*) FROM library_scan_target
+                WHERE job_run_id = ?1 AND target_kind = 'requested'),
+               (SELECT COUNT(*) FROM library_scan_target
+                WHERE job_run_id = ?1 AND target_kind = 'admitted'),
+               (SELECT COUNT(*) FROM library_scan_target
+                WHERE job_run_id = ?1 AND target_kind = 'excluded'),
+               (SELECT COUNT(*) FROM library_refresh_issue_fact WHERE job_run_id = ?1),
+               (SELECT COUNT(*) FROM library_scan_admission_context
+                WHERE job_run_id = ?1 AND retry_source_job_run_id IS NOT NULL)
+                 + (SELECT COUNT(*) FROM job_retry_link
+                    WHERE source_job_run_id = ?1 AND successor_job_run_id IS NOT NULL),
+               COALESCE((SELECT length(CAST(game_ids AS BLOB))
+                         FROM game_refresh_intent WHERE job_run_id = ?1), 0),
+               COALESCE((SELECT CASE WHEN game_ids = '' THEN 0
+                                     ELSE length(game_ids) - length(replace(game_ids, ',', '')) + 1 END
+                         FROM game_refresh_intent WHERE job_run_id = ?1), 0),
+               COALESCE((SELECT length(CAST(requested_root_ids_json AS BLOB))
+                         FROM library_refresh_intent WHERE job_run_id = ?1), 0),
+               COALESCE((SELECT CASE WHEN requested_root_ids_json = '[]' THEN 0
+                                     ELSE length(requested_root_ids_json)
+                                          - length(replace(requested_root_ids_json, ',', '')) + 1 END
+                         FROM library_refresh_intent WHERE job_run_id = ?1), 0),
+               COALESCE((SELECT SUM(byte_count) FROM scalar_values), 0),
+               COALESCE((SELECT MAX(byte_count) FROM scalar_values), 0),
+               COALESCE((SELECT SUM(length(CAST(terminal_safe_context AS BLOB)))
+                         FROM job_run WHERE job_run_id = ?1), 0)
+                 + COALESCE((SELECT SUM(length(CAST(exclusion_error_safe_context AS BLOB)))
+                             FROM library_scan_target WHERE job_run_id = ?1), 0),
+               MAX(COALESCE((SELECT MAX(length(CAST(terminal_safe_context AS BLOB)))
+                             FROM job_run WHERE job_run_id = ?1), 0),
+                   COALESCE((SELECT MAX(length(CAST(exclusion_error_safe_context AS BLOB)))
+                             FROM library_scan_target WHERE job_run_id = ?1), 0))
+        FROM job_run AS job WHERE job.job_run_id = ?1
+    "#;
+    type Raw = (
+        String,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    );
+    let raw = connection
+        .connection
+        .query_row(query, [job_run_id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+                row.get(9)?,
+                row.get(10)?,
+                row.get(11)?,
+                row.get(12)?,
+                row.get(13)?,
+                row.get(14)?,
+            ))
+        })
+        .optional()
+        .map_err(|error| super::errors::operation_error(&error))?;
+    let Some(raw): Option<Raw> = raw else {
+        return Ok(None);
+    };
+    let values = [
+        raw.1, raw.2, raw.3, raw.4, raw.5, raw.6, raw.7, raw.8, raw.9, raw.10, raw.11, raw.12,
+        raw.13, raw.14,
+    ];
+    let mut values = values.into_iter().map(usize::try_from);
+    let mut next = || {
+        values
+            .next()
+            .and_then(Result::ok)
+            .ok_or(SqliteOperationError::Failed)
+    };
+    let scan_runs = next()?;
+    let requested_targets = next()?;
+    let admitted_targets = next()?;
+    let exclusions = next()?;
+    let refresh_issues = next()?;
+    let retry_endpoints = next()?;
+    let game_refresh_id_bytes = next()?;
+    let game_refresh_ids = next()?;
+    let requested_root_bytes = next()?;
+    let requested_root_list_count = next()?;
+    let scalar_bytes = next()?;
+    let scalar_field_bytes = next()?;
+    let error_context_bytes = next()?;
+    let error_context_field_bytes = next()?;
+    let requested_roots = requested_targets.max(requested_root_list_count);
+    let root_outcomes = admitted_targets
+        .checked_add(exclusions)
+        .ok_or(SqliteOperationError::Failed)?;
+    let nested_bytes = 1_024_usize
+        .checked_add(
+            scalar_bytes
+                .checked_mul(6)
+                .ok_or(SqliteOperationError::Failed)?,
+        )
+        .and_then(|value| value.checked_add(error_context_bytes.checked_mul(6)?))
+        .and_then(|value| value.checked_add(scan_runs.checked_mul(512)?))
+        .and_then(|value| value.checked_add(requested_roots.checked_mul(256)?))
+        .and_then(|value| value.checked_add(root_outcomes.checked_mul(512)?))
+        .and_then(|value| value.checked_add(refresh_issues.checked_mul(512)?))
+        .ok_or(SqliteOperationError::Failed)?;
+    let allocation_bytes = scalar_bytes
+        .checked_mul(4)
+        .and_then(|value| value.checked_add(error_context_bytes.checked_mul(4)?))
+        .and_then(|value| value.checked_add(game_refresh_id_bytes.checked_mul(3)?))
+        .and_then(|value| value.checked_add(requested_root_bytes.checked_mul(3)?))
+        .and_then(|value| value.checked_add(nested_bytes.checked_mul(2)?))
+        .and_then(|value| {
+            let collection_count = scan_runs
+                .checked_add(root_outcomes)?
+                .checked_add(refresh_issues)?;
+            value.checked_add(collection_count.checked_mul(256)?)
+        })
+        .ok_or(SqliteOperationError::Failed)?;
+    let response_bytes = nested_bytes
+        .checked_add(
+            game_refresh_id_bytes
+                .checked_mul(2)
+                .ok_or(SqliteOperationError::Failed)?,
+        )
+        .and_then(|value| value.checked_add(requested_root_bytes))
+        .ok_or(SqliteOperationError::Failed)?;
+    Ok(Some(ObserverJobDetailResourceUsage {
+        scan_runs,
+        requested_roots,
+        root_outcomes,
+        exclusions,
+        refresh_issues,
+        retry_endpoints,
+        game_refresh_ids,
+        game_refresh_id_bytes,
+        requested_root_bytes,
+        scalar_bytes,
+        scalar_field_bytes,
+        error_context_bytes,
+        error_context_field_bytes,
+        nested_bytes,
+        allocation_bytes,
+        response_bytes,
+    }))
+}
+
+pub(super) fn read_job_detail(
     connection: &mut SqliteConnection<'_>,
     job_run_id: &str,
     after_parent_read: impl FnOnce(),
@@ -2726,7 +2981,7 @@ fn read_job_detail(
     Ok(Some(JobDetail::new(job_projection, detail)))
 }
 
-fn retained_history_has_unavailable_facts(details: &[JobDetail]) -> bool {
+pub(super) fn retained_history_has_unavailable_facts(details: &[JobDetail]) -> bool {
     details.iter().any(|detail| {
         matches!(
             detail.operation_detail(),
@@ -2737,54 +2992,241 @@ fn retained_history_has_unavailable_facts(details: &[JobDetail]) -> bool {
     })
 }
 
-fn read_retained_history_snapshot<'connection>(
+pub(super) fn read_retained_history_snapshot<'connection>(
     connection: &mut SqliteConnection<'connection>,
     is_cancelled: impl Fn() -> bool,
     after_detail_read: impl Fn(),
 ) -> Result<Vec<JobDetail>, SqliteOperationError> {
     with_deferred_read_snapshot(connection, |snapshot_connection| {
-        if is_cancelled() {
-            return Err(SqliteOperationError::Failed);
-        }
-        let job_run_ids = {
-            let mut statement = snapshot_connection
-                .connection
-                .prepare(
-                    "SELECT job_run_id FROM job_run
-                     WHERE operation_type = 'library_refresh'
-                     ORDER BY created_at ASC, job_run_id ASC",
-                )
-                .map_err(|error| corrupt_sqlite(map_persistence_operation_error(error)))?;
-            let rows = statement
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|error| corrupt_sqlite(map_persistence_operation_error(error)))?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|error| corrupt_sqlite(map_persistence_operation_error(error)))?
-        };
-        let mut details = Vec::with_capacity(job_run_ids.len());
-        for job_run_id in job_run_ids {
-            if is_cancelled() {
-                return Err(SqliteOperationError::Failed);
-            }
-            let detail = read_job_detail(snapshot_connection, &job_run_id, || {})?
-                .ok_or_else(|| corrupt_sqlite(PersistenceError::CorruptOrIncompatible))?;
-            if !matches!(
-                detail.operation_detail(),
-                argus_application::OperationDetail::LibraryRefresh(_)
-            ) {
-                return Err(corrupt_sqlite(PersistenceError::CorruptOrIncompatible));
-            }
-            details.push(detail);
-            after_detail_read();
-            if is_cancelled() {
-                return Err(SqliteOperationError::Failed);
-            }
-        }
-        Ok(details)
+        read_retained_history_details_in_snapshot(
+            snapshot_connection,
+            is_cancelled,
+            after_detail_read,
+        )
     })
 }
 
-fn with_deferred_read_snapshot<'connection, T>(
+#[cfg(any(feature = "observer-measurement", feature = "observer-v1"))]
+pub(super) fn read_retained_history_snapshot_resource_bounded<'connection>(
+    connection: &mut SqliteConnection<'connection>,
+    limits: ObserverV1ResourceLimits,
+    is_cancelled: impl Fn() -> bool,
+    snapshot_hook: impl FnOnce(),
+) -> Result<Option<Vec<JobDetail>>, SqliteOperationError> {
+    with_deferred_read_snapshot(connection, move |snapshot_connection| {
+        if is_cancelled() {
+            return Err(SqliteOperationError::Failed);
+        }
+        let count = snapshot_connection
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM job_run WHERE operation_type = 'library_refresh'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|error| corrupt_sqlite(map_persistence_operation_error(error)))?;
+        let count = usize::try_from(count)
+            .map_err(|_| corrupt_sqlite(PersistenceError::CorruptOrIncompatible))?;
+        if count > limits.max_retained_job_count {
+            return Ok(None);
+        }
+
+        let job_run_ids =
+            retained_history_job_run_ids_in_snapshot(snapshot_connection, &is_cancelled)?;
+        let mut totals = ObserverHistoryResourceTotals::default();
+        for job_run_id in &job_run_ids {
+            if is_cancelled() {
+                return Err(SqliteOperationError::Failed);
+            }
+            let usage = observer_job_detail_resource_usage(snapshot_connection, job_run_id)?
+                .ok_or_else(|| corrupt_sqlite(PersistenceError::CorruptOrIncompatible))?;
+            if !usage.within_limits(limits, true) {
+                return Ok(None);
+            }
+            if !totals.add(usage, limits) {
+                return Ok(None);
+            }
+        }
+        if !totals.within_limits(limits) {
+            return Ok(None);
+        }
+        let details = read_retained_history_details_for_ids(
+            snapshot_connection,
+            &job_run_ids,
+            &is_cancelled,
+            || {},
+        )?;
+        snapshot_hook();
+        Ok(Some(details))
+    })
+}
+
+#[cfg(any(feature = "observer-measurement", feature = "observer-v1"))]
+#[derive(Default)]
+struct ObserverHistoryResourceTotals {
+    scan_runs: usize,
+    requested_roots: usize,
+    root_outcomes: usize,
+    exclusions: usize,
+    refresh_issues: usize,
+    scalar_bytes: usize,
+    error_context_bytes: usize,
+    nested_bytes: usize,
+    allocation_bytes: usize,
+    response_bytes: usize,
+}
+
+#[cfg(any(feature = "observer-measurement", feature = "observer-v1"))]
+impl ObserverHistoryResourceTotals {
+    fn add(
+        &mut self,
+        usage: ObserverJobDetailResourceUsage,
+        limits: ObserverV1ResourceLimits,
+    ) -> bool {
+        let Some(scan_runs) = self.scan_runs.checked_add(usage.scan_runs) else {
+            return false;
+        };
+        let Some(requested_roots) = self.requested_roots.checked_add(usage.requested_roots) else {
+            return false;
+        };
+        let Some(root_outcomes) = self.root_outcomes.checked_add(usage.root_outcomes) else {
+            return false;
+        };
+        let Some(exclusions) = self.exclusions.checked_add(usage.exclusions) else {
+            return false;
+        };
+        let Some(refresh_issues) = self.refresh_issues.checked_add(usage.refresh_issues) else {
+            return false;
+        };
+        let Some(scalar_bytes) = self.scalar_bytes.checked_add(usage.scalar_bytes) else {
+            return false;
+        };
+        let Some(error_context_bytes) = self
+            .error_context_bytes
+            .checked_add(usage.error_context_bytes)
+        else {
+            return false;
+        };
+        let Some(nested_bytes) = self.nested_bytes.checked_add(usage.nested_bytes) else {
+            return false;
+        };
+        let Some(allocation_bytes) = self.allocation_bytes.checked_add(usage.allocation_bytes)
+        else {
+            return false;
+        };
+        let Some(response_bytes) = self.response_bytes.checked_add(usage.response_bytes) else {
+            return false;
+        };
+        self.scan_runs = scan_runs;
+        self.requested_roots = requested_roots;
+        self.root_outcomes = root_outcomes;
+        self.exclusions = exclusions;
+        self.refresh_issues = refresh_issues;
+        self.scalar_bytes = scalar_bytes;
+        self.error_context_bytes = error_context_bytes;
+        self.nested_bytes = nested_bytes;
+        self.allocation_bytes = allocation_bytes;
+        self.response_bytes = response_bytes;
+        self.within_limits(limits)
+    }
+
+    fn within_limits(&self, limits: ObserverV1ResourceLimits) -> bool {
+        self.scan_runs <= limits.max_scan_runs_total
+            && self.requested_roots <= limits.max_roots_total
+            && self.root_outcomes <= limits.max_roots_total
+            && self.exclusions <= limits.max_exclusions_total
+            && self.refresh_issues <= limits.max_issues_total
+            && self.scalar_bytes <= limits.max_scalar_total_bytes
+            && self.error_context_bytes <= limits.max_scalar_total_bytes
+            && self.nested_bytes <= limits.max_nested_total_bytes
+            && self.response_bytes <= limits.max_response_bytes
+            && self.response_bytes.saturating_add(4) <= limits.max_response_frame_bytes
+            && super::observer_v1::accounted_response_allocation_bytes(self.response_bytes)
+                .and_then(|response_allocation| {
+                    self.allocation_bytes.checked_add(response_allocation)
+                })
+                .is_some_and(|total| total <= limits.max_accounted_allocation_bytes)
+    }
+}
+
+fn read_retained_history_details_in_snapshot(
+    snapshot_connection: &mut SqliteConnection<'_>,
+    is_cancelled: impl Fn() -> bool,
+    after_detail_read: impl Fn(),
+) -> Result<Vec<JobDetail>, SqliteOperationError> {
+    let job_run_ids = retained_history_job_run_ids_in_snapshot(snapshot_connection, &is_cancelled)?;
+    read_retained_history_details_for_ids(
+        snapshot_connection,
+        &job_run_ids,
+        is_cancelled,
+        after_detail_read,
+    )
+}
+
+fn retained_history_job_run_ids_in_snapshot(
+    snapshot_connection: &mut SqliteConnection<'_>,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<Vec<String>, SqliteOperationError> {
+    if is_cancelled() {
+        return Err(SqliteOperationError::Failed);
+    }
+    let mut statement = snapshot_connection
+        .connection
+        .prepare(
+            "SELECT job_run_id FROM job_run
+             WHERE operation_type = 'library_refresh'
+             ORDER BY created_at ASC, job_run_id ASC",
+        )
+        .map_err(|error| corrupt_sqlite(map_persistence_operation_error(error)))?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| corrupt_sqlite(map_persistence_operation_error(error)))?;
+    let mut job_run_ids = Vec::new();
+    for row in rows {
+        if is_cancelled() {
+            return Err(SqliteOperationError::Failed);
+        }
+        job_run_ids
+            .try_reserve(1)
+            .map_err(|_| SqliteOperationError::Failed)?;
+        job_run_ids
+            .push(row.map_err(|error| corrupt_sqlite(map_persistence_operation_error(error)))?);
+    }
+    Ok(job_run_ids)
+}
+
+fn read_retained_history_details_for_ids(
+    snapshot_connection: &mut SqliteConnection<'_>,
+    job_run_ids: &[String],
+    is_cancelled: impl Fn() -> bool,
+    after_detail_read: impl Fn(),
+) -> Result<Vec<JobDetail>, SqliteOperationError> {
+    let mut details = Vec::new();
+    details
+        .try_reserve(job_run_ids.len())
+        .map_err(|_| SqliteOperationError::Failed)?;
+    for job_run_id in job_run_ids {
+        if is_cancelled() {
+            return Err(SqliteOperationError::Failed);
+        }
+        let detail = read_job_detail(snapshot_connection, job_run_id, || {})?
+            .ok_or_else(|| corrupt_sqlite(PersistenceError::CorruptOrIncompatible))?;
+        if !matches!(
+            detail.operation_detail(),
+            argus_application::OperationDetail::LibraryRefresh(_)
+        ) {
+            return Err(corrupt_sqlite(PersistenceError::CorruptOrIncompatible));
+        }
+        details.push(detail);
+        after_detail_read();
+        if is_cancelled() {
+            return Err(SqliteOperationError::Failed);
+        }
+    }
+    Ok(details)
+}
+
+pub(super) fn with_deferred_read_snapshot<'connection, T>(
     connection: &mut SqliteConnection<'connection>,
     read: impl FnOnce(&mut SqliteConnection<'connection>) -> Result<T, SqliteOperationError>,
 ) -> Result<T, SqliteOperationError> {
@@ -3284,6 +3726,7 @@ fn safe_context_value_name(value: &SafeContextValue) -> String {
         },
         SafeContextValue::SettingsDomain(domain) => match domain {
             SettingsDomain::Appearance => "appearance".to_owned(),
+            SettingsDomain::ObserverDiagnostics => "observer_diagnostics".to_owned(),
         },
         SafeContextValue::PersistedSettingsReason(reason) => match reason {
             PersistedSettingsReason::Missing => "missing".to_owned(),
@@ -3359,6 +3802,7 @@ fn safe_context_value_from_str(
         }),
         SafeContextField::SettingsDomain => SafeContextValue::SettingsDomain(match value {
             "appearance" => SettingsDomain::Appearance,
+            "observer_diagnostics" => SettingsDomain::ObserverDiagnostics,
             _ => return Err(invalid()),
         }),
         SafeContextField::PersistedSettingsReason => {
@@ -3464,4 +3908,213 @@ fn map_library_refresh_history_error(error: PersistenceError) -> LibraryRefreshH
 
 fn corrupt_sqlite(error: PersistenceError) -> SqliteOperationError {
     SqliteOperationError::Application(ApplicationPortError::Persistence(error))
+}
+
+#[cfg(all(test, feature = "observer-measurement"))]
+mod observer_resource_limit_tests {
+    use super::{ObserverHistoryResourceTotals, ObserverJobDetailResourceUsage};
+    use crate::sqlite::observer::ObserverV1ResourceLimits;
+
+    #[test]
+    fn job_detail_resource_limits_accept_each_boundary_and_reject_one_over() {
+        let mut limits = ObserverV1ResourceLimits::candidate();
+
+        macro_rules! assert_job_boundary {
+            ($usage_field:ident, $limit_field:ident, $retained_history:expr) => {{
+                let limit = limits.$limit_field;
+                assert!(limit > 0);
+                for (value, expected) in [(limit - 1, true), (limit, true), (limit + 1, false)] {
+                    let mut usage = ObserverJobDetailResourceUsage::default();
+                    usage.$usage_field = value;
+                    assert_eq!(
+                        usage.within_limits(limits, $retained_history),
+                        expected,
+                        "{} at value {value}",
+                        stringify!($usage_field)
+                    );
+                }
+            }};
+        }
+
+        assert_job_boundary!(scan_runs, max_scan_runs_per_job, false);
+        assert_job_boundary!(requested_roots, max_roots_per_job, false);
+        assert_job_boundary!(root_outcomes, max_roots_per_job, false);
+        assert_job_boundary!(exclusions, max_exclusions_per_job, false);
+        assert_job_boundary!(refresh_issues, max_issues_per_job, false);
+        assert_job_boundary!(retry_endpoints, max_retry_endpoints_per_job, false);
+        assert_job_boundary!(game_refresh_ids, max_game_refresh_ids, false);
+        assert_job_boundary!(game_refresh_id_bytes, max_game_refresh_id_bytes, false);
+        assert_job_boundary!(requested_root_bytes, max_nested_parent_bytes, false);
+        assert_job_boundary!(scalar_bytes, max_scalar_parent_bytes, false);
+        assert_job_boundary!(scalar_field_bytes, max_scalar_field_bytes, false);
+        assert_job_boundary!(error_context_bytes, max_scalar_parent_bytes, false);
+        assert_job_boundary!(error_context_field_bytes, max_error_context_bytes, false);
+        assert_job_boundary!(nested_bytes, max_nested_parent_bytes, true);
+        let candidate_allocation_limit = limits.max_accounted_allocation_bytes;
+        limits.max_accounted_allocation_bytes = usize::MAX;
+        assert_job_boundary!(response_bytes, max_response_bytes, false);
+        limits.max_accounted_allocation_bytes = candidate_allocation_limit;
+        let response_bytes = 1_024;
+        let retained_query_allocation_bytes = 2_048;
+        let response_peak =
+            super::super::observer_v1::accounted_response_allocation_bytes(response_bytes)
+                .expect("populated response phase peak is representable");
+        let modeled_total = retained_query_allocation_bytes + response_peak;
+        limits.max_response_bytes = response_bytes;
+        limits.max_response_frame_bytes = response_bytes + 4;
+        for (allocation_limit, expected) in [
+            (modeled_total - 1, false),
+            (modeled_total, true),
+            (modeled_total + 1, true),
+        ] {
+            limits.max_accounted_allocation_bytes = allocation_limit;
+            let usage = ObserverJobDetailResourceUsage {
+                allocation_bytes: retained_query_allocation_bytes,
+                response_bytes,
+                ..ObserverJobDetailResourceUsage::default()
+            };
+            assert_eq!(
+                usage.within_limits(limits, false),
+                expected,
+                "GetJob query allocations plus a populated response at limit {allocation_limit}"
+            );
+        }
+        assert!(
+            !ObserverJobDetailResourceUsage {
+                allocation_bytes: usize::MAX,
+                response_bytes: 1,
+                ..ObserverJobDetailResourceUsage::default()
+            }
+            .within_limits(limits, false),
+            "query and response allocation addition rejects overflow"
+        );
+    }
+
+    #[test]
+    fn retained_history_aggregate_limits_accept_each_boundary_and_reject_one_over() {
+        let mut limits = ObserverV1ResourceLimits::candidate();
+
+        macro_rules! assert_total_boundary {
+            ($usage_field:ident, $total_field:ident, $limit_field:ident) => {{
+                let limit = limits.$limit_field;
+                assert!(limit > 0);
+                for (value, expected) in [(limit - 1, true), (limit, true), (limit + 1, false)] {
+                    let mut totals = ObserverHistoryResourceTotals::default();
+                    let mut usage = ObserverJobDetailResourceUsage::default();
+                    usage.$usage_field = value;
+                    assert_eq!(
+                        totals.add(usage, limits),
+                        expected,
+                        "{} at value {value}",
+                        stringify!($total_field)
+                    );
+                }
+            }};
+        }
+
+        assert_total_boundary!(scan_runs, scan_runs, max_scan_runs_total);
+        assert_total_boundary!(requested_roots, requested_roots, max_roots_total);
+        assert_total_boundary!(root_outcomes, root_outcomes, max_roots_total);
+        assert_total_boundary!(exclusions, exclusions, max_exclusions_total);
+        assert_total_boundary!(refresh_issues, refresh_issues, max_issues_total);
+        assert_total_boundary!(scalar_bytes, scalar_bytes, max_scalar_total_bytes);
+        assert_total_boundary!(
+            error_context_bytes,
+            error_context_bytes,
+            max_scalar_total_bytes
+        );
+        assert_total_boundary!(nested_bytes, nested_bytes, max_nested_total_bytes);
+        let candidate_allocation_limit = limits.max_accounted_allocation_bytes;
+        limits.max_accounted_allocation_bytes = usize::MAX;
+        assert_total_boundary!(response_bytes, response_bytes, max_response_bytes);
+        limits.max_accounted_allocation_bytes = candidate_allocation_limit;
+        let response_bytes_per_job = 32;
+        let retained_query_allocation_bytes_per_job = 64;
+        let aggregate_response_bytes = response_bytes_per_job * 2;
+        let aggregate_query_allocation_bytes = retained_query_allocation_bytes_per_job * 2;
+        let response_peak = super::super::observer_v1::accounted_response_allocation_bytes(
+            aggregate_response_bytes,
+        )
+        .expect("populated aggregate response phase peak is representable");
+        let modeled_total = aggregate_query_allocation_bytes + response_peak;
+        limits.max_response_bytes = aggregate_response_bytes;
+        limits.max_response_frame_bytes = aggregate_response_bytes + 4;
+        for (allocation_limit, expected) in [
+            (modeled_total - 1, false),
+            (modeled_total, true),
+            (modeled_total + 1, true),
+        ] {
+            limits.max_accounted_allocation_bytes = allocation_limit;
+            let mut totals = ObserverHistoryResourceTotals::default();
+            let first_usage = ObserverJobDetailResourceUsage {
+                allocation_bytes: retained_query_allocation_bytes_per_job,
+                response_bytes: response_bytes_per_job,
+                ..ObserverJobDetailResourceUsage::default()
+            };
+            let second_usage = first_usage;
+            assert!(
+                totals.add(first_usage, limits),
+                "first retained detail fits at limit {allocation_limit}"
+            );
+            assert_eq!(
+                totals.add(second_usage, limits),
+                expected,
+                "retained detail allocations plus the aggregate response at limit {allocation_limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn response_copy_allocation_is_charged_for_individual_and_aggregate_history() {
+        let mut limits = ObserverV1ResourceLimits::candidate();
+        limits.max_response_bytes = 32;
+        limits.max_response_frame_bytes = 36;
+        limits.max_accounted_allocation_bytes = 99;
+        let usage = ObserverJobDetailResourceUsage {
+            response_bytes: 32,
+            ..ObserverJobDetailResourceUsage::default()
+        };
+
+        assert!(
+            !usage.within_limits(limits, false),
+            "the individual detail path must charge three live response copies"
+        );
+        assert!(
+            !ObserverHistoryResourceTotals::default().add(usage, limits),
+            "the cumulative history path must use the same response-copy allowance"
+        );
+    }
+
+    #[test]
+    fn resource_checks_reject_overflow_and_nested_limit_is_history_specific() {
+        let limits = ObserverV1ResourceLimits::candidate();
+        let mut totals = ObserverHistoryResourceTotals::default();
+        assert!(totals.add(
+            ObserverJobDetailResourceUsage {
+                scan_runs: 1,
+                ..ObserverJobDetailResourceUsage::default()
+            },
+            limits,
+        ));
+        assert!(!totals.add(
+            ObserverJobDetailResourceUsage {
+                scan_runs: usize::MAX,
+                ..ObserverJobDetailResourceUsage::default()
+            },
+            limits,
+        ));
+
+        let oversized_nested = ObserverJobDetailResourceUsage {
+            nested_bytes: limits.max_nested_parent_bytes + 1,
+            ..ObserverJobDetailResourceUsage::default()
+        };
+        assert!(oversized_nested.within_limits(limits, false));
+        assert!(!oversized_nested.within_limits(limits, true));
+
+        let overflowing_response = ObserverJobDetailResourceUsage {
+            response_bytes: usize::MAX,
+            ..ObserverJobDetailResourceUsage::default()
+        };
+        assert!(!overflowing_response.within_limits(limits, false));
+    }
 }

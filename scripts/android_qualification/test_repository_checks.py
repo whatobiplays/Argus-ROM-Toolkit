@@ -589,6 +589,11 @@ class CurrentNamingInventoryTests(unittest.TestCase):
                 *expected_readiness_surfaces,
                 *expected_peer_policy_surfaces,
                 *additional_archival_surfaces,
+                {
+                    "path": "docs/tasks/task-issue-95-qualification-audit.md",
+                    "classification": "active",
+                    "region": {"kind": "file"},
+                },
             ],
         )
         self.assertEqual(
@@ -600,7 +605,8 @@ class CurrentNamingInventoryTests(unittest.TestCase):
             + len(expected_issue28)
             + len(expected_readiness_surfaces)
             + len(expected_peer_policy_surfaces)
-            + len(additional_archival_surfaces),
+            + len(additional_archival_surfaces)
+            + 1,
         )
 
     def test_issue25_files_are_active_whole_file_classifications(self) -> None:

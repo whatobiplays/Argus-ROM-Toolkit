@@ -455,7 +455,7 @@ jobs:
           test ! -f build/app/outputs/flutter-apk/app-debug.apk
 
       - name: Test Android qualification verifier
-        run: just test-android-qualification
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts.android_qualification.test_packaging
 
       - name: Verify production Release signing fails closed
         working-directory: flutter/android

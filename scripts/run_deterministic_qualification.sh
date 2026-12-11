@@ -24,14 +24,19 @@ for command_name in rustup fvm; do
   fi
 done
 
-test_status=0
-(
+rust_status=0
+flutter_status=0
+{
   bash "${ROOT_DIR}/scripts/run_rust.sh" cargo test \
     --manifest-path "${ROOT_DIR}/rust/Cargo.toml" \
-    --workspace --all-features --locked
-  cd "${ROOT_DIR}/flutter"
-  fvm flutter test --no-pub
-) > "${TEST_LOG}" 2>&1 || test_status=$?
+    --workspace --all-features --locked || rust_status=$?
+  (cd "${ROOT_DIR}/flutter" && fvm flutter test --no-pub) || flutter_status=$?
+} > "${TEST_LOG}" 2>&1
+
+test_status=${rust_status}
+if (( test_status == 0 )); then
+  test_status=${flutter_status}
+fi
 
 if (( test_status == 0 )); then
   record 'result=PASS'

@@ -97,3 +97,12 @@ The production ObserverV1 feature now uses the same bounded Rust request decoder
 The endpoint limits request frames to 16 KiB, accepts at most two registered connections, uses two fixed workers without a queue, and applies the effective operation deadline from the original accept time. Rust request admission returns `Busy` to a concurrent valid request. Cancellation and response delivery remain within the request's runtime lease. Membership and retained-history limits in this document are enforced by the shared query path.
 
 These are source-level implementation results. The endpoint has not been activated or exercised on a device in this Slice C work, and final shipping-artifact isolation has not been verified. Ordinary signed Release isolation remains **UNVERIFIED**.
+
+### December 11, 2026 artifact verification update
+
+PR #96 subsequently recorded verification of the ordinary signed Release APK
+and its parity with the separately identified local Qualification APK for the
+inspected native libraries and embedded peer policy. The result applies to the
+exact artifacts in the PR. On-device observer activation, B2, and
+exact-distributable smoke remain separate acceptance claims.
+[PR #96 ordinary signed Release artifact gate](https://github.com/whatobiplays/Argus-ROM-Toolkit/pull/96)

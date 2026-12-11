@@ -122,6 +122,7 @@ smoke:
 
 test:
     just test-android-qualification
+    PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts.test_deterministic_qualification
     cd flutter && fvm flutter build apk --release --config-only --target-platform android-arm64
     cd flutter/android && ./gradlew :app:testObserverMeasurementUnitTest --no-daemon
     PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts.test_observer_measurement_report

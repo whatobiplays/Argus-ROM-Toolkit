@@ -59,16 +59,19 @@ class ObserverV1EndpointRetirementTest {
         )
         val results = listOf(CompletableFuture<Boolean>(), CompletableFuture<Boolean>())
 
-        results.forEach { result ->
-            Thread {
+        val callerThreads = results.map { result ->
+            Thread({
                 ready.countDown()
                 start.await()
                 result.complete(retirement.retire { markCount.incrementAndGet() })
-            }.start()
+            }, "observer-v1-retirement-caller-test").apply {
+                isDaemon = true
+            }
         }
 
         val cleanupWorker: Thread
         try {
+            callerThreads.forEach(Thread::start)
             assertTrue(ready.await(1, TimeUnit.SECONDS))
             start.countDown()
             assertTrue(blocked.await(1, TimeUnit.SECONDS))
@@ -91,8 +94,13 @@ class ObserverV1EndpointRetirementTest {
             assertEquals(1, workerCreations.get())
             assertEquals(1, markCount.get())
         } finally {
+            start.countDown()
             release.countDown()
             workerExitGate.countDown()
+            callerThreads.forEach { caller ->
+                caller.join(1_000)
+                assertFalse("retirement caller did not terminate", caller.isAlive)
+            }
         }
 
         cleanupWorker.join(1_000)

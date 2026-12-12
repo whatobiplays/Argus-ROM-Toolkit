@@ -1,0 +1,506 @@
+"""Regression tests for bounded Android Release signing diagnostics."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from scripts.android_qualification import release_signing_diagnostics as diagnostics
+
+
+ROOT = Path(__file__).resolve().parents[2]
+ANDROID_WORKING_DIRECTORY = ROOT / "flutter" / "android"
+CLASSIFIER = ROOT / "scripts" / "android_qualification" / "release_signing_diagnostics.py"
+HELPER_FROM_ANDROID = "../../scripts/check_android_release_signing_result.sh"
+INPUT_LIMIT = 256 * 1024
+OUTPUT_LIMIT = 1024
+COMPLETE_BASE = 0
+TRUNCATED_BASE = 32
+UNAVAILABLE_BASE = 64
+FIELDS = (
+    "ARGUS_RELEASE_KEYSTORE",
+    "ARGUS_RELEASE_STORE_PASSWORD",
+    "ARGUS_RELEASE_KEY_ALIAS",
+    "ARGUS_RELEASE_KEY_PASSWORD",
+)
+MAVEN_URL = "https://repo.maven.apache.org/maven2/org/example/library/1.2/library-1.2.pom"
+SECRET_SENTINEL = "synthetic-sensitive-value-7f92c1"
+RESOLVER_429 = f"""> Could not resolve all files for configuration ':app:classpath'.
+  > Could not resolve org.example:library:1.2.
+    > Could not get resource '{MAVEN_URL}'.
+      > Could not GET '{MAVEN_URL}'. Received status code 429 from server: Too Many Requests
+"""
+SIGNING_GUARD = "> Release signing configuration is incomplete:"
+
+
+def _create_log(directory: str, content: bytes) -> Path:
+    path = Path(directory) / "release-signing.log"
+    path.write_bytes(content)
+    path.chmod(0o600)
+    return path
+
+
+def _classify(path: Path, capture_code: int = COMPLETE_BASE) -> dict[str, object]:
+    result = subprocess.run(
+        [sys.executable, str(CLASSIFIER), "classify", str(path), str(capture_code)],
+        capture_output=True,
+        check=False,
+        timeout=10,
+    )
+    if result.returncode != 0:
+        raise AssertionError(f"classifier exited with status {result.returncode}")
+    return json.loads(result.stdout)
+
+
+def _run_helper(
+    gradle_status: str,
+    log_path: Path,
+    helper: str | Path = HELPER_FROM_ANDROID,
+    environment: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["bash", str(helper), gradle_status, str(log_path)],
+        cwd=ANDROID_WORKING_DIRECTORY,
+        env=environment,
+        capture_output=True,
+        check=False,
+        timeout=12,
+    )
+
+
+def _report(result: subprocess.CompletedProcess[bytes]) -> dict[str, object]:
+    lines = result.stdout.splitlines()
+    if len(lines) != 1:
+        raise AssertionError(f"expected one diagnostic JSON line, got {len(lines)}")
+    if len(lines[0]) > OUTPUT_LIMIT:
+        raise AssertionError("diagnostic output exceeded its byte limit")
+    return json.loads(lines[0])
+
+
+def _report_line(line: str) -> dict[str, object]:
+    lines = line.splitlines()
+    if len(lines) != 1:
+        raise AssertionError(f"expected one diagnostic JSON line, got {len(lines)}")
+    if len(lines[0].encode("utf-8")) > OUTPUT_LIMIT:
+        raise AssertionError("diagnostic output exceeded its byte limit")
+    return json.loads(lines[0])
+
+
+class ClassifierTests(unittest.TestCase):
+    def test_historical_multiline_maven_429_is_classified(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = _create_log(temporary, RESOLVER_429.encode())
+            self.assertEqual(
+                _classify(path),
+                {
+                    "classification": "maven_central_resolution_observed",
+                    "subtypes": ["http_429"],
+                },
+            )
+
+    def test_nested_http_status_on_following_line_is_bound_to_request(self) -> None:
+        fixture = RESOLVER_429.replace(
+            f"> Could not GET '{MAVEN_URL}'. Received status code 429 from server: Too Many Requests",
+            f"> Could not GET '{MAVEN_URL}'.\n        > Received status code 429 from server: Too Many Requests",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            path = _create_log(temporary, fixture.encode())
+            self.assertEqual(
+                _classify(path),
+                {
+                    "classification": "maven_central_resolution_observed",
+                    "subtypes": ["http_429"],
+                },
+            )
+
+    def test_supported_http_5xx_timeout_and_reset_are_distinguished(self) -> None:
+        fixtures = (
+            (
+                f"""> Could not resolve org.example:library:1.2.
+> Could not get resource '{MAVEN_URL}'.
+> Could not GET '{MAVEN_URL}'. Received status code 503 from server.
+""",
+                "http_5xx",
+            ),
+            (
+                f"""> Could not resolve org.example:library:1.2.
+> Could not get resource '{MAVEN_URL}'.
+> Could not GET '{MAVEN_URL}'.
+Caused by: java.net.SocketTimeoutException: Read timed out
+""",
+                "timeout",
+            ),
+            (
+                f"""> Could not resolve org.example:library:1.2.
+> Could not get resource '{MAVEN_URL}'.
+> Could not GET '{MAVEN_URL}'.
+Caused by: java.net.SocketException: Connection reset
+""",
+                "connection_reset",
+            ),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            for index, (fixture, subtype) in enumerate(fixtures):
+                with self.subTest(subtype=subtype):
+                    path = Path(temporary) / f"resolver-{index}.log"
+                    path.write_text(fixture)
+                    path.chmod(0o600)
+                    self.assertEqual(
+                        _classify(path),
+                        {
+                            "classification": "maven_central_resolution_observed",
+                            "subtypes": [subtype],
+                        },
+                    )
+
+    def test_multiple_supported_observations_are_preserved(self) -> None:
+        fixture = RESOLVER_429 + RESOLVER_429.replace("429", "503")
+        with tempfile.TemporaryDirectory() as temporary:
+            path = _create_log(temporary, fixture.encode())
+            self.assertEqual(
+                _classify(path),
+                {
+                    "classification": "maven_central_resolution_observed",
+                    "subtypes": ["http_429", "http_5xx"],
+                },
+            )
+
+    def test_maven_and_signing_guard_evidence_remain_mixed(self) -> None:
+        fixture = RESOLVER_429 + f"{SIGNING_GUARD} ARGUS_RELEASE_KEYSTORE\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            path = _create_log(temporary, fixture.encode())
+            self.assertEqual(
+                _classify(path),
+                {
+                    "classification": "mixed",
+                    "subtypes": ["http_429", "signing_guard_marker"],
+                },
+            )
+
+    def test_signing_guard_marker_is_allowlisted(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = _create_log(
+                temporary,
+                f"{SIGNING_GUARD} ARGUS_RELEASE_KEYSTORE, ARGUS_RELEASE_KEY_ALIAS\n".encode(),
+            )
+            self.assertEqual(
+                _classify(path),
+                {
+                    "classification": "signing_guard_diagnostic_observed",
+                    "subtypes": ["signing_guard_marker"],
+                },
+            )
+
+    def test_misleading_hosts_and_unrelated_adjacent_records_are_unknown(self) -> None:
+        fixtures = (
+            RESOLVER_429.replace("repo.maven.apache.org", "repo.maven.apache.org.evil.invalid"),
+            f"""> Could not resolve org.example:first:1.0.
+> Could not get resource '{MAVEN_URL}'.
+> Could not GET '{MAVEN_URL}'.
+> Could not resolve org.example:second:1.0.
+> Received status code 429 from server: Too Many Requests
+""",
+            f"""> Could not resolve org.example:library:1.2.
+  > Could not get resource '{MAVEN_URL}'.
+    > Could not GET '{MAVEN_URL}'.
+> Received status code 429 from server: Too Many Requests
+""",
+            f"""> Could not resolve org.example:library:1.2.
+  > Could not get resource '{MAVEN_URL}'.
+    > Could not GET '{MAVEN_URL}'.
+    > Received status code 429 from server: Too Many Requests
+""",
+            "HTTP 429\nRead timed out\nConnection reset by peer\n",
+            RESOLVER_429.replace("status code 429", "status code 418"),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            for index, fixture in enumerate(fixtures):
+                with self.subTest(index=index):
+                    path = Path(temporary) / f"unknown-{index}.log"
+                    path.write_text(fixture)
+                    path.chmod(0o600)
+                    self.assertEqual(
+                        _classify(path),
+                        {"classification": "unknown", "subtypes": []},
+                    )
+
+    def test_unavailable_and_truncated_inputs_have_no_cause_subtypes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            missing = Path(temporary) / "missing.log"
+            self.assertEqual(
+                _classify(missing),
+                {"classification": "unavailable", "subtypes": []},
+            )
+            path = _create_log(temporary, RESOLVER_429.encode())
+            self.assertEqual(
+                _classify(path, TRUNCATED_BASE),
+                {"classification": "truncated", "subtypes": []},
+            )
+            path.write_bytes(RESOLVER_429.encode() + b"x" * INPUT_LIMIT)
+            self.assertEqual(
+                _classify(path),
+                {"classification": "truncated", "subtypes": []},
+            )
+
+    def test_malicious_log_content_never_enters_classifier_output(self) -> None:
+        payload = (
+            RESOLVER_429
+            + f"\n{SECRET_SENTINEL}\n::warning::injected\n"
+            + "{\"classification\":\"maven_central_resolution_observed\"}\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            path = _create_log(temporary, payload.encode())
+            result = subprocess.run(
+                [sys.executable, str(CLASSIFIER), "classify", str(path), "0"],
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 0)
+            self.assertNotIn(SECRET_SENTINEL.encode(), result.stdout)
+            self.assertNotIn(b"::warning::", result.stdout)
+            self.assertEqual(len(result.stdout.splitlines()), 1)
+            self.assertLessEqual(len(result.stdout.rstrip(b"\n")), OUTPUT_LIMIT)
+
+
+class CaptureTests(unittest.TestCase):
+    def test_capture_is_bounded_and_marks_oversized_input(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "source.log"
+            destination = Path(temporary) / "bounded.log"
+            source.write_bytes(b"x" * INPUT_LIMIT + (" ".join(FIELDS)).encode())
+            result = subprocess.run(
+                [sys.executable, str(CLASSIFIER), "capture", str(source), str(destination)],
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, TRUNCATED_BASE)
+            self.assertEqual(result.stdout, b"")
+            self.assertEqual(result.stderr, b"")
+            self.assertEqual(destination.stat().st_size, INPUT_LIMIT)
+            self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o600)
+
+    def test_capture_keeps_exact_limit_complete(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "source.log"
+            destination = Path(temporary) / "bounded.log"
+            source.write_bytes(b"x" * INPUT_LIMIT)
+            result = subprocess.run(
+                [sys.executable, str(CLASSIFIER), "capture", str(source), str(destination)],
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, COMPLETE_BASE)
+            self.assertEqual(destination.stat().st_size, INPUT_LIMIT)
+
+    def test_capture_failure_is_silent_and_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(CLASSIFIER),
+                    "capture",
+                    str(Path(temporary) / "missing.log"),
+                    str(Path(temporary) / "out.log"),
+                ],
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, UNAVAILABLE_BASE)
+            self.assertEqual(result.stdout, b"")
+            self.assertEqual(result.stderr, b"")
+
+
+class SigningResultHelperTests(unittest.TestCase):
+    def test_actual_helper_accepts_full_log_assertions_with_truncated_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            log = _create_log(temporary, b"x" * INPUT_LIMIT + (" ".join(FIELDS)).encode())
+            result = _run_helper("23", log)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertEqual(result.stdout, b"")
+            self.assertEqual(result.stderr, b"")
+
+    def test_actual_helper_reports_truncated_evidence_when_assertion_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            log = _create_log(temporary, b"x" * (INPUT_LIMIT + 1) + (" ".join(FIELDS[:-1])).encode())
+            result = _run_helper("23", log)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(
+                b"release failure did not identify ARGUS_RELEASE_KEY_PASSWORD",
+                result.stderr,
+            )
+            report = _report(result)
+            self.assertEqual(report["gradle_exit_status"], 23)
+            self.assertEqual(report["assertion_outcome"], "missing_required_field")
+            self.assertEqual(report["missing_field"], "ARGUS_RELEASE_KEY_PASSWORD")
+            self.assertEqual(report["evidence_classification"], "truncated")
+            self.assertEqual(report["evidence_subtypes"], [])
+
+    def test_actual_helper_preserves_unexpected_success_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            log = _create_log(temporary, RESOLVER_429.encode())
+            result = _run_helper("0", log)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(
+                b"ordinary packageRelease unexpectedly succeeded without signing values",
+                result.stderr,
+            )
+            report = _report(result)
+            self.assertEqual(report["gradle_exit_status"], 0)
+            self.assertEqual(report["assertion_outcome"], "unexpected_success")
+            self.assertEqual(
+                report["evidence_classification"],
+                "maven_central_resolution_observed",
+            )
+
+    def test_actual_helper_preserves_each_missing_field_assertion(self) -> None:
+        for missing_index, missing in enumerate(FIELDS):
+            with self.subTest(missing=missing):
+                included = [field for field in FIELDS if field != missing]
+                payload = (
+                    SIGNING_GUARD + " " + ", ".join(included) + "\n"
+                ).encode()
+                with tempfile.TemporaryDirectory() as temporary:
+                    log = _create_log(temporary, payload)
+                    result = _run_helper("1", log)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(
+                        f"release failure did not identify {missing}".encode(),
+                        result.stderr,
+                    )
+                    report = _report(result)
+                    self.assertEqual(report["assertion_outcome"], "missing_required_field")
+                    self.assertEqual(report["missing_field"], missing)
+
+    def test_actual_helper_preserves_gate_failure_when_input_is_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "missing.log"
+            result = _run_helper("1", log)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(b"release failure did not identify ARGUS_RELEASE_KEYSTORE", result.stderr)
+            report = _report(result)
+            self.assertEqual(report["evidence_classification"], "unavailable")
+
+    def test_temporary_capture_failure_uses_fixed_fallback_and_keeps_gate_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            log = _create_log(temporary, f"{SIGNING_GUARD} ARGUS_RELEASE_KEYSTORE\n".encode())
+            environment = os.environ.copy()
+            environment["RUNNER_TEMP"] = str(Path(temporary) / "missing-runner-temp")
+            result = _run_helper("1", log, environment=environment)
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn(str(log).encode(), result.stdout + result.stderr)
+            report = _report(result)
+            self.assertEqual(report["diagnostic_status"], "fallback")
+            self.assertEqual(report["fallback_reason"], "temporary_file_failed")
+            self.assertEqual(report["gradle_exit_status"], 1)
+
+    def test_helper_supervisor_failure_uses_fixed_fallback_and_keeps_gate_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            log = _create_log(temporary, f"{SIGNING_GUARD} ARGUS_RELEASE_KEYSTORE\n".encode())
+            binary_directory = Path(temporary) / "bin"
+            binary_directory.mkdir()
+            fake_python = binary_directory / "python3"
+            fake_python.write_text(
+                "#!/bin/sh\nprintf '%s\\n' 'partial-" + SECRET_SENTINEL + "'\n"
+                "printf '%s\\n' 'private exception' >&2\nexit 1\n",
+                encoding="utf-8",
+            )
+            fake_python.chmod(0o755)
+            environment = os.environ.copy()
+            environment["PATH"] = f"{binary_directory}:/usr/bin:/bin"
+            result = _run_helper("1", log, environment=environment)
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn(SECRET_SENTINEL.encode(), result.stdout + result.stderr)
+            self.assertNotIn(b"private exception", result.stdout + result.stderr)
+            report = _report(result)
+            self.assertEqual(report["diagnostic_status"], "fallback")
+            self.assertEqual(report["fallback_reason"], "supervisor_failed")
+            self.assertEqual(report["gradle_exit_status"], 1)
+
+    def test_classifier_output_over_limit_is_replaced_with_fixed_fallback(self) -> None:
+        source = "print('sensitive-output-' * 512)\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            result = self._supervise_with_classifier(source, temporary)
+            self.assertNotIn("sensitive-output", result)
+            report = _report_line(result)
+            self.assertEqual(report["diagnostic_status"], "fallback")
+            self.assertEqual(report["fallback_reason"], "malformed_classifier_output")
+
+    def test_actual_helper_fails_closed_on_invalid_status_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            log = _create_log(temporary, b"")
+            for gradle_status in ("256", "1;echo leak", "-1", "999"):
+                with self.subTest(gradle_status=gradle_status):
+                    result = _run_helper(gradle_status, log)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertNotIn(b"leak", result.stdout + result.stderr)
+                    self.assertEqual(result.stdout, b"")
+
+    def _supervise_with_classifier(self, source: str, temporary: str) -> str:
+        classifier = Path(temporary) / "fake_classifier.py"
+        classifier.write_text(source, encoding="utf-8")
+        log_directory = Path(temporary) / "logs"
+        log_directory.mkdir()
+        log = _create_log(str(log_directory), b"unrecognized failure\n")
+        return diagnostics.supervise(
+            4,
+            "missing_required_field",
+            FIELDS[0],
+            str(log),
+            classifier_path=classifier,
+        )
+
+    def test_classifier_failure_uses_fixed_fallback_and_keeps_gate_failure(self) -> None:
+        source = "import sys\nprint('partial-' + 'sensitive-data')\nprint('private error', file=sys.stderr)\nsys.exit(7)\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            result = self._supervise_with_classifier(source, temporary)
+            self.assertNotIn("sensitive-data", result)
+            self.assertNotIn("private error", result)
+            report = _report_line(result)
+            self.assertEqual(report["diagnostic_status"], "fallback")
+            self.assertEqual(report["fallback_reason"], "classifier_failed")
+            self.assertEqual(report["gradle_exit_status"], 4)
+            self.assertEqual(report["assertion_outcome"], "missing_required_field")
+
+    def test_malformed_classifier_output_is_not_forwarded(self) -> None:
+        source = (
+            f"print('partial {SECRET_SENTINEL}')\n"
+            "print('{\"classification\":\"unknown\","
+            "\"classification\":\"maven_central_resolution_observed\","
+            "\"subtypes\":[]}')\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            result = self._supervise_with_classifier(source, temporary)
+            self.assertNotIn(SECRET_SENTINEL, result)
+            report = _report_line(result)
+            self.assertEqual(report["diagnostic_status"], "fallback")
+            self.assertEqual(report["fallback_reason"], "malformed_classifier_output")
+
+    def test_classifier_timeout_uses_kill_grace_and_fixed_fallback(self) -> None:
+        source = (
+            "import signal, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "print('partial diagnostic', flush=True)\n"
+            "while True: time.sleep(0.1)\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            started = time.monotonic()
+            result = self._supervise_with_classifier(source, temporary)
+            self.assertLess(time.monotonic() - started, 9.0)
+            self.assertNotIn("partial diagnostic", result)
+            report = _report_line(result)
+            self.assertEqual(report["diagnostic_status"], "fallback")
+            self.assertEqual(report["fallback_reason"], "classifier_timeout")
+
+
+if __name__ == "__main__":
+    unittest.main()

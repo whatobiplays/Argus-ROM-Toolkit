@@ -179,6 +179,66 @@ void main() {
   });
 
   test(
+    'Hosted Release signing diagnostics preserve the full gate contract',
+    () {
+      final ci = File('../.github/workflows/ci.yml').readAsStringSync();
+      final helper = File(
+        '../scripts/check_android_release_signing_result.sh',
+      ).readAsStringSync();
+      final classifier = File(
+        '../scripts/android_qualification/release_signing_diagnostics.py',
+      ).readAsStringSync();
+      final signingStart = ci.indexOf(
+        '- name: Verify production Release signing fails closed',
+      );
+      final downstreamStart = ci.indexOf(
+        '- name: Build Android qualification Release APK',
+        signingStart,
+      );
+      expect(signingStart, greaterThanOrEqualTo(0));
+      expect(downstreamStart, greaterThan(signingStart));
+      final signingStep = ci.substring(signingStart, downstreamStart);
+
+      expect(signingStep, contains('working-directory: flutter/android'));
+      expect(
+        signingStep,
+        contains(
+          './gradlew :app:packageRelease --console=plain \\\n'
+          '            -Ptarget=lib/main.dart \\\n'
+          '            -Ptarget-platform=android-arm64 \\\n'
+          '            -Ptrack-widget-creation=false \\\n'
+          '            -Ptree-shake-icons=true',
+        ),
+      );
+      expect(
+        signingStep,
+        contains(
+          'bash ../../scripts/check_android_release_signing_result.sh '
+          r'"$status" "$log_path"',
+        ),
+      );
+      expect(signingStep, contains('trap cleanup_release_signing_log EXIT'));
+      expect(signingStep, contains('umask 077'));
+
+      var previousFieldPosition = -1;
+      for (final field in [
+        'ARGUS_RELEASE_KEYSTORE',
+        'ARGUS_RELEASE_STORE_PASSWORD',
+        'ARGUS_RELEASE_KEY_ALIAS',
+        'ARGUS_RELEASE_KEY_PASSWORD',
+      ]) {
+        final fieldPosition = helper.indexOf(field);
+        expect(fieldPosition, greaterThan(previousFieldPosition));
+        previousFieldPosition = fieldPosition;
+      }
+      expect(helper, contains(r'grep -Fq -- "$field" "$log_file" 2>/dev/null'));
+      expect(helper, contains("assertion_outcome='unexpected_success'"));
+      expect(helper, contains("assertion_outcome='missing_required_field'"));
+      expect(classifier, contains('INPUT_LIMIT = 256 * 1024'));
+    },
+  );
+
+  test(
     'Hosted CI verifies the Android ARM64 package without emulator claims',
     () {
       final ci = File('../.github/workflows/ci.yml').readAsStringSync();

@@ -53,7 +53,7 @@ if [[ -z $diagnostic || ${#diagnostic} -gt 1024 || $diagnostic == *$'\n'* ]]; th
   if [[ -n $missing_field ]]; then
     missing_json="\"$missing_field\""
   fi
-  diagnostic=$(printf '{"assertion_outcome":"%s","diagnostic_status":"fallback","evidence_classification":"unavailable","evidence_subtypes":[],"fallback_reason":"supervisor_failed","gradle_exit_status":%s,"missing_field":%s}' \
+  diagnostic=$(printf '{"assertion_outcome":"%s","diagnostic_status":"fallback","evidence_classification":"unavailable","evidence_subtypes":[],"gradle_exit_status":%s,"missing_field":%s}' \
     "$assertion_outcome" "$status_value" "$missing_json")
 fi
 

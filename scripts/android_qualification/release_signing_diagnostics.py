@@ -22,7 +22,7 @@ TRUNCATED = 32
 UNAVAILABLE = 64
 CLASSIFIER_TIMEOUT_SECONDS = 5.0
 KILL_GRACE_SECONDS = 1.0
-MAVEN_HOST = "repo.maven.apache.org"
+MAVEN_HOSTS = frozenset({"repo.maven.apache.org", "repo1.maven.org"})
 SIGNING_MARKER = "Release signing configuration is incomplete:"
 MAVEN_SUBTYPES = ("http_429", "http_5xx", "timeout", "connection_reset")
 ALL_SUBTYPES = (*MAVEN_SUBTYPES, "signing_guard_marker")
@@ -49,15 +49,17 @@ SIGNING_LINE_RE = re.compile(
     r"^\s*>\s*" + re.escape(SIGNING_MARKER) + r"\s*(.*)$"
 )
 FIELD_RE = re.compile(r"\bARGUS_RELEASE_(?:KEYSTORE|STORE_PASSWORD|KEY_ALIAS|KEY_PASSWORD)\b")
-CLASSIFICATIONS = {
+CLASSIFICATIONS = frozenset({
     "maven_central_resolution_observed",
     "signing_guard_diagnostic_observed",
     "mixed",
     "unknown",
     "truncated",
     "unavailable",
-}
-MAVEN_SUBTYPE_SET = set(MAVEN_SUBTYPES)
+})
+ASSERTION_OUTCOMES = frozenset({"unexpected_success", "missing_required_field"})
+DIAGNOSTIC_STATES = frozenset({"available", "fallback"})
+MAVEN_SUBTYPE_SET = frozenset(MAVEN_SUBTYPES)
 ALLOWED_SUBTYPES = MAVEN_SUBTYPE_SET | {"signing_guard_marker"}
 
 
@@ -126,8 +128,8 @@ def _recognized_maven_url(value: str) -> bool:
         parsed = urlsplit(value)
         return (
             parsed.scheme == "https"
-            and parsed.netloc == MAVEN_HOST
-            and parsed.hostname == MAVEN_HOST
+            and parsed.netloc in MAVEN_HOSTS
+            and parsed.hostname in MAVEN_HOSTS
             and parsed.path.startswith("/maven2/")
             and not parsed.query
             and not parsed.fragment
@@ -180,7 +182,9 @@ def _maven_subtypes(lines: list[str]) -> set[str]:
 
 
 def classify_bytes(data: bytes) -> dict[str, object]:
-    """Return fixed labels for evidence found in a complete bounded excerpt."""
+    """Classify a complete bounded excerpt; empty input is unavailable."""
+    if not data:
+        return {"classification": "unavailable", "subtypes": []}
     text = data.decode("utf-8", errors="replace")
     lines = text.splitlines()
     maven = _maven_subtypes(lines)
@@ -227,41 +231,62 @@ def classify(path: str, capture_status: int) -> dict[str, object]:
     return classify_bytes(data)
 
 
+def _validate_gate_fields(
+    status: int, assertion_outcome: str, missing_field: str | None
+) -> None:
+    """Accept only the fixed result fields produced by the signing gate."""
+    if type(status) is not int or not 0 <= status <= 255:
+        raise ValueError("invalid gate status")
+    if assertion_outcome not in ASSERTION_OUTCOMES:
+        raise ValueError("invalid gate result")
+    if assertion_outcome == "unexpected_success":
+        if status != 0 or missing_field is not None:
+            raise ValueError("invalid gate result")
+    elif assertion_outcome == "missing_required_field":
+        if status == 0:
+            raise ValueError("invalid gate result")
+        if not isinstance(missing_field, str) or missing_field not in FIELDS:
+            raise ValueError("invalid gate result")
+    else:
+        raise ValueError("invalid gate result")
+
+
 def _report_line(
     status: int,
     assertion_outcome: str,
     missing_field: str | None,
     classification: str,
     subtypes: list[str],
-    fallback_reason: str | None = None,
+    diagnostic_state: str = "available",
 ) -> str:
+    _validate_gate_fields(status, assertion_outcome, missing_field)
+    if classification not in CLASSIFICATIONS or diagnostic_state not in DIAGNOSTIC_STATES:
+        raise ValueError("invalid diagnostic result")
+    if any(name not in ALLOWED_SUBTYPES for name in subtypes):
+        raise ValueError("invalid diagnostic subtype")
+    if len(set(subtypes)) != len(subtypes):
+        raise ValueError("duplicate diagnostic subtype")
+    subtype_set = set(subtypes)
+    ordered_subtypes = [name for name in ALL_SUBTYPES if name in subtype_set]
+    if classification in {"unknown", "truncated", "unavailable"} and ordered_subtypes:
+        raise ValueError("unexpected diagnostic subtype")
+
     value = {
         "assertion_outcome": assertion_outcome,
-        "diagnostic_status": "fallback" if fallback_reason else "available",
+        "diagnostic_status": diagnostic_state,
         "evidence_classification": classification,
-        "evidence_subtypes": subtypes,
-        "fallback_reason": fallback_reason,
+        "evidence_subtypes": ordered_subtypes,
         "gradle_exit_status": status,
         "missing_field": missing_field,
     }
     line = json.dumps(value, separators=(",", ":"), sort_keys=True)
     if len(line.encode("ascii")) > OUTPUT_LIMIT:
-        return _report_line(
-            status,
-            assertion_outcome,
-            missing_field,
-            "unavailable",
-            [],
-            "supervisor_failed",
-        )
+        raise ValueError("diagnostic output exceeded limit")
     return line + "\n"
 
 
 def _fallback_line(
-    status: int,
-    assertion_outcome: str,
-    missing_field: str | None,
-    reason: str,
+    status: int, assertion_outcome: str, missing_field: str | None
 ) -> str:
     return _report_line(
         status,
@@ -269,7 +294,7 @@ def _fallback_line(
         missing_field,
         "unavailable",
         [],
-        reason,
+        "fallback",
     )
 
 
@@ -311,7 +336,8 @@ def _valid_classifier_result(raw: bytes) -> tuple[str, list[str]] | None:
         return None
     if classification == "mixed" and (not maven or not signing):
         return None
-    return classification, subtypes
+    ordered_subtypes = [name for name in ALL_SUBTYPES if name in set(subtypes)]
+    return classification, ordered_subtypes
 
 
 def _stop_process(process: subprocess.Popen[bytes]) -> None:
@@ -334,7 +360,7 @@ def _stop_process(process: subprocess.Popen[bytes]) -> None:
 
 def _run_classifier(
     classifier_path: str | os.PathLike[str], excerpt_path: str
-) -> tuple[str, list[str]] | tuple[None, str]:
+) -> tuple[str, list[str]] | None:
     process: subprocess.Popen[bytes] | None = None
     selector: selectors.BaseSelector | None = None
     try:
@@ -379,20 +405,18 @@ def _run_classifier(
             _stop_process(process)
         else:
             process.wait(timeout=KILL_GRACE_SECONDS)
-        if timed_out:
-            return None, "classifier_timeout"
-        if oversized:
-            return None, "malformed_classifier_output"
+        if timed_out or oversized:
+            return None
         if process.returncode != 0:
-            return None, "classifier_failed"
+            return None
         result = _valid_classifier_result(bytes(output))
         if result is None:
-            return None, "malformed_classifier_output"
+            return None
         return result
     except BaseException:
         if process is not None and process.poll() is None:
             _stop_process(process)
-        return None, "classifier_failed"
+        return None
     finally:
         if selector is not None:
             selector.close()
@@ -412,18 +436,11 @@ def supervise(
     classifier_path: str | os.PathLike[str] | None = None,
 ) -> str:
     """Bound capture and classification, then serialize only trusted fields."""
-    if (
-        type(status) is not int
-        or not 0 <= status <= 255
-        or assertion_outcome not in {"unexpected_success", "missing_required_field"}
-        or missing_field not in (None, *FIELDS)
-    ):
-        return _fallback_line(1, "missing_required_field", None, "invalid_gate_status")
+    _validate_gate_fields(status, assertion_outcome, missing_field)
 
     temporary_path: str | None = None
     temporary_fd = -1
     result: tuple[str, list[str]] | None = None
-    failure: str | None = None
     try:
         temporary_fd, temporary_path = tempfile.mkstemp(
             prefix="argus-release-signing-",
@@ -437,18 +454,11 @@ def supervise(
             result = ("truncated", [])
         elif capture_status == UNAVAILABLE:
             result = ("unavailable", [])
-        elif capture_status != COMPLETE:
-            failure = "capture_failed"
-        else:
+        elif capture_status == COMPLETE:
             classifier = classifier_path or __file__
             result = _run_classifier(classifier, temporary_path)
-            if result[0] is None:
-                failure = result[1]
-                result = None
-    except OSError:
-        failure = "temporary_file_failed" if temporary_path is None else "capture_failed"
     except BaseException:
-        failure = "supervisor_failed"
+        result = None
     finally:
         if temporary_fd >= 0:
             try:
@@ -462,17 +472,11 @@ def supervise(
             except OSError:
                 cleanup_failed = True
         if cleanup_failed:
-            failure = "cleanup_failed"
             result = None
 
-    if failure is not None or result is None:
-        return _fallback_line(
-            status,
-            assertion_outcome,
-            missing_field,
-            failure or "supervisor_failed",
-        )
-    return _report_line(status, assertion_outcome, missing_field, *result)
+    if result is None:
+        return _fallback_line(status, assertion_outcome, missing_field)
+    return _report_line(status, assertion_outcome, missing_field, *result, "available")
 
 
 def _emit(value: dict[str, object]) -> None:

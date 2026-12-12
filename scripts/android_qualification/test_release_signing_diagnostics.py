@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from scripts.android_qualification import release_signing_diagnostics as diagnostics
 
 
@@ -30,6 +31,7 @@ FIELDS = (
     "ARGUS_RELEASE_KEY_PASSWORD",
 )
 MAVEN_URL = "https://repo.maven.apache.org/maven2/org/example/library/1.2/library-1.2.pom"
+MAVEN_REPO1_URL = MAVEN_URL.replace("repo.maven.apache.org", "repo1.maven.org")
 SECRET_SENTINEL = "synthetic-sensitive-value-7f92c1"
 RESOLVER_429 = f"""> Could not resolve all files for configuration ':app:classpath'.
   > Could not resolve org.example:library:1.2.
@@ -37,6 +39,31 @@ RESOLVER_429 = f"""> Could not resolve all files for configuration ':app:classpa
       > Could not GET '{MAVEN_URL}'. Received status code 429 from server: Too Many Requests
 """
 SIGNING_GUARD = "> Release signing configuration is incomplete:"
+REPORT_KEYS = frozenset({
+    "assertion_outcome",
+    "diagnostic_status",
+    "evidence_classification",
+    "evidence_subtypes",
+    "gradle_exit_status",
+    "missing_field",
+})
+ASSERTION_OUTCOMES = frozenset({"unexpected_success", "missing_required_field"})
+DIAGNOSTIC_STATES = frozenset({"available", "fallback"})
+EVIDENCE_CLASSES = frozenset({
+    "maven_central_resolution_observed",
+    "signing_guard_diagnostic_observed",
+    "mixed",
+    "unknown",
+    "truncated",
+    "unavailable",
+})
+SUBTYPE_ORDER = (
+    "http_429",
+    "http_5xx",
+    "timeout",
+    "connection_reset",
+    "signing_guard_marker",
+)
 
 
 def _create_log(directory: str, content: bytes) -> Path:
@@ -74,13 +101,53 @@ def _run_helper(
     )
 
 
+def _validate_report(value: object) -> dict[str, object]:
+    if not isinstance(value, dict) or set(value) != REPORT_KEYS:
+        raise AssertionError("diagnostic output did not match the approved schema")
+    assertion_outcome = value["assertion_outcome"]
+    if not isinstance(assertion_outcome, str) or assertion_outcome not in ASSERTION_OUTCOMES:
+        raise AssertionError("diagnostic output had an invalid assertion outcome")
+    diagnostic_status = value["diagnostic_status"]
+    if not isinstance(diagnostic_status, str) or diagnostic_status not in DIAGNOSTIC_STATES:
+        raise AssertionError("diagnostic output had an invalid state")
+    evidence_classification = value["evidence_classification"]
+    if not isinstance(evidence_classification, str) or evidence_classification not in EVIDENCE_CLASSES:
+        raise AssertionError("diagnostic output had an invalid evidence class")
+    gradle_status = value["gradle_exit_status"]
+    if type(gradle_status) is not int or not 0 <= gradle_status <= 255:
+        raise AssertionError("diagnostic output had an invalid Gradle status")
+    missing_field = value["missing_field"]
+    if missing_field is not None and (
+        not isinstance(missing_field, str) or missing_field not in FIELDS
+    ):
+        raise AssertionError("diagnostic output had an invalid missing field")
+    if assertion_outcome == "unexpected_success":
+        if gradle_status != 0 or missing_field is not None:
+            raise AssertionError("unexpected success did not match the gate fields")
+    elif assertion_outcome == "missing_required_field":
+        if gradle_status == 0 or missing_field is None:
+            raise AssertionError("missing field did not match the gate fields")
+    subtypes = value["evidence_subtypes"]
+    if not isinstance(subtypes, list) or any(
+        not isinstance(item, str) or item not in SUBTYPE_ORDER for item in subtypes
+    ):
+        raise AssertionError("diagnostic output had an invalid subtype")
+    if len(set(subtypes)) != len(subtypes):
+        raise AssertionError("diagnostic output repeated a subtype")
+    if subtypes != [item for item in SUBTYPE_ORDER if item in subtypes]:
+        raise AssertionError("diagnostic subtypes were not in the approved order")
+    if diagnostic_status == "fallback" and (evidence_classification != "unavailable" or subtypes):
+        raise AssertionError("fallback output contained classified evidence")
+    return value
+
+
 def _report(result: subprocess.CompletedProcess[bytes]) -> dict[str, object]:
     lines = result.stdout.splitlines()
     if len(lines) != 1:
         raise AssertionError(f"expected one diagnostic JSON line, got {len(lines)}")
     if len(lines[0]) > OUTPUT_LIMIT:
         raise AssertionError("diagnostic output exceeded its byte limit")
-    return json.loads(lines[0])
+    return _validate_report(json.loads(lines[0]))
 
 
 def _report_line(line: str) -> dict[str, object]:
@@ -89,7 +156,7 @@ def _report_line(line: str) -> dict[str, object]:
         raise AssertionError(f"expected one diagnostic JSON line, got {len(lines)}")
     if len(lines[0].encode("utf-8")) > OUTPUT_LIMIT:
         raise AssertionError("diagnostic output exceeded its byte limit")
-    return json.loads(lines[0])
+    return _validate_report(json.loads(lines[0]))
 
 
 class ClassifierTests(unittest.TestCase):
@@ -200,6 +267,7 @@ Caused by: java.net.SocketException: Connection reset
     def test_misleading_hosts_and_unrelated_adjacent_records_are_unknown(self) -> None:
         fixtures = (
             RESOLVER_429.replace("repo.maven.apache.org", "repo.maven.apache.org.evil.invalid"),
+            RESOLVER_429.replace("repo.maven.apache.org", "repo1.maven.org.evil.invalid"),
             f"""> Could not resolve org.example:first:1.0.
 > Could not get resource '{MAVEN_URL}'.
 > Could not GET '{MAVEN_URL}'.
@@ -229,6 +297,14 @@ Caused by: java.net.SocketException: Connection reset
                         _classify(path),
                         {"classification": "unknown", "subtypes": []},
                     )
+
+    def test_empty_input_is_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = _create_log(temporary, b"")
+            self.assertEqual(
+                _classify(path),
+                {"classification": "unavailable", "subtypes": []},
+            )
 
     def test_unavailable_and_truncated_inputs_have_no_cause_subtypes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -321,6 +397,15 @@ class CaptureTests(unittest.TestCase):
 
 
 class SigningResultHelperTests(unittest.TestCase):
+    def test_supervisor_rejects_missing_field_outcome_without_a_field(self) -> None:
+        with self.assertRaisesRegex(ValueError, "invalid gate result"):
+            diagnostics.supervise(
+                1,
+                "missing_required_field",
+                None,
+                "unused.log",
+            )
+
     def test_actual_helper_accepts_full_log_assertions_with_truncated_capture(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             log = _create_log(temporary, b"x" * INPUT_LIMIT + (" ".join(FIELDS)).encode())
@@ -362,6 +447,75 @@ class SigningResultHelperTests(unittest.TestCase):
                 "maven_central_resolution_observed",
             )
 
+    def test_actual_helper_recognizes_both_maven_central_hosts_and_empty_input(self) -> None:
+        for url in (MAVEN_URL, MAVEN_REPO1_URL):
+            with self.subTest(host=url.split("/")[2]):
+                with tempfile.TemporaryDirectory() as temporary:
+                    fixture = RESOLVER_429.replace(MAVEN_URL, url)
+                    log = _create_log(temporary, fixture.encode())
+                    result = _run_helper("0", log)
+                    self.assertEqual(result.returncode, 1)
+                    report = _report(result)
+                    self.assertEqual(
+                        report["evidence_classification"],
+                        "maven_central_resolution_observed",
+                    )
+                    self.assertEqual(report["evidence_subtypes"], ["http_429"])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            log = _create_log(temporary, b"")
+            result = _run_helper("0", log)
+            self.assertEqual(result.returncode, 1)
+            report = _report(result)
+            self.assertEqual(report["assertion_outcome"], "unexpected_success")
+            self.assertEqual(report["evidence_classification"], "unavailable")
+            self.assertEqual(report["evidence_subtypes"], [])
+
+    def test_actual_helper_preserves_failure_and_fixed_subtype_order(self) -> None:
+        timeout = RESOLVER_429.replace(
+            f"> Could not GET '{MAVEN_URL}'. Received status code 429 from server: Too Many Requests",
+            f"> Could not GET '{MAVEN_URL}'.\n        Caused by: java.net.SocketTimeoutException: Read timed out",
+        )
+        reset = RESOLVER_429.replace(
+            f"> Could not GET '{MAVEN_URL}'. Received status code 429 from server: Too Many Requests",
+            f"> Could not GET '{MAVEN_URL}'.\n        Caused by: java.net.SocketException: Connection reset by peer",
+        )
+        fixture = (
+            RESOLVER_429
+            + RESOLVER_429.replace("429", "503")
+            + timeout
+            + reset
+            + f"{SIGNING_GUARD} ARGUS_RELEASE_KEYSTORE\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            log = _create_log(temporary, fixture.encode())
+            result = _run_helper("0", log)
+            self.assertEqual(result.returncode, 1)
+            report = _report(result)
+            self.assertEqual(report["evidence_classification"], "mixed")
+            self.assertEqual(report["evidence_subtypes"], list(SUBTYPE_ORDER))
+
+    def test_actual_helper_successful_assertion_skips_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            log = _create_log(temporary, (SIGNING_GUARD + " " + ", ".join(FIELDS) + "\n").encode())
+            binary_directory = Path(temporary) / "bin"
+            binary_directory.mkdir()
+            marker = Path(temporary) / "diagnostics-invoked"
+            fake_python = binary_directory / "python3"
+            fake_python.write_text(
+                "#!/bin/sh\n: > \"$DIAGNOSTIC_MARKER\"\nexit 99\n",
+                encoding="utf-8",
+            )
+            fake_python.chmod(0o755)
+            environment = os.environ.copy()
+            environment["PATH"] = f"{binary_directory}:/usr/bin:/bin"
+            environment["DIAGNOSTIC_MARKER"] = str(marker)
+            result = _run_helper("1", log, environment=environment)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"")
+            self.assertEqual(result.stderr, b"")
+            self.assertFalse(marker.exists())
+
     def test_actual_helper_preserves_each_missing_field_assertion(self) -> None:
         for missing_index, missing in enumerate(FIELDS):
             with self.subTest(missing=missing):
@@ -400,7 +554,8 @@ class SigningResultHelperTests(unittest.TestCase):
             self.assertNotIn(str(log).encode(), result.stdout + result.stderr)
             report = _report(result)
             self.assertEqual(report["diagnostic_status"], "fallback")
-            self.assertEqual(report["fallback_reason"], "temporary_file_failed")
+            self.assertEqual(report["evidence_classification"], "unavailable")
+            self.assertEqual(report["evidence_subtypes"], [])
             self.assertEqual(report["gradle_exit_status"], 1)
 
     def test_helper_supervisor_failure_uses_fixed_fallback_and_keeps_gate_failure(self) -> None:
@@ -423,7 +578,8 @@ class SigningResultHelperTests(unittest.TestCase):
             self.assertNotIn(b"private exception", result.stdout + result.stderr)
             report = _report(result)
             self.assertEqual(report["diagnostic_status"], "fallback")
-            self.assertEqual(report["fallback_reason"], "supervisor_failed")
+            self.assertEqual(report["evidence_classification"], "unavailable")
+            self.assertEqual(report["evidence_subtypes"], [])
             self.assertEqual(report["gradle_exit_status"], 1)
 
     def test_classifier_output_over_limit_is_replaced_with_fixed_fallback(self) -> None:
@@ -433,7 +589,8 @@ class SigningResultHelperTests(unittest.TestCase):
             self.assertNotIn("sensitive-output", result)
             report = _report_line(result)
             self.assertEqual(report["diagnostic_status"], "fallback")
-            self.assertEqual(report["fallback_reason"], "malformed_classifier_output")
+            self.assertEqual(report["evidence_classification"], "unavailable")
+            self.assertEqual(report["evidence_subtypes"], [])
 
     def test_actual_helper_fails_closed_on_invalid_status_inputs(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -467,9 +624,44 @@ class SigningResultHelperTests(unittest.TestCase):
             self.assertNotIn("private error", result)
             report = _report_line(result)
             self.assertEqual(report["diagnostic_status"], "fallback")
-            self.assertEqual(report["fallback_reason"], "classifier_failed")
+            self.assertEqual(report["evidence_classification"], "unavailable")
+            self.assertEqual(report["evidence_subtypes"], [])
             self.assertEqual(report["gradle_exit_status"], 4)
             self.assertEqual(report["assertion_outcome"], "missing_required_field")
+
+    def test_cleanup_failure_uses_fixed_fallback_and_keeps_gate_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            log = _create_log(temporary, f"{SIGNING_GUARD} ARGUS_RELEASE_KEYSTORE\n".encode())
+            attempted_paths: list[str] = []
+            real_unlink = os.unlink
+
+            def fail_cleanup(path: str | bytes | os.PathLike[str] | os.PathLike[bytes]) -> None:
+                attempted_paths.append(os.fspath(path))
+                raise OSError(f"private cleanup error for {path}")
+
+            try:
+                with mock.patch.object(diagnostics.os, "unlink", side_effect=fail_cleanup):
+                    line = diagnostics.supervise(
+                        5, "missing_required_field", FIELDS[1], str(log)
+                    )
+            finally:
+                for path in attempted_paths:
+                    try:
+                        real_unlink(path)
+                    except FileNotFoundError:
+                        pass
+
+            self.assertEqual(len(attempted_paths), 1)
+            self.assertNotIn(str(log), line)
+            self.assertNotIn("private cleanup error", line)
+            self.assertNotIn(attempted_paths[0], line)
+            report = _report_line(line)
+            self.assertEqual(report["diagnostic_status"], "fallback")
+            self.assertEqual(report["evidence_classification"], "unavailable")
+            self.assertEqual(report["evidence_subtypes"], [])
+            self.assertEqual(report["gradle_exit_status"], 5)
+            self.assertEqual(report["assertion_outcome"], "missing_required_field")
+            self.assertEqual(report["missing_field"], FIELDS[1])
 
     def test_malformed_classifier_output_is_not_forwarded(self) -> None:
         source = (
@@ -483,7 +675,8 @@ class SigningResultHelperTests(unittest.TestCase):
             self.assertNotIn(SECRET_SENTINEL, result)
             report = _report_line(result)
             self.assertEqual(report["diagnostic_status"], "fallback")
-            self.assertEqual(report["fallback_reason"], "malformed_classifier_output")
+            self.assertEqual(report["evidence_classification"], "unavailable")
+            self.assertEqual(report["evidence_subtypes"], [])
 
     def test_classifier_timeout_uses_kill_grace_and_fixed_fallback(self) -> None:
         source = (
@@ -499,7 +692,8 @@ class SigningResultHelperTests(unittest.TestCase):
             self.assertNotIn("partial diagnostic", result)
             report = _report_line(result)
             self.assertEqual(report["diagnostic_status"], "fallback")
-            self.assertEqual(report["fallback_reason"], "classifier_timeout")
+            self.assertEqual(report["evidence_classification"], "unavailable")
+            self.assertEqual(report["evidence_subtypes"], [])
 
 
 if __name__ == "__main__":

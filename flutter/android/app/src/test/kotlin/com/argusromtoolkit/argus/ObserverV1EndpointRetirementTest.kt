@@ -45,13 +45,17 @@ class ObserverV1EndpointRetirementTest {
         val workerCreations = AtomicInteger()
         val markCount = AtomicInteger()
         val cleanupWorkerStopped = CountDownLatch(1)
+        val workerExitGate = CountDownLatch(1)
+        val workerReference = AtomicReference<Thread?>()
         val retirement = retirement(
             cancelActive = { _ ->
                 blocked.countDown()
                 release.await()
             },
             workerCreations = workerCreations,
+            workerReference = workerReference,
             cleanupWorkerStopped = cleanupWorkerStopped,
+            workerExitGate = workerExitGate,
         )
         val results = listOf(CompletableFuture<Boolean>(), CompletableFuture<Boolean>())
 
@@ -63,6 +67,7 @@ class ObserverV1EndpointRetirementTest {
             }.start()
         }
 
+        val cleanupWorker: Thread
         try {
             assertTrue(ready.await(1, TimeUnit.SECONDS))
             start.countDown()
@@ -71,12 +76,30 @@ class ObserverV1EndpointRetirementTest {
             assertFalse(results[1].get(1, TimeUnit.SECONDS))
             assertEquals(1, workerCreations.get())
             assertEquals(1, markCount.get())
+
+            release.countDown()
+            assertTrue(cleanupWorkerStopped.await(1, TimeUnit.SECONDS))
+            cleanupWorker = checkNotNull(workerReference.get()) {
+                "cleanup worker was not captured"
+            }
+            // The completion latch fires before the thread exits; hold it to test that boundary.
+            assertTrue("cleanup worker must remain alive behind the exit gate", cleanupWorker.isAlive)
+            assertFalse(
+                "late retirement must wait for cleanup thread termination",
+                retirement.retire { markCount.incrementAndGet() },
+            )
+            assertEquals(1, workerCreations.get())
+            assertEquals(1, markCount.get())
         } finally {
             release.countDown()
+            workerExitGate.countDown()
         }
 
-        assertTrue(cleanupWorkerStopped.await(1, TimeUnit.SECONDS))
-        assertTrue(retirement.retire { markCount.incrementAndGet() })
+        cleanupWorker.join(1_000)
+        assertFalse("cleanup worker did not terminate", cleanupWorker.isAlive)
+        assertTrue("verified late cleanup must be recognized", retirement.retire {
+            markCount.incrementAndGet()
+        })
         assertEquals(1, workerCreations.get())
         assertEquals(1, markCount.get())
     }
@@ -364,6 +387,7 @@ class ObserverV1EndpointRetirementTest {
         workerCreations: AtomicInteger = AtomicInteger(),
         workerReference: AtomicReference<Thread?> = AtomicReference(),
         cleanupWorkerStopped: CountDownLatch = CountDownLatch(1),
+        workerExitGate: CountDownLatch = CountDownLatch(0),
         budgetNanos: Long = ObserverV1EndpointRetirement.RETIREMENT_BUDGET_NANOS,
         nanoTime: () -> Long = System::nanoTime,
     ) = createObserverV1EndpointRetirement(
@@ -383,6 +407,7 @@ class ObserverV1EndpointRetirementTest {
                     action.run()
                 } finally {
                     cleanupWorkerStopped.countDown()
+                    workerExitGate.await()
                 }
             }, "observer-v1-retirement-test").apply {
                 isDaemon = true

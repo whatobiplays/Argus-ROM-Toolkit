@@ -161,6 +161,9 @@
     {"path": "scripts/android_qualification/generate_observer_peer_policy.py", "classification": "active", "region": {"kind": "file"}},
     {"path": "scripts/android_qualification/test_observer_peer_policy.py", "classification": "active", "region": {"kind": "file"}},
     {"path": "scripts/android_qualification/test_observer_endpoint_source.py", "classification": "active", "region": {"kind": "file"}},
-    {"path": "docs/tasks/task-issue-95-qualification-audit.md", "classification": "active", "region": {"kind": "file"}}
+    {"path": "docs/tasks/task-issue-95-qualification-audit.md", "classification": "active", "region": {"kind": "file"}},
+    {"path": "scripts/android_qualification/release_signing_diagnostics.py", "classification": "active", "region": {"kind": "file"}},
+    {"path": "scripts/android_qualification/test_release_signing_diagnostics.py", "classification": "active", "region": {"kind": "file"}},
+    {"path": "scripts/check_android_release_signing_result.sh", "classification": "active", "region": {"kind": "file"}}
   ]
 }

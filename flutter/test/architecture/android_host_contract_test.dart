@@ -233,7 +233,13 @@ void main() {
       }
       expect(helper, contains(r'grep -Fq -- "$field" "$log_file" 2>/dev/null'));
       expect(helper, contains("assertion_outcome='unexpected_success'"));
-      expect(helper, contains("assertion_outcome='missing_required_field'"));
+      expect(helper, contains("assertion_outcome='missing_field'"));
+      expect(
+        helper,
+        contains('"schema":"argus.release-signing-diagnostic.v1"'),
+      );
+      expect(classifier, contains('release_signing_guard_observed'));
+      expect(classifier, isNot(contains('signing_guard_marker')));
       expect(classifier, contains('INPUT_LIMIT = 256 * 1024'));
     },
   );

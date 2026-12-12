@@ -29,7 +29,7 @@ else
     ARGUS_RELEASE_KEY_ALIAS \
     ARGUS_RELEASE_KEY_PASSWORD; do
     if ! grep -Fq -- "$field" "$log_file" 2>/dev/null; then
-      assertion_outcome='missing_required_field'
+      assertion_outcome='missing_field'
       missing_field=$field
       printf 'release failure did not identify %s\n' "$field" >&2
       break
@@ -53,7 +53,7 @@ if [[ -z $diagnostic || ${#diagnostic} -gt 1024 || $diagnostic == *$'\n'* ]]; th
   if [[ -n $missing_field ]]; then
     missing_json="\"$missing_field\""
   fi
-  diagnostic=$(printf '{"assertion_outcome":"%s","diagnostic_status":"fallback","evidence_classification":"unavailable","evidence_subtypes":[],"gradle_exit_status":%s,"missing_field":%s}' \
+  diagnostic=$(printf '{"assertion_outcome":"%s","diagnostic_state":"fallback","evidence_class":"unavailable","evidence_subtypes":[],"gradle_exit_status":%s,"missing_field":%s,"schema":"argus.release-signing-diagnostic.v1"}' \
     "$assertion_outcome" "$status_value" "$missing_json")
 fi
 

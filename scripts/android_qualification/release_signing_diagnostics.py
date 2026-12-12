@@ -12,27 +12,33 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import BinaryIO
 from urllib.parse import urlsplit
 
 
 INPUT_LIMIT = 256 * 1024
 OUTPUT_LIMIT = 1024
+DIAGNOSTIC_SCHEMA = "argus.release-signing-diagnostic.v1"
 COMPLETE = 0
 TRUNCATED = 32
 UNAVAILABLE = 64
 CLASSIFIER_TIMEOUT_SECONDS = 5.0
 KILL_GRACE_SECONDS = 1.0
 MAVEN_HOSTS = frozenset({"repo.maven.apache.org", "repo1.maven.org"})
+PLUGIN_HOST = "plugins.gradle.org"
 SIGNING_MARKER = "Release signing configuration is incomplete:"
 MAVEN_SUBTYPES = ("http_429", "http_5xx", "timeout", "connection_reset")
-ALL_SUBTYPES = (*MAVEN_SUBTYPES, "signing_guard_marker")
+ALL_SUBTYPES = MAVEN_SUBTYPES
 FIELDS = (
     "ARGUS_RELEASE_KEYSTORE",
     "ARGUS_RELEASE_STORE_PASSWORD",
     "ARGUS_RELEASE_KEY_ALIAS",
     "ARGUS_RELEASE_KEY_PASSWORD",
 )
-DEPENDENCY_RE = re.compile(r"^\s*>\s+Could not resolve \S+:\S+:\S+\.$")
+DEPENDENCY_RE = re.compile(
+    r"^\s*>\s+Could not resolve "
+    r"([A-Za-z0-9_.-]+):([A-Za-z0-9_.+-]+):([A-Za-z0-9_.+-]+)\.$"
+)
 RESOURCE_RE = re.compile(r"^\s*>\s+Could not get resource '([^']+)'\.$")
 REQUEST_RE = re.compile(
     r"^\s*>\s+Could not (?:GET|HEAD) '([^']+)'\.(?:\s*(.*))?$"
@@ -51,16 +57,16 @@ SIGNING_LINE_RE = re.compile(
 FIELD_RE = re.compile(r"\bARGUS_RELEASE_(?:KEYSTORE|STORE_PASSWORD|KEY_ALIAS|KEY_PASSWORD)\b")
 CLASSIFICATIONS = frozenset({
     "maven_central_resolution_observed",
-    "signing_guard_diagnostic_observed",
+    "release_signing_guard_observed",
     "mixed",
     "unknown",
     "truncated",
     "unavailable",
 })
-ASSERTION_OUTCOMES = frozenset({"unexpected_success", "missing_required_field"})
-DIAGNOSTIC_STATES = frozenset({"available", "fallback"})
+ASSERTION_OUTCOMES = frozenset({"unexpected_success", "missing_field"})
+DIAGNOSTIC_STATES = frozenset({"classified", "fallback"})
 MAVEN_SUBTYPE_SET = frozenset(MAVEN_SUBTYPES)
-ALLOWED_SUBTYPES = MAVEN_SUBTYPE_SET | {"signing_guard_marker"}
+ALLOWED_SUBTYPES = MAVEN_SUBTYPE_SET
 
 
 def _read_limit(fd: int) -> bytes:
@@ -128,7 +134,7 @@ def _recognized_maven_url(value: str) -> bool:
         parsed = urlsplit(value)
         return (
             parsed.scheme == "https"
-            and parsed.netloc in MAVEN_HOSTS
+            and parsed.netloc == parsed.hostname
             and parsed.hostname in MAVEN_HOSTS
             and parsed.path.startswith("/maven2/")
             and not parsed.query
@@ -136,6 +142,111 @@ def _recognized_maven_url(value: str) -> bool:
         )
     except ValueError:
         return False
+
+
+def _resource_artifact_suffix(value: str) -> tuple[str, str] | None:
+    """Return an exact supported repository type and relative artifact path."""
+    try:
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme != "https"
+            or parsed.netloc != parsed.hostname
+            or parsed.query
+            or parsed.fragment
+        ):
+            return None
+        if parsed.hostname == PLUGIN_HOST and parsed.path.startswith("/m2/"):
+            return "plugin", parsed.path[len("/m2/") :]
+        if (
+            parsed.hostname in MAVEN_HOSTS
+            and parsed.path.startswith("/maven2/")
+        ):
+            return "maven", parsed.path[len("/maven2/") :]
+    except ValueError:
+        return None
+    return None
+
+
+def _artifact_suffix_matches(
+    suffix: str, coordinate: tuple[str, str, str]
+) -> bool:
+    group, artifact, version = coordinate
+    directory = f"{group.replace('.', '/')}/{artifact}/{version}/"
+    if not suffix.startswith(directory):
+        return False
+    filename = suffix[len(directory) :]
+    if not filename or "/" in filename:
+        return False
+    artifact_stem = f"{artifact}-{version}"
+    if not filename.startswith(artifact_stem):
+        return False
+    remainder = filename[len(artifact_stem) :]
+    if remainder in {".pom", ".module", ".jar", ".aar"}:
+        return True
+    return (
+        remainder.startswith("-")
+        and remainder.endswith((".pom", ".module", ".jar", ".aar"))
+    )
+
+
+def _line_indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" \t"))
+
+
+def _resolver_parent_indexes(
+    records: list[tuple[int, int, str, re.Match[str]]],
+) -> dict[int, dict[str, int | None]]:
+    """Map each resolver record to its nearest active ancestor of each kind."""
+    active: list[tuple[int, int, str, re.Match[str]]] = []
+    active_by_kind: dict[str, list[tuple[int, int, str, re.Match[str]]]] = {
+        "dependency": [],
+        "resource": [],
+        "request": [],
+    }
+    parents: dict[int, dict[str, int | None]] = {}
+    for record in records:
+        index, indent, kind, _ = record
+        while active and active[-1][1] >= indent:
+            removed = active.pop()
+            active_by_kind[removed[2]].pop()
+        parents[index] = {
+            parent_kind: active_by_kind[parent_kind][-1][0]
+            if active_by_kind[parent_kind]
+            else None
+            for parent_kind in active_by_kind
+        }
+        active.append(record)
+        active_by_kind[kind].append(record)
+    return parents
+
+
+def _failure_subtypes(
+    lines: list[str],
+    request: tuple[int, int, str, re.Match[str]],
+    record_indexes: set[int],
+) -> set[str]:
+    request_index, request_indent, _, request_match = request
+    observed: set[str] = set()
+    inline_status = STATUS_RE.search(request_match.group(2) or "")
+    if inline_status:
+        observed.add("http_429" if inline_status.group(1) == "429" else "http_5xx")
+
+    for line_index in range(request_index + 1, len(lines)):
+        if line_index in record_indexes:
+            break
+        line = lines[line_index]
+        if not line.strip():
+            continue
+        if _line_indent(line) <= request_indent:
+            break
+        status = STATUS_LINE_RE.match(line)
+        if status:
+            observed.add("http_429" if status.group(1) == "429" else "http_5xx")
+        if TIMEOUT_CAUSE_RE.fullmatch(line):
+            observed.add("timeout")
+        elif RESET_CAUSE_RE.fullmatch(line):
+            observed.add("connection_reset")
+    return observed
 
 
 def _signing_guard_observed(lines: list[str]) -> bool:
@@ -146,38 +257,91 @@ def _signing_guard_observed(lines: list[str]) -> bool:
     return False
 
 
+def _open_classifier_input(path: str) -> tuple[BinaryIO, bool] | None:
+    fd = -1
+    try:
+        fd, info = _open_regular(path)
+        if info.st_mode & 0o077:
+            return None
+        data = _read_limit(fd)
+        if len(data) > INPUT_LIMIT:
+            return None
+        signing_evidence = _signing_guard_observed(
+            data.decode("utf-8", errors="replace").splitlines()
+        )
+        os.lseek(fd, 0, os.SEEK_SET)
+        stream = os.fdopen(fd, "rb")
+        fd = -1
+        return stream, signing_evidence
+    except (OSError, ValueError):
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 def _maven_subtypes(lines: list[str]) -> set[str]:
-    """Use adjacent resolver records and request-bound failure evidence."""
+    """Classify only a uniquely nested resolver resource and Maven request."""
     observed: set[str] = set()
-    for index in range(len(lines) - 2):
-        if not DEPENDENCY_RE.fullmatch(lines[index]):
+    records: list[tuple[int, int, str, re.Match[str]]] = []
+    for index, line in enumerate(lines):
+        for kind, pattern in (
+            ("dependency", DEPENDENCY_RE),
+            ("resource", RESOURCE_RE),
+            ("request", REQUEST_RE),
+        ):
+            match = pattern.fullmatch(line)
+            if match:
+                records.append((index, _line_indent(line), kind, match))
+                break
+
+    dependencies = [record for record in records if record[2] == "dependency"]
+    resources = [record for record in records if record[2] == "resource"]
+    requests = [record for record in records if record[2] == "request"]
+    record_indexes = {record[0] for record in records}
+    parents = _resolver_parent_indexes(records)
+    dependencies_by_index = {record[0]: record for record in dependencies}
+    requests_by_resource: dict[int, list[tuple[int, int, str, re.Match[str]]]] = {}
+    for request in requests:
+        resource_index = parents[request[0]]["resource"]
+        if resource_index is not None:
+            requests_by_resource.setdefault(resource_index, []).append(request)
+
+    for resource in resources:
+        dependency_index = parents[resource[0]]["dependency"]
+        if dependency_index is None:
             continue
-        resource = RESOURCE_RE.fullmatch(lines[index + 1])
-        request = REQUEST_RE.fullmatch(lines[index + 2])
-        if not resource or not request:
-            continue
-        resource_url, request_url = resource.group(1), request.group(1)
-        if resource_url != request_url or not _recognized_maven_url(resource_url):
+        dependency = dependencies_by_index[dependency_index]
+        coordinate = dependency[3].groups()
+        resource_suffix = _resource_artifact_suffix(resource[3].group(1))
+        if resource_suffix is None or not _artifact_suffix_matches(
+            resource_suffix[1], coordinate
+        ):
             continue
 
-        request_detail = request.group(2) or ""
-        status = STATUS_RE.search(request_detail)
-        if status is None and index + 3 < len(lines):
-            continuation = lines[index + 3]
-            request_line = lines[index + 2]
-            request_indent = len(request_line) - len(request_line.lstrip(" \t"))
-            continuation_indent = len(continuation) - len(continuation.lstrip(" \t"))
-            if continuation_indent > request_indent:
-                status = STATUS_LINE_RE.match(continuation)
-        if status:
-            observed.add("http_429" if status.group(1) == "429" else "http_5xx")
-
-        if index + 3 < len(lines):
-            cause = lines[index + 3]
-            if TIMEOUT_CAUSE_RE.fullmatch(cause):
-                observed.add("timeout")
-            elif RESET_CAUSE_RE.fullmatch(cause):
-                observed.add("connection_reset")
+        nested_requests = [
+            request
+            for request in requests_by_resource.get(resource[0], [])
+            if parents[request[0]]["dependency"] == dependency_index
+        ]
+        if len(nested_requests) != 1:
+            continue
+        request = nested_requests[0]
+        request_url = request[3].group(1)
+        if not _recognized_maven_url(request_url):
+            continue
+        request_suffix = _resource_artifact_suffix(request_url)
+        if request_suffix is None or request_suffix[0] != "maven":
+            continue
+        if resource_suffix[1] != request_suffix[1]:
+            continue
+        if resource_suffix[0] == "maven":
+            resource_url = urlsplit(resource[3].group(1))
+            request_host = urlsplit(request_url).hostname
+            if resource_url.hostname != request_host:
+                continue
+        observed.update(_failure_subtypes(lines, request, record_indexes))
     return observed
 
 
@@ -192,14 +356,14 @@ def classify_bytes(data: bytes) -> dict[str, object]:
     subtypes = [
         name
         for name in ALL_SUBTYPES
-        if name in maven or (name == "signing_guard_marker" and signing)
+        if name in maven
     ]
     if maven and signing:
         classification = "mixed"
     elif maven:
         classification = "maven_central_resolution_observed"
     elif signing:
-        classification = "signing_guard_diagnostic_observed"
+        classification = "release_signing_guard_observed"
     else:
         classification = "unknown"
     return {"classification": classification, "subtypes": subtypes}
@@ -242,7 +406,7 @@ def _validate_gate_fields(
     if assertion_outcome == "unexpected_success":
         if status != 0 or missing_field is not None:
             raise ValueError("invalid gate result")
-    elif assertion_outcome == "missing_required_field":
+    elif assertion_outcome == "missing_field":
         if status == 0:
             raise ValueError("invalid gate result")
         if not isinstance(missing_field, str) or missing_field not in FIELDS:
@@ -257,7 +421,8 @@ def _report_line(
     missing_field: str | None,
     classification: str,
     subtypes: list[str],
-    diagnostic_state: str = "available",
+    diagnostic_state: str = "classified",
+    signing_evidence: bool = False,
 ) -> str:
     _validate_gate_fields(status, assertion_outcome, missing_field)
     if classification not in CLASSIFICATIONS or diagnostic_state not in DIAGNOSTIC_STATES:
@@ -268,16 +433,35 @@ def _report_line(
         raise ValueError("duplicate diagnostic subtype")
     subtype_set = set(subtypes)
     ordered_subtypes = [name for name in ALL_SUBTYPES if name in subtype_set]
-    if classification in {"unknown", "truncated", "unavailable"} and ordered_subtypes:
+    if classification in {
+        "unknown",
+        "truncated",
+        "unavailable",
+        "release_signing_guard_observed",
+    } and ordered_subtypes:
         raise ValueError("unexpected diagnostic subtype")
+    if classification in {
+        "maven_central_resolution_observed",
+        "mixed",
+    } and not ordered_subtypes:
+        raise ValueError("Maven evidence lacked a supported subtype")
+    if signing_evidence:
+        expected_classification = (
+            "mixed" if ordered_subtypes else "release_signing_guard_observed"
+        )
+        if classification != expected_classification:
+            raise ValueError("signing evidence did not match diagnostic class")
+    elif classification in {"mixed", "release_signing_guard_observed"}:
+        raise ValueError("diagnostic class lacked signing evidence")
 
     value = {
         "assertion_outcome": assertion_outcome,
-        "diagnostic_status": diagnostic_state,
-        "evidence_classification": classification,
+        "diagnostic_state": diagnostic_state,
+        "evidence_class": classification,
         "evidence_subtypes": ordered_subtypes,
         "gradle_exit_status": status,
         "missing_field": missing_field,
+        "schema": DIAGNOSTIC_SCHEMA,
     }
     line = json.dumps(value, separators=(",", ":"), sort_keys=True)
     if len(line.encode("ascii")) > OUTPUT_LIMIT:
@@ -298,7 +482,9 @@ def _fallback_line(
     )
 
 
-def _valid_classifier_result(raw: bytes) -> tuple[str, list[str]] | None:
+def _valid_classifier_result(
+    raw: bytes, signing_evidence: bool
+) -> tuple[str, list[str]] | None:
     if not raw.endswith(b"\n") or raw.count(b"\n") != 1:
         return None
 
@@ -327,14 +513,26 @@ def _valid_classifier_result(raw: bytes) -> tuple[str, list[str]] | None:
     if len(set(subtypes)) != len(subtypes):
         return None
     maven = set(subtypes) & MAVEN_SUBTYPE_SET
-    signing = "signing_guard_marker" in subtypes
-    if classification in {"truncated", "unavailable", "unknown"} and subtypes:
+    if classification in {
+        "truncated",
+        "unavailable",
+        "unknown",
+        "release_signing_guard_observed",
+    } and subtypes:
         return None
-    if classification == "maven_central_resolution_observed" and (not maven or signing):
+    if classification == "maven_central_resolution_observed" and not maven:
         return None
-    if classification == "signing_guard_diagnostic_observed" and (maven or not signing):
+    if classification == "release_signing_guard_observed" and maven:
         return None
-    if classification == "mixed" and (not maven or not signing):
+    if classification == "mixed" and not maven:
+        return None
+    if signing_evidence:
+        expected_classification = (
+            "mixed" if maven else "release_signing_guard_observed"
+        )
+        if classification != expected_classification:
+            return None
+    elif classification in {"mixed", "release_signing_guard_observed"}:
         return None
     ordered_subtypes = [name for name in ALL_SUBTYPES if name in set(subtypes)]
     return classification, ordered_subtypes
@@ -360,12 +558,18 @@ def _stop_process(process: subprocess.Popen[bytes]) -> None:
 
 def _run_classifier(
     classifier_path: str | os.PathLike[str], excerpt_path: str
-) -> tuple[str, list[str]] | None:
+) -> tuple[str, list[str], bool] | None:
     process: subprocess.Popen[bytes] | None = None
     selector: selectors.BaseSelector | None = None
+    classifier_input: BinaryIO | None = None
     try:
+        opened_input = _open_classifier_input(excerpt_path)
+        if opened_input is None:
+            return None
+        classifier_input, signing_evidence = opened_input
         process = subprocess.Popen(
-            [sys.executable, os.fspath(classifier_path), "classify", excerpt_path, "0"],
+            [sys.executable, os.fspath(classifier_path), "classify-stdin"],
+            stdin=classifier_input,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
@@ -409,10 +613,10 @@ def _run_classifier(
             return None
         if process.returncode != 0:
             return None
-        result = _valid_classifier_result(bytes(output))
+        result = _valid_classifier_result(bytes(output), signing_evidence)
         if result is None:
             return None
-        return result
+        return result[0], result[1], signing_evidence
     except BaseException:
         if process is not None and process.poll() is None:
             _stop_process(process)
@@ -423,6 +627,11 @@ def _run_classifier(
         if process is not None and process.stdout is not None:
             try:
                 process.stdout.close()
+            except OSError:
+                pass
+        if classifier_input is not None:
+            try:
+                classifier_input.close()
             except OSError:
                 pass
 
@@ -440,7 +649,7 @@ def supervise(
 
     temporary_path: str | None = None
     temporary_fd = -1
-    result: tuple[str, list[str]] | None = None
+    result: tuple[str, list[str], bool] | None = None
     try:
         temporary_fd, temporary_path = tempfile.mkstemp(
             prefix="argus-release-signing-",
@@ -451,9 +660,9 @@ def supervise(
         temporary_fd = -1
         capture_status = capture(log_path, temporary_path)
         if capture_status == TRUNCATED:
-            result = ("truncated", [])
+            result = ("truncated", [], False)
         elif capture_status == UNAVAILABLE:
-            result = ("unavailable", [])
+            result = ("unavailable", [], False)
         elif capture_status == COMPLETE:
             classifier = classifier_path or __file__
             result = _run_classifier(classifier, temporary_path)
@@ -476,7 +685,14 @@ def supervise(
 
     if result is None:
         return _fallback_line(status, assertion_outcome, missing_field)
-    return _report_line(status, assertion_outcome, missing_field, *result, "available")
+    return _report_line(
+        status,
+        assertion_outcome,
+        missing_field,
+        result[0],
+        result[1],
+        signing_evidence=result[2],
+    )
 
 
 def _emit(value: dict[str, object]) -> None:
@@ -507,6 +723,18 @@ def main(arguments: list[str]) -> int:
             if str(status) != arguments[2] or status not in (COMPLETE, TRUNCATED, UNAVAILABLE):
                 return 2
             _emit(classify(arguments[1], status))
+            return 0
+        except (ValueError, OSError):
+            return 2
+    if len(arguments) == 1 and arguments[0] == "classify-stdin":
+        try:
+            data = _read_limit(sys.stdin.fileno())
+            result = (
+                {"classification": "truncated", "subtypes": []}
+                if len(data) > INPUT_LIMIT
+                else classify_bytes(data)
+            )
+            _emit(result)
             return 0
         except (ValueError, OSError):
             return 2

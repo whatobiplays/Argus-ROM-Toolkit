@@ -594,6 +594,21 @@ class CurrentNamingInventoryTests(unittest.TestCase):
                     "classification": "active",
                     "region": {"kind": "file"},
                 },
+                {
+                    "path": "scripts/android_qualification/release_signing_diagnostics.py",
+                    "classification": "active",
+                    "region": {"kind": "file"},
+                },
+                {
+                    "path": "scripts/android_qualification/test_release_signing_diagnostics.py",
+                    "classification": "active",
+                    "region": {"kind": "file"},
+                },
+                {
+                    "path": "scripts/check_android_release_signing_result.sh",
+                    "classification": "active",
+                    "region": {"kind": "file"},
+                },
             ],
         )
         self.assertEqual(
@@ -606,8 +621,9 @@ class CurrentNamingInventoryTests(unittest.TestCase):
             + len(expected_readiness_surfaces)
             + len(expected_peer_policy_surfaces)
             + len(additional_archival_surfaces)
-            + 1,
+            + 4,
         )
+        self.assertEqual(len(current["surfaces"]), 164)
 
     def test_issue25_files_are_active_whole_file_classifications(self) -> None:
         data = repository_checks._read_classification(ROOT)

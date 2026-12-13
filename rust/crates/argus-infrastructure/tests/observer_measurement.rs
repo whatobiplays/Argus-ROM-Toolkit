@@ -52,6 +52,13 @@ fn queries(
     )
 }
 
+fn membership_query_result_summary(result: &Result<Vec<u8>, ObserverV1QueryError>) -> String {
+    match result {
+        Ok(response) => format!("Ok(response_bytes={})", response.len()),
+        Err(error) => format!("Err({error:?})"),
+    }
+}
+
 fn fixture() -> (
     tempfile::TempDir,
     SqliteDatabaseExecutor,
@@ -1199,31 +1206,56 @@ fn prior_redirect_does_not_chase_a_target_into_active_membership() {
     ));
 }
 
+#[cfg(feature = "observer-measurement")]
 #[test]
 fn membership_query_rejects_a_revision_change_between_page_reads() {
-    let (directory, executor, _) = fixture();
+    let (directory, executor, fixture_ids) = fixture();
+    assert_eq!(
+        fixture_ids.game_ids.len(),
+        2,
+        "the fixture provides a later detail read after the first one"
+    );
     let cancellation = ObserverCancellationHandle::with_measurement_cancel_phase(Some(
         ObserverMeasurementPhase::Assembly,
     ));
     let query_cancellation = cancellation.clone();
-    let query = std::thread::spawn(move || {
-        queries(executor, 4, 4).all_active_library_membership(
-            context("membership_stale_between_pages"),
+    let (query_result_sender, query_result_receiver) = std::sync::mpsc::sync_channel(1);
+    let query_started = Instant::now();
+    let query = JoinOnDrop::new(std::thread::spawn(move || {
+        let result = queries(executor, 4, 4).all_active_library_membership(
+            context("membership_stale_between_details"),
             &[],
             query_cancellation,
-        )
-    });
+        );
+        let _ = query_result_sender.send(membership_query_result_summary(&result));
+        result
+    }));
+    let _release_gate = MeasurementPhaseGateRelease(cancellation.clone());
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !cancellation.measurement_phase_gate_waiting() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    if !cancellation.measurement_phase_gate_waiting() {
+    if !wait_for_measurement_phase_gate(&cancellation) {
+        let query_result_before_cancellation = query_result_receiver.try_recv().ok();
+        let phase_before_cancellation = cancellation.measurement_phase();
+        let gate_waiting_before_cancellation = cancellation.measurement_phase_gate_waiting();
+        let elapsed_before_cancellation = query_started.elapsed();
         let _ = cancellation.cancel();
         cancellation.release_measurement_phase_gate();
-        let _ = query.join();
-        panic!("membership query did not reach its assembly gate");
+        let query_result_after_cancellation = query
+            .join()
+            .expect("membership query thread completes after cancellation");
+        panic!(
+            "membership query did not reach its inter-detail assembly gate within five seconds: \
+             query_result={query_result_before_cancellation:?}, \
+             phase={phase_before_cancellation:?}, \
+             gate_waiting={gate_waiting_before_cancellation}, \
+             elapsed={elapsed_before_cancellation:?}; after cancellation: {}",
+            membership_query_result_summary(&query_result_after_cancellation),
+        );
     }
+    assert_eq!(
+        cancellation.measurement_phase(),
+        ObserverMeasurementPhase::Assembly,
+        "the phase gate pauses after a detail read and before the next one"
+    );
 
     let writer = rusqlite::Connection::open(directory.path().join("library.sqlite3"))
         .expect("independent writer connection opens");
@@ -1237,12 +1269,16 @@ fn membership_query_rejects_a_revision_change_between_page_reads() {
     cancellation.release_measurement_phase_gate();
 
     let result = query.join().expect("membership query thread completes");
-    assert!(matches!(
-        result,
-        Err(ObserverV1QueryError::Application(
-            argus_application::ApplicationPortError::LibraryViewStale
-        ))
-    ));
+    assert!(
+        matches!(
+            &result,
+            Err(ObserverV1QueryError::Application(
+                argus_application::ApplicationPortError::LibraryViewStale
+            ))
+        ),
+        "the stale view is rejected without publishing partial success: {}",
+        membership_query_result_summary(&result)
+    );
 }
 
 #[test]

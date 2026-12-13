@@ -461,29 +461,22 @@ jobs:
         working-directory: flutter/android
         shell: bash
         run: |
+          umask 077
+          log_path="$RUNNER_TEMP/release-signing.log"
+          cleanup_release_signing_log() {
+            rm -f -- "$log_path" >/dev/null 2>&1 || true
+          }
+          trap cleanup_release_signing_log EXIT
           set +e
           ./gradlew :app:packageRelease --console=plain \
             -Ptarget=lib/main.dart \
             -Ptarget-platform=android-arm64 \
             -Ptrack-widget-creation=false \
             -Ptree-shake-icons=true \
-            > "$RUNNER_TEMP/release-signing.log" 2>&1
+            > "$log_path" 2>&1
           status=$?
           set -e
-          if [[ $status -eq 0 ]]; then
-            printf 'ordinary packageRelease unexpectedly succeeded without signing values\n' >&2
-            exit 1
-          fi
-          for field in \
-            ARGUS_RELEASE_KEYSTORE \
-            ARGUS_RELEASE_STORE_PASSWORD \
-            ARGUS_RELEASE_KEY_ALIAS \
-            ARGUS_RELEASE_KEY_PASSWORD; do
-            if ! grep -q "$field" "$RUNNER_TEMP/release-signing.log"; then
-              printf 'release failure did not identify %s\n' "$field" >&2
-              exit 1
-            fi
-          done
+          bash ../../scripts/check_android_release_signing_result.sh "$status" "$log_path"
 
       - name: Build Android qualification Release APK
         run: just build-android-qualification

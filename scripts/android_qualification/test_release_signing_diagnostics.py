@@ -87,10 +87,16 @@ EXPECTED_CLASSIFIED_MAVEN_JSON = (
     b'"missing_field":"ARGUS_RELEASE_KEYSTORE",'
     b'"schema":"argus.release-signing-diagnostic.v1"}\n'
 )
-EXPECTED_FALLBACK_JSON = (
+EXPECTED_SUPERVISOR_FALLBACK_JSON = (
     b'{"assertion_outcome":"missing_field","diagnostic_state":"fallback",'
     b'"evidence_class":"unavailable","evidence_subtypes":[],'
-    b'"gradle_exit_status":1,"missing_field":"ARGUS_RELEASE_KEYSTORE",'
+    b'"gradle_exit_status":4,"missing_field":"ARGUS_RELEASE_KEYSTORE",'
+    b'"schema":"argus.release-signing-diagnostic.v1"}\n'
+)
+EXPECTED_CLEANUP_FALLBACK_JSON = (
+    b'{"assertion_outcome":"missing_field","diagnostic_state":"fallback",'
+    b'"evidence_class":"unavailable","evidence_subtypes":[],'
+    b'"gradle_exit_status":5,"missing_field":"ARGUS_RELEASE_STORE_PASSWORD",'
     b'"schema":"argus.release-signing-diagnostic.v1"}\n'
 )
 EXPECTED_HELPER_FALLBACK_JSON = (
@@ -230,6 +236,62 @@ class ClassifierTests(unittest.TestCase):
                     "classification": "maven_central_resolution_observed",
                     "subtypes": ["http_429"],
                 },
+            )
+
+    def test_nested_request_rejects_unrecognized_boundary_between_dependency_and_resource(self) -> None:
+        fixture = f"""        > Could not resolve org.jetbrains.kotlin:kotlin-stdlib:2.2.0.
+            Required by:
+                buildscript of project ':gradle'
+    > Unrecognized resolver section.
+            > Could not get resource '{PLUGIN_RESOURCE_URL}'.
+               > Could not GET '{NESTED_MAVEN_URL}'. Received status code 429 from server: Too Many Requests
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            path = _create_log(temporary, fixture.encode())
+            self.assertEqual(
+                _classify(path),
+                {"classification": "unknown", "subtypes": []},
+            )
+
+    def test_nested_request_rejects_unrecognized_boundary_between_resource_and_request(self) -> None:
+        fixture = f"""    > Could not resolve org.jetbrains.kotlin:kotlin-stdlib:2.2.0.
+        > Could not get resource '{PLUGIN_RESOURCE_URL}'.
+      > Unrecognized resolver section.
+            > Could not GET '{NESTED_MAVEN_URL}'. Received status code 429 from server: Too Many Requests
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            path = _create_log(temporary, fixture.encode())
+            self.assertEqual(
+                _classify(path),
+                {"classification": "unknown", "subtypes": []},
+            )
+
+    def test_nested_request_rejects_heading_between_dependency_and_resource(self) -> None:
+        fixture = f"""        > Could not resolve org.jetbrains.kotlin:kotlin-stdlib:2.2.0.
+            Required by:
+                buildscript of project ':gradle'
+    Resolution details:
+        > Could not get resource '{PLUGIN_RESOURCE_URL}'.
+               > Could not GET '{NESTED_MAVEN_URL}'. Received status code 429 from server: Too Many Requests
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            path = _create_log(temporary, fixture.encode())
+            self.assertEqual(
+                _classify(path),
+                {"classification": "unknown", "subtypes": []},
+            )
+
+    def test_nested_request_rejects_heading_between_resource_and_request(self) -> None:
+        fixture = f"""    > Could not resolve org.jetbrains.kotlin:kotlin-stdlib:2.2.0.
+        > Could not get resource '{PLUGIN_RESOURCE_URL}'.
+    Repository fallback:
+               > Could not GET '{NESTED_MAVEN_URL}'. Received status code 429 from server: Too Many Requests
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            path = _create_log(temporary, fixture.encode())
+            self.assertEqual(
+                _classify(path),
+                {"classification": "unknown", "subtypes": []},
             )
 
     def test_nested_maven_request_rejects_mismatched_artifact(self) -> None:
@@ -735,6 +797,9 @@ class SigningResultHelperTests(unittest.TestCase):
         source = "print('sensitive-output-' * 512)\n"
         with tempfile.TemporaryDirectory() as temporary:
             result = self._supervise_with_classifier(source, temporary)
+            self.assertEqual(
+                result.encode("utf-8"), EXPECTED_SUPERVISOR_FALLBACK_JSON
+            )
             self.assertNotIn("sensitive-output", result)
             report = _report_line(result)
             self.assertEqual(report["diagnostic_state"], "fallback")
@@ -776,6 +841,9 @@ class SigningResultHelperTests(unittest.TestCase):
             result = self._supervise_with_classifier(source, temporary)
             self.assertNotIn("sensitive-data", result)
             self.assertNotIn("private error", result)
+            self.assertEqual(
+                result.encode("utf-8"), EXPECTED_SUPERVISOR_FALLBACK_JSON
+            )
             report = _report_line(result)
             self.assertEqual(report["diagnostic_state"], "fallback")
             self.assertEqual(report["evidence_class"], "unavailable")
@@ -806,6 +874,7 @@ class SigningResultHelperTests(unittest.TestCase):
                         pass
 
             self.assertEqual(len(attempted_paths), 1)
+            self.assertEqual(line.encode("utf-8"), EXPECTED_CLEANUP_FALLBACK_JSON)
             self.assertNotIn(str(log), line)
             self.assertNotIn("private cleanup error", line)
             self.assertNotIn(attempted_paths[0], line)
@@ -827,6 +896,9 @@ class SigningResultHelperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             result = self._supervise_with_classifier(source, temporary)
             self.assertNotIn(SECRET_SENTINEL, result)
+            self.assertEqual(
+                result.encode("utf-8"), EXPECTED_SUPERVISOR_FALLBACK_JSON
+            )
             report = _report_line(result)
             self.assertEqual(report["diagnostic_state"], "fallback")
             self.assertEqual(report["evidence_class"], "unavailable")
@@ -839,6 +911,9 @@ class SigningResultHelperTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as temporary:
             result = self._supervise_with_classifier(source, temporary)
+            self.assertEqual(
+                result.encode("utf-8"), EXPECTED_SUPERVISOR_FALLBACK_JSON
+            )
             report = _report_line(result)
             self.assertEqual(report["diagnostic_state"], "fallback")
             self.assertEqual(report["evidence_class"], "unavailable")
@@ -854,6 +929,9 @@ class SigningResultHelperTests(unittest.TestCase):
         log_content = (RESOLVER_429 + f"{SIGNING_GUARD} ARGUS_RELEASE_KEYSTORE\n").encode()
         with tempfile.TemporaryDirectory() as temporary:
             result = self._supervise_with_classifier(source, temporary, log_content)
+            self.assertEqual(
+                result.encode("utf-8"), EXPECTED_SUPERVISOR_FALLBACK_JSON
+            )
             report = _report_line(result)
             self.assertEqual(report["diagnostic_state"], "fallback")
             self.assertEqual(report["evidence_class"], "unavailable")
@@ -881,6 +959,9 @@ class SigningResultHelperTests(unittest.TestCase):
             started = time.monotonic()
             result = self._supervise_with_classifier(source, temporary)
             self.assertLess(time.monotonic() - started, 9.0)
+            self.assertEqual(
+                result.encode("utf-8"), EXPECTED_SUPERVISOR_FALLBACK_JSON
+            )
             self.assertNotIn("partial diagnostic", result)
             report = _report_line(result)
             self.assertEqual(report["diagnostic_state"], "fallback")

@@ -201,39 +201,6 @@ impl Drop for MeasurementPhaseGateRelease {
     }
 }
 
-/// Cancels and releases the membership test worker during stack unwinding.
-struct MembershipPreflightCleanup {
-    cancellation: ObserverCancellationHandle,
-    release_sender: Option<std::sync::mpsc::SyncSender<()>>,
-}
-
-impl MembershipPreflightCleanup {
-    fn new(
-        cancellation: ObserverCancellationHandle,
-        release_sender: std::sync::mpsc::SyncSender<()>,
-    ) -> Self {
-        Self {
-            cancellation,
-            release_sender: Some(release_sender),
-        }
-    }
-
-    fn release(&mut self) {
-        if let Some(sender) = self.release_sender.take() {
-            let _ = sender.send(());
-        }
-    }
-}
-
-impl Drop for MembershipPreflightCleanup {
-    fn drop(&mut self) {
-        if self.release_sender.is_some() {
-            let _ = self.cancellation.cancel();
-            self.release();
-        }
-    }
-}
-
 /// Joins a test worker during normal completion and stack unwinding.
 struct JoinOnDrop<T>(Option<std::thread::JoinHandle<T>>);
 
@@ -1239,54 +1206,44 @@ fn prior_redirect_does_not_chase_a_target_into_active_membership() {
     ));
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "observer-measurement")]
 #[test]
 fn membership_query_rejects_a_revision_change_between_page_reads() {
-    let (directory, executor, _) = fixture();
-    let cancellation = ObserverCancellationHandle::new();
-    let (preflight_sender, preflight_receiver) = std::sync::mpsc::sync_channel(1);
-    let (release_sender, release_receiver) = std::sync::mpsc::sync_channel(1);
-    let release_receiver = Arc::new(Mutex::new(release_receiver));
-    let hook_release_receiver = Arc::clone(&release_receiver);
-    // Pause after page enumeration and view verification, before detail reads, so the writer
-    // changes the identity revision before the query reuses its stale view token.
-    let queries = queries(executor, 4, 4).with_membership_preflight_hook_for_tests(move || {
-        preflight_sender
-            .send(())
-            .expect("membership preflight observer remains available");
-        hook_release_receiver
-            .lock()
-            .expect("membership preflight release lock")
-            .recv()
-            .expect("membership test releases the preflight hook");
-    });
+    let (directory, executor, fixture_ids) = fixture();
+    assert_eq!(
+        fixture_ids.game_ids.len(),
+        2,
+        "the fixture provides a later detail read after the first one"
+    );
+    let cancellation = ObserverCancellationHandle::with_measurement_cancel_phase(Some(
+        ObserverMeasurementPhase::Assembly,
+    ));
     let query_cancellation = cancellation.clone();
     let (query_result_sender, query_result_receiver) = std::sync::mpsc::sync_channel(1);
     let query_started = Instant::now();
     let query = JoinOnDrop::new(std::thread::spawn(move || {
-        let result = queries.all_active_library_membership(
-            context("membership_stale_between_pages"),
+        let result = queries(executor, 4, 4).all_active_library_membership(
+            context("membership_stale_between_details"),
             &[],
             query_cancellation,
         );
         let _ = query_result_sender.send(membership_query_result_summary(&result));
         result
     }));
-    let mut cleanup = MembershipPreflightCleanup::new(cancellation.clone(), release_sender);
+    let _release_gate = MeasurementPhaseGateRelease(cancellation.clone());
 
-    if let Err(wait_error) = preflight_receiver.recv_timeout(Duration::from_secs(5)) {
+    if !wait_for_measurement_phase_gate(&cancellation) {
         let query_result_before_cancellation = query_result_receiver.try_recv().ok();
         let phase_before_cancellation = cancellation.measurement_phase();
         let gate_waiting_before_cancellation = cancellation.measurement_phase_gate_waiting();
         let elapsed_before_cancellation = query_started.elapsed();
         let _ = cancellation.cancel();
-        cleanup.release();
+        cancellation.release_measurement_phase_gate();
         let query_result_after_cancellation = query
             .join()
             .expect("membership query thread completes after cancellation");
         panic!(
-            "membership query did not reach request-wide preflight before cancellation \
-             ({wait_error:?}): \
+            "membership query did not reach its inter-detail assembly gate within five seconds: \
              query_result={query_result_before_cancellation:?}, \
              phase={phase_before_cancellation:?}, \
              gate_waiting={gate_waiting_before_cancellation}, \
@@ -1294,6 +1251,11 @@ fn membership_query_rejects_a_revision_change_between_page_reads() {
             membership_query_result_summary(&query_result_after_cancellation),
         );
     }
+    assert_eq!(
+        cancellation.measurement_phase(),
+        ObserverMeasurementPhase::Assembly,
+        "the phase gate pauses after a detail read and before the next one"
+    );
 
     let writer = rusqlite::Connection::open(directory.path().join("library.sqlite3"))
         .expect("independent writer connection opens");
@@ -1304,15 +1266,19 @@ fn membership_query_rejects_a_revision_change_between_page_reads() {
         )
         .expect("the independent writer commits a new identity revision");
     drop(writer);
-    cleanup.release();
+    cancellation.release_measurement_phase_gate();
 
     let result = query.join().expect("membership query thread completes");
-    assert!(matches!(
-        result,
-        Err(ObserverV1QueryError::Application(
-            argus_application::ApplicationPortError::LibraryViewStale
-        ))
-    ));
+    assert!(
+        matches!(
+            &result,
+            Err(ObserverV1QueryError::Application(
+                argus_application::ApplicationPortError::LibraryViewStale
+            ))
+        ),
+        "the stale view is rejected without publishing partial success: {}",
+        membership_query_result_summary(&result)
+    );
 }
 
 #[test]

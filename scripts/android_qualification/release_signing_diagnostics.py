@@ -194,9 +194,10 @@ def _line_indent(line: str) -> int:
 
 
 def _resolver_parent_indexes(
+    lines: list[str],
     records: list[tuple[int, int, str, re.Match[str]]],
 ) -> dict[int, dict[str, int | None]]:
-    """Map each resolver record to its nearest active ancestor of each kind."""
+    """Track recognized records across Gradle's nested resolver sections."""
     active: list[tuple[int, int, str, re.Match[str]]] = []
     active_by_kind: dict[str, list[tuple[int, int, str, re.Match[str]]]] = {
         "dependency": [],
@@ -204,7 +205,18 @@ def _resolver_parent_indexes(
         "request": [],
     }
     parents: dict[int, dict[str, int | None]] = {}
-    for record in records:
+    records_by_index = {record[0]: record for record in records}
+    for index, line in enumerate(lines):
+        if not line.strip():
+            continue
+        record = records_by_index.get(index)
+        if record is None:
+            # Unrecognized lines close resolver records when they dedent.
+            indent = _line_indent(line)
+            while active and active[-1][1] >= indent:
+                removed = active.pop()
+                active_by_kind[removed[2]].pop()
+            continue
         index, indent, kind, _ = record
         while active and active[-1][1] >= indent:
             removed = active.pop()
@@ -300,7 +312,7 @@ def _maven_subtypes(lines: list[str]) -> set[str]:
     resources = [record for record in records if record[2] == "resource"]
     requests = [record for record in records if record[2] == "request"]
     record_indexes = {record[0] for record in records}
-    parents = _resolver_parent_indexes(records)
+    parents = _resolver_parent_indexes(lines, records)
     dependencies_by_index = {record[0]: record for record in dependencies}
     requests_by_resource: dict[int, list[tuple[int, int, str, re.Match[str]]]] = {}
     for request in requests:

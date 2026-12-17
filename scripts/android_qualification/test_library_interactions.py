@@ -5,7 +5,9 @@ from datetime import timedelta
 from dataclasses import replace
 import hashlib
 import importlib.util
+import itertools
 import inspect
+import json
 import os
 import subprocess
 import sys
@@ -1074,11 +1076,14 @@ class LibraryInteractionExecutorTests(unittest.TestCase):
             self.directory / "evidence"
         )
 
-    def _executor_for_transport(self, transport, *, suffix):
+    def _executor_for_transport(self, transport, *, suffix, observer_target=False):
+        document = _issue27_authorization_document(timeout_seconds=2)
+        if observer_target:
+            document["target"]["target_ref"] = "target-" + "b" * 32
         authorization_path = write_private_json(
             self.directory,
             f"authorization-{suffix}.json",
-            _issue27_authorization_document(timeout_seconds=2),
+            document,
         )
         authorization = manifest._load_library_interaction_authorization(
             authorization_path
@@ -1126,6 +1131,345 @@ class LibraryInteractionExecutorTests(unittest.TestCase):
             oracle=_oracle_for_authorization(authorization),
         )
         return admitted, executor, writer, session_id
+
+    def _observe_in_session(self, *, elapsed, fault=None):
+        from . import _observer_private_evidence as private
+        from .test_observer_private_evidence import admitted_observer
+
+        transport = test_admission.FakeAddScanTransport("absent")
+        admitted, executor, writer, _ = self._executor_for_transport(
+            transport, suffix="observer", observer_target=True,
+        )
+        self.assertEqual(admitted.code, admission.AdmissionCode.ADMITTED)
+        source, spec = admitted_observer(self.directory, admitted.session, executor._spec, NOW)
+        store = source.store
+        self.addCleanup(store.close)
+        clock = [8.0]
+        executor._monotonic = lambda: clock[0]
+        executor._inactive_observer = source
+        published = store._append_locked
+        owner_checks = []
+        if fault in {"binding_delay", "binding_no_fit"}:
+            binding = issue27_executor._library_interaction_admission_binding
+            job = admitted.session.authorization.operations[14]
+            reserve = self.enterContext(mock.patch.object(
+                store, "reserve_attempt", wraps=store.reserve_attempt,
+            ))
+            serialize = self.enterContext(mock.patch.object(
+                private, "_c5_request_frame", wraps=private._c5_request_frame,
+            ))
+
+            def delayed_binding(session):
+                verified = binding(session)
+                if executor._live_operation is job and executor._running_attempt is None:
+                    owner_checks.append(clock[0])
+                    if len(owner_checks) == 2:
+                        clock[0] += 0.5 if fault == "binding_delay" else 1.999
+                return verified
+
+            self.enterContext(mock.patch.object(
+                issue27_executor, "_library_interaction_admission_binding", delayed_binding,
+            ))
+        if fault in {"utc_expires", "utc_live"}:
+            binding = issue27_executor._library_interaction_admission_binding
+            expiry = store.authorized_session.extension.approval_valid_until_utc
+            source_time = [expiry - timedelta(seconds=1)]
+
+            def validate_owner(session):
+                verified = binding(session)
+                owner_checks.append(clock[0])
+                if fault == "utc_expires":
+                    source_time[0] = expiry
+                else:
+                    source_time[0] = expiry - timedelta(milliseconds=500)
+                return verified
+
+            source.utc_now = lambda: source_time[0]
+
+        def advance(kind, payload, **kwargs):
+            if fault == "uncertain" and kind == "argus.observer.attempt-not-dispatched":
+                raise OSError("synthetic disposition unavailable")
+            durable = published(kind, payload, **kwargs)
+            if kind == "argus.observer.attempt-dispatch":
+                clock[0] += elapsed
+                if fault in {"utc_expires", "utc_live"} and not owner_checks:
+                    self.enterContext(mock.patch.object(
+                        issue27_executor, "_library_interaction_admission_binding", validate_owner,
+                    ))
+                if fault == "operation":
+                    executor._live_operation = replace(executor._live_operation)
+                if fault == "grant":
+                    store.authorized_session = replace(store.authorized_session, extension=replace(
+                        store.authorized_session.extension, attempt_grants=(),
+                    ))
+            return durable
+
+        if fault == "deadline":
+            poll = executor._poll_job_status
+
+            def changed_deadline(operation, ui):
+                executor._operation_monotonic_deadline += 1
+                return poll(operation, ui)
+
+            executor._poll_job_status = changed_deadline
+        original = store.authorized_session
+        with mock.patch.object(store, "_append_locked", side_effect=advance):
+            result = executor.execute(now=NOW)
+        self.assertEqual(result.status, admission.AddScanExecutionStatus.BLOCKED)
+        if fault in {"binding_delay", "binding_no_fit"}:
+            self.assertEqual(owner_checks, [8.0, 8.0])
+        if fault == "binding_no_fit":
+            serialize.assert_not_called()
+            reserve.assert_not_called()
+        elif fault != "deadline":
+            self.assertTrue(executor._observer_results, result.blocker)
+        else:
+            self.assertIn("admitted backend operation changed", result.blocker)
+        if fault in {"utc_expires", "utc_live"}:
+            self.assertEqual(owner_checks[0], 8.0 + elapsed)
+        self.assertIsNone(executor._operation_window)
+        self.assertIsNone(executor._live_operation)
+        self.assertIsNone(executor._running_attempt)
+        self.assertNotIn("library_search_exact", transport.nav_actions)
+        calls = source.transport.calls
+        with self.assertRaises(admission._AddScanStop):
+            executor._observe_backend(admitted.session.authorization.operations[14], "GetJob")
+        reopened = private.ObserverEvidenceStore(store.root, original, spec)
+        self.addCleanup(reopened.close)
+        return calls, list(executor._observer_results.values()), reopened, writer
+
+    def _backend_checkpoint(self, *, baseline="INTACT", legacy_pin=False):
+        from . import _observer_private_evidence as private
+        from . import _observer_successor as successor
+        from .test_observer_private_evidence import admitted_observer
+
+        transport = test_admission.FakeAddScanTransport("absent")
+        admitted, executor, writer, session_id = self._executor_for_transport(
+            transport, suffix="backend", observer_target=True,
+        )
+        source, spec = admitted_observer(
+            self.directory, admitted.session, executor._spec, NOW, legacy_pin=legacy_pin,
+        )
+        store = source.store
+        self.addCleanup(store.close)
+        authorized = store.authorized_session
+        extension = authorized.extension
+        self.assertEqual(len(authorized.authorization.operations), 42)
+        executor._inactive_observer = source
+        executor._inactive_baseline = successor.canonical_c5_source_bytes({
+            "record_type": "argus.observer.c5-fixture-baseline-attestation",
+            "record_version": 1,
+            "session_id": session_id,
+            "session_authorization_sha256": extension.session_authorization_sha256,
+            "authorization_extension_sha256": extension.extension_sha256,
+            "owner_approval_sha256": extension.owner_approval_sha256,
+            "fixture_manifest_sha256": authorized.authorization.fixture_manifest_sha256,
+            "fixture_set_sha256": "d" * 64,
+            "fixture_byte_inventory_sha256": "e" * 64,
+            "baseline_status": baseline,
+            "verifier_identity": "fixture-baseline-verifier",
+            "verifier_version": "1.0.0",
+            "verified_at_utc": NOW.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        })
+        executor._monotonic = itertools.count(8.0, 0.001).__next__
+        result = executor.execute(now=NOW)
+        self.assertEqual(result.status, admission.AddScanExecutionStatus.BLOCKED)
+        self.assertNotIn("library_search_exact", transport.nav_actions)
+        store.close()
+        reopened = private.ObserverEvidenceStore(store.root, authorized, spec)
+        self.addCleanup(reopened.close)
+        return executor, reopened, writer, source.transport.calls
+
+    def test_backend_receipt_replays_without_ui_credit(self):
+        executor, reopened, writer, calls = self._backend_checkpoint()
+        self.assertEqual(len(calls), 2)
+        publication = executor._candidate_publication
+        self.assertIsNotNone(publication, executor._blocker)
+        self.assertEqual(publication.candidate_outcome, "PASSED", publication)
+        session = executor._spec.session_id
+        for index in range(24):
+            ref = admission._add_scan_alias("assertion", f"{session}:library-interaction-case-{index:02d}:result")
+            self.assertEqual(
+                [item.actual_outcome.value for item in writer.assertions if item.assertion_ref == ref],
+                ["blocked" if index == 0 else "not_run"],
+            )
+        request = json.loads(calls[1][0][4:])
+        grant = next(g for g in reopened.authorized_session.extension.attempt_grants
+                     if g.observer_operation == "AllActiveLibraryMembership")
+        from . import _observer_successor as successor
+
+        with mock.patch.object(
+            successor, "evaluate_c5_membership", wraps=successor.evaluate_c5_membership
+        ) as replay:
+            recovered = reopened.find_candidate_receipt(grant.grant_ref, request["attempt_id"])
+        self.assertEqual(recovered, publication.durable_receipt_identity)
+        replay.assert_called_once()
+        window = replay.call_args.kwargs["admission_window"]
+        chain = reopened._load_execution_chain()
+        anchor = chain[window.membership_record_sequence][0]
+        self.assertEqual(anchor["previous_record_sha256"], window.ledger_head_sha256)
+        self.assertEqual(anchor["event"]["assertion_ref"], admission._add_scan_alias(
+            "assertion", f"{session}:{grant.operation_id}:admission-window"
+        ))
+        self.assertEqual(anchor["event"]["actual_outcome"], "passed")
+        self.assertEqual(window.membership_attempt_id, request["attempt_id"])
+        self.assertEqual(window.membership_record_sequence - window.terminal_record_sequence, 7)
+
+    def test_backend_replay_requires_supported_oracle_after_publication(self):
+        from . import _observer_successor as successor
+
+        executor, reopened, _, _ = self._backend_checkpoint()
+        self.assertEqual(executor._candidate_publication.candidate_outcome, "PASSED")
+        with mock.patch.object(
+            issue27_executor, "C5_BACKEND_ORACLE_SHA256", executor._oracle.oracle_sha256,
+        ):
+            with self.assertRaises(successor.ObserverEvidenceError) as error:
+                reopened.snapshot()
+            self.assertEqual(error.exception.code, "IntegrityConflict")
+
+    def test_backend_replay_rejects_wrong_aliases_and_missing_window_assertion(self):
+        from . import _evidence_storage, _observer_successor as successor
+        from copy import deepcopy
+
+        executor, reopened, _, _ = self._backend_checkpoint()
+        self.assertEqual(executor._candidate_publication.candidate_outcome, "PASSED")
+        original = reopened._load_execution_chain()
+        authorization = reopened.authorized_session.authorization
+        for fault in ("target", "scenario", "missing", "head", "case"):
+            with self.subTest(fault=fault):
+                chain = deepcopy(original)
+                opened = chain[0][0]["event"]
+                if fault == "target":
+                    opened["provenance"]["environment"]["target_ref"] = authorization.target_ref
+                elif fault == "scenario":
+                    opened["scenario_id"] = authorization.scenario_ids[0]
+                else:
+                    key = f"{executor._spec.session_id}:{authorization.operations[17].operation_id}"
+                    ref = admission._add_scan_alias("assertion", key + ":admission-window")
+                    record = next(r for r, _ in chain if r["event"].get("assertion_ref") == ref)
+                    if fault == "missing":
+                        record["event"]["evidence_refs"] = []
+                    elif fault == "head":
+                        record["previous_record_sha256"] = "0" * 64
+                    else:
+                        record["event"]["assertion_ref"] = admission._add_scan_alias(
+                            "assertion", key + ":result"
+                        )
+                with mock.patch.object(_evidence_storage, "_load_chain", return_value=chain):
+                    with self.assertRaises(successor.ObserverEvidenceError):
+                        reopened.snapshot()
+
+    def test_backend_rejects_ui_oracle_before_exchange(self):
+        executor, reopened, _, calls = self._backend_checkpoint(legacy_pin=True)
+        self.assertEqual(calls, [])
+        self.assertEqual(reopened.snapshot().record_count, 0)
+        self.assertIsNone(executor._candidate_publication)
+
+    def test_backend_changed_baseline_withholds_membership(self):
+        executor, _, _, calls = self._backend_checkpoint(baseline="CHANGED")
+        self.assertEqual(len(calls), 1)
+        self.assertIsNone(executor._candidate_publication)
+
+    def test_initial_owner_validation_duration(self):
+        calls, results, reopened, _ = self._observe_in_session(elapsed=0.25, fault="binding_delay")
+        self.assertEqual([r.attempt_outcome for r in results], ["OBSERVED", "OBSERVED"])
+        frame, deadline = calls[0]
+        self.assertEqual(deadline, 10_000_000_000)
+        self.assertEqual(json.loads(frame[4:])["remaining_budget_ms"], 750)
+        marker = reopened._verify_locked()[0][0]["payload"]
+        self.assertEqual(marker["host_started_monotonic_ns"], 8_500_000_000)
+        self.assertEqual(marker["host_deadline_monotonic_ns"], deadline)
+        self.assertEqual(marker["request_sha256"], hashlib.sha256(frame).hexdigest())
+
+    def test_initial_owner_validation_no_fit(self):
+        calls, results, reopened, _ = self._observe_in_session(elapsed=0, fault="binding_no_fit")
+        self.assertEqual(calls, [])
+        self.assertEqual(results, [])
+        self.assertEqual(reopened.snapshot().record_count, 0)
+        self.assertEqual(reopened.snapshot().dispatched_attempt_count, 0)
+
+    def test_utc_expires_during_owner_validation(self):
+        from . import _observer_private_evidence as private
+
+        calls, results, reopened, _ = self._observe_in_session(elapsed=0.25, fault="utc_expires")
+        self.assertEqual(calls, [])
+        self.assertEqual(len(results), 1)
+        result = results[0]
+        self.assertEqual(result.attempt_outcome, "BLOCKED")
+        self.assertEqual(result.failure_code, "UnauthorizedPeer")
+        self.assertEqual(result.dispatch_state, private.AttemptDispatchState.CONFIRMED_NOT_DISPATCHED)
+        self.assertTrue(result.durability_verified)
+        self.assertEqual(result.durable_disposition_identity.record_version, 1)
+        self.assertEqual(reopened.snapshot().dispatched_attempt_count, 0)
+        self.assertEqual(reopened.snapshot().completed_attempt_count, 1)
+
+    def test_utc_live_during_owner_validation(self):
+        calls, results, reopened, _ = self._observe_in_session(elapsed=0.25, fault="utc_live")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([r.attempt_outcome for r in results], ["OBSERVED", "OBSERVED"])
+        self.assertEqual(reopened.snapshot().completed_attempt_count, 2)
+
+    def test_inactive_observer_elapsed_preparation(self):
+        calls, results, reopened, writer = self._observe_in_session(elapsed=0.25)
+        self.assertEqual([r.attempt_outcome for r in results], ["OBSERVED", "OBSERVED"], results)
+        self.assertEqual([deadline for _, deadline in calls], [10_000_000_000, 10_250_000_000])
+        records, _ = reopened._verify_locked()
+        markers = [r["payload"] for r in records
+                   if r["payload"]["record_type"] == "argus.observer.attempt-dispatch"]
+        self.assertEqual(len(markers), 2)
+        for (frame, deadline), marker, kind in zip(
+            calls, markers, ("GetJob", "AllActiveLibraryMembership"), strict=True,
+        ):
+            request = json.loads(frame[4:])
+            self.assertEqual(request["operation"]["kind"], kind)
+            self.assertEqual(request["remaining_budget_ms"], 1000)
+            self.assertEqual(hashlib.sha256(frame).hexdigest(), marker["request_sha256"])
+            self.assertEqual(deadline, marker["host_deadline_monotonic_ns"])
+        self.assertEqual(reopened.snapshot().completed_attempt_count, 2)
+        self.assertTrue(any(item.actual_outcome is test_admission.evidence.AssertionOutcome.NOT_RUN
+                            for item in writer.assertions))
+
+    def test_inactive_observer_exact_fit(self):
+        calls, results, _, _ = self._observe_in_session(elapsed=1)
+        self.assertEqual(len(calls), 2, results)
+        self.assertEqual([r.attempt_outcome for r in results], ["OBSERVED", "OBSERVED"])
+
+    def _assert_withheld(self, elapsed, fault=None):
+        calls, results, reopened, _ = self._observe_in_session(elapsed=elapsed, fault=fault)
+        self.assertEqual(calls, [])
+        self.assertEqual(len(results), 1)
+        result = results[0]
+        self.assertEqual(result.attempt_outcome, "BLOCKED")
+        self.assertIsNone(result.durable_disposition_identity)
+        self.assertFalse(result.durability_verified)
+        self.assertEqual(reopened.snapshot().dispatched_attempt_count, 1)
+        self.assertEqual(reopened.snapshot().completed_attempt_count, 0)
+        return result
+
+    def test_inactive_observer_insufficient_fit(self):
+        self.assertEqual(self._assert_withheld(1.25).failure_code, "IncompleteEvidence")
+
+    def test_inactive_observer_deadline_substitution(self):
+        calls, results, reopened, _ = self._observe_in_session(elapsed=0, fault="deadline")
+        self.assertEqual(calls, [])
+        self.assertEqual(results, [])
+        self.assertEqual(reopened.snapshot().record_count, 0)
+
+    def test_inactive_observer_operation_substitution(self):
+        self._assert_withheld(0.25, "operation")
+
+    def test_inactive_observer_grant_substitution(self):
+        self._assert_withheld(0.25, "grant")
+
+    def test_inactive_observer_uncertain_publication(self):
+        self.assertEqual(self._assert_withheld(2, "uncertain").failure_code, "TimedOut")
+
+    def test_inactive_observer_expiry(self):
+        calls, results, reopened, _ = self._observe_in_session(elapsed=2)
+        self.assertEqual(calls, [])
+        self.assertEqual(results[0].failure_code, "TimedOut")
+        self.assertEqual(results[0].durable_disposition_identity.record_version, 2)
+        self.assertEqual(reopened.snapshot().dispatched_attempt_count, 0)
 
     def _issue26_executor(self):
         legacy_case = test_admission.AddScanExecutorTests()

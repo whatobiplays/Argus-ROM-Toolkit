@@ -575,6 +575,20 @@ class CurrentNamingInventoryTests(unittest.TestCase):
                 "scripts/android_qualification/test_observer_endpoint_source.py",
             )
         ]
+        expected_successor_surfaces = [
+            {
+                "path": relative,
+                "classification": "active",
+                "region": {"kind": "file"},
+            }
+            for relative in (
+                "scripts/android_qualification/_job_lifecycle_trace.py",
+                "scripts/android_qualification/_observer_successor.py",
+                "scripts/android_qualification/_observer_private_evidence.py",
+                "scripts/android_qualification/test_observer_successor.py",
+                "scripts/android_qualification/test_observer_private_evidence.py",
+            )
+        ]
         archived_paths = {surface["path"] for surface in retained_archived}
         additional_archival_surfaces = [
             surface
@@ -609,6 +623,7 @@ class CurrentNamingInventoryTests(unittest.TestCase):
                     "classification": "active",
                     "region": {"kind": "file"},
                 },
+                *expected_successor_surfaces,
             ],
         )
         self.assertEqual(
@@ -620,10 +635,11 @@ class CurrentNamingInventoryTests(unittest.TestCase):
             + len(expected_issue28)
             + len(expected_readiness_surfaces)
             + len(expected_peer_policy_surfaces)
+            + len(expected_successor_surfaces)
             + len(additional_archival_surfaces)
             + 4,
         )
-        self.assertEqual(len(current["surfaces"]), 164)
+        self.assertEqual(len(current["surfaces"]), 169)
 
     def test_issue25_files_are_active_whole_file_classifications(self) -> None:
         data = repository_checks._read_classification(ROOT)

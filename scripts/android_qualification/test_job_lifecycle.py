@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
+import struct
 import tempfile
 import time
 import unittest
@@ -14,6 +16,8 @@ from unittest import mock
 from scripts.android_qualification import _job_lifecycle_contract as contract
 from scripts.android_qualification import _job_lifecycle_executor as lifecycle_executor
 from scripts.android_qualification import _job_lifecycle_oracle as oracle
+from scripts.android_qualification import _job_lifecycle_trace as lifecycle_trace
+from scripts.android_qualification import _observer_successor as observer_successor
 from scripts.android_qualification import admission, evidence, manifest
 from scripts.android_qualification.physical import _job_lifecycle_ui as lifecycle_ui
 from scripts.android_qualification.manifest import (
@@ -325,16 +329,23 @@ def _detail(parent, state, *, progress=None, retry=0, source=None, successor=Non
 def _identity(parent, scan_run_ids=("scan-run-root",), state=contract.RecoveryState.ACTIVE,
               source=None, successor=None, scope="scope-ref", retry_lookup=None,
               successor_scope=None, lookup_source=None,
+              root_refs=None,
               successor_scan_run_ids=_UNSET,
               successor_requested_root_refs=_UNSET,
               successor_admitted_root_refs=_UNSET,
               successor_excluded_root_refs=_UNSET,
               successor_exclusions=_UNSET):
     scan_run_ids = tuple(scan_run_ids)
-    admitted_roots = tuple(
-        "root-ref-synthetic" if len(scan_run_ids) == 1 else f"root-ref-{index}"
-        for index in range(len(scan_run_ids))
+    admitted_roots = (
+        tuple(root_refs)
+        if root_refs is not None
+        else tuple(
+            "root-ref-synthetic" if len(scan_run_ids) == 1 else f"root-ref-{index}"
+            for index in range(len(scan_run_ids))
+        )
     )
+    if len(admitted_roots) != len(scan_run_ids):
+        raise ValueError("Each synthetic ScanRun must bind one root.")
     excluded_roots = () if scope == "scope-ref" else ("excluded-root-synthetic",)
     requested_roots = admitted_roots + excluded_roots
     frozen_scope = scope
@@ -520,6 +531,8 @@ class ScriptedTransport:
         )
         self.scan_root_recovered_state = "complete"
         self.scan_root_run_ref = "scan-run-root"
+        self.trace_parent_scan_run_id = "scan-run-root"
+        self.trace_successor_scan_run_id = "scan-run-root-successor"
         self.scan_root_recovered_run_ref = None
         self.scan_root_ref_override = None
         self.scan_root_presentation_override = _UNSET
@@ -623,7 +636,20 @@ class ScriptedTransport:
                 active=self.jobs_preflight_active,
                 history_complete=self.jobs_preflight_history_complete,
             )
-        return _jobs(parent=self.parent, state=self.detail_state, rows=1, active=1 if self.detail_state is contract.RecoveryState.ACTIVE else 0)
+        observed = _jobs(
+            parent=self.parent,
+            state=self.detail_state,
+            rows=1,
+            active=1
+            if self.detail_state is contract.RecoveryState.ACTIVE
+            else 0,
+        )
+        if self.detail_state is not contract.RecoveryState.ACTIVE:
+            observed = replace(
+                observed,
+                terminal_refresh_run_refs=(self.parent,),
+            )
+        return observed
 
     def observe_refresh_detail(self, parent_ref, timeout):
         if parent_ref == self.successor or (
@@ -776,16 +802,25 @@ class ScriptedObserver:
     def __init__(self, transport, baseline=None):
         self.transport = transport
         self.baseline = baseline or _baseline()
+        self.process_observation_count = 0
 
     def observe_baseline(self, timeout):
         return self.baseline
 
     def observe_identity(self, parent_ref, timeout):
         transport = self.transport
+        root_refs = (transport.expected_root_ref,)
+        parent_scan_run_id = transport.trace_parent_scan_run_id
+        successor_scan_run_id = transport.trace_successor_scan_run_id
         if not transport.identity_available:
             return _identity(None, scan_run_ids=())
         if parent_ref is None:
-            return _identity(transport.parent, state=contract.RecoveryState.ACTIVE)
+            return _identity(
+                transport.parent,
+                state=contract.RecoveryState.ACTIVE,
+                scan_run_ids=(parent_scan_run_id,),
+                root_refs=root_refs,
+            )
         if transport.already_retried and parent_ref == transport.parent:
             return _identity(
                 transport.parent,
@@ -794,7 +829,9 @@ class ScriptedObserver:
                 successor=transport.successor,
                 retry_lookup=True,
                 lookup_source=transport.parent,
-                successor_scan_run_ids=("scan-run-root-successor",),
+                scan_run_ids=(parent_scan_run_id,),
+                root_refs=root_refs,
+                successor_scan_run_ids=(successor_scan_run_id,),
             )
         if transport.retry_calls and parent_ref == transport.parent:
             return _identity(
@@ -804,21 +841,31 @@ class ScriptedObserver:
                 successor=transport.successor,
                 retry_lookup=True,
                 lookup_source=transport.parent,
-                successor_scan_run_ids=("scan-run-root-successor",),
+                scan_run_ids=(parent_scan_run_id,),
+                root_refs=root_refs,
+                successor_scan_run_ids=(successor_scan_run_id,),
             )
         if transport.force_stop_calls and parent_ref == transport.parent:
             return _identity(
                 transport.parent,
-                scan_run_ids=("scan-run-root",),
+                scan_run_ids=(parent_scan_run_id,),
                 state=transport.detail_state,
                 scope="scope-ref",
                 retry_lookup=True,
                 lookup_source=transport.parent,
+                root_refs=root_refs,
+                successor_scan_run_ids=(),
             )
-        return _identity(parent_ref, state=transport.detail_state)
+        return _identity(
+            parent_ref,
+            state=transport.detail_state,
+            scan_run_ids=(parent_scan_run_id,),
+            root_refs=root_refs,
+        )
 
     def observe_process(self, package, timeout):
         transport = self.transport
+        self.process_observation_count += 1
         foreground = (
             "com.android.launcher3"
             if transport.fail_successor_foreground and transport.retry_calls
@@ -834,7 +881,11 @@ class ScriptedObserver:
             package_name=package,
             foreground_package=foreground,
             task_continuity_ref=task,
-            observer_ref="process-observer",
+            observer_ref=(
+                f"process-observer-{self.process_observation_count}"
+                if getattr(transport, "trace_distinct_process_refs", False)
+                else "process-observer"
+            ),
         )
 
 
@@ -4330,9 +4381,14 @@ class ExecutorLifecycleTests(unittest.TestCase):
         observer=None,
         monotonic=None,
         sleeper=None,
+        library_fixture_ids: tuple[str, ...] | None = None,
     ):
         active_directory = self.directory if directory is None else directory
         document = _authorization_document(scenario, job_states=baseline_job_states)
+        if library_fixture_ids is not None:
+            document["state"]["no_reset_baseline"]["library_fixture_ids"] = list(
+                library_fixture_ids
+            )
         if authorization_id is not None:
             document["authorization_id"] = authorization_id
         authorization = _load_lifecycle_authorization(active_directory, document)
@@ -4357,6 +4413,1075 @@ class ExecutorLifecycleTests(unittest.TestCase):
             sleeper=sleeper or time.sleep,
         )
         return executor, transport, writer
+
+    def _attach_inactive_trace(
+        self,
+        executor,
+        *,
+        membership_game_ids: tuple[str, ...] = ("a" * 32,),
+        include_history: bool = True,
+        progress_source_details: dict[str, tuple[str, int]] | None = None,
+        terminal_observed_run_id: str | None = None,
+        terminal_state: str = "completed",
+        complete_source_profile: bool = False,
+        retry_observer_operation: str = "GetJob",
+        retry_observer_scope: str | None = None,
+        retry_grant_changes=None,
+        retry_wire_change=None,
+        query_version=1,
+        newly_eligible_root=None,
+        admitted_history=(),
+        recovery_history=None,
+    ) -> lifecycle_trace.InactiveQualificationTrace:
+        """Load parser-sealed P inputs for one host lifecycle session."""
+        host_authorization = executor._session.authorization
+        owner_approval = executor._session.approval
+        scenario_id = host_authorization.scenario_ids[0]
+        if complete_source_profile and progress_source_details is None:
+            progress_source_details = {
+                f"and-{scenario_id[-2:]}-{index:02d}": (
+                    executor._transport.parent, index - 8
+                )
+                for index in (9, 10)
+            }
+        observer_session_id = hashlib.sha256(
+            (host_authorization.canonical_sha256 + scenario_id).encode("ascii")
+        ).hexdigest()[:32]
+        baseline_operation = host_authorization.operations[0]
+        jobs_operation = host_authorization.operations[4]
+        terminal_operation = (
+            host_authorization.operations[-1]
+            if scenario_id == contract.JOB_LIFECYCLE_SCENARIO_AND_05
+            else None
+        )
+        progress_operations = {
+            operation.operation_id: operation
+            for operation in host_authorization.operations
+            if progress_source_details is not None
+            and operation.operation_id in progress_source_details
+        }
+        if progress_source_details is not None and (
+            set(progress_source_details) != set(progress_operations)
+        ):
+            raise ValueError("Progress P fixtures must name authorized operations.")
+
+        def grant(
+            operation,
+            observer_operation,
+            *,
+            prior_game_ids=(),
+            job_run_id=None,
+        ):
+            operation_arguments = dict(operation.arguments)
+            operation_scope = operation_arguments.get(
+                "observation", operation_arguments.get("action")
+            )
+            operation_number = operation.operation_id.rsplit("-", 1)[1]
+            if observer_operation == "AllActiveLibraryMembership":
+                request_scope = {
+                    "kind": observer_operation,
+                    "prior_game_ids": list(prior_game_ids),
+                }
+            elif observer_operation == "GetJob":
+                request_scope = {
+                    "kind": observer_operation,
+                    "job_run_id": job_run_id,
+                }
+            else:
+                request_scope = {"kind": observer_operation}
+            return {
+                "grant_ref": f"trace-{operation_number}-{observer_operation}",
+                "operation_id": operation.operation_id,
+                "operation_scope": operation_scope,
+                "assertion_key": f"{scenario_id}-{operation_number}",
+                "observer_operation": observer_operation,
+                "request_scope": request_scope,
+                "source_artifact_scope": None,
+                "fixture_identity_manifest_sha256": None,
+                "oracle_contract_sha256": None,
+            }
+
+        grants = [
+            grant(
+                baseline_operation,
+                "AllActiveLibraryMembership",
+            )
+        ]
+        if include_history:
+            grants.append(
+                grant(jobs_operation, "RetainedLibraryRefreshHistory")
+            )
+        if scenario_id == contract.JOB_LIFECYCLE_SCENARIO_AND_05:
+            retry_operation = next(
+                operation for operation in host_authorization.operations
+                if operation.operation_id == "and-05-35"
+            )
+            retry_grant = grant(
+                retry_operation,
+                retry_observer_operation,
+                job_run_id=executor._transport.parent,
+            )
+            if retry_observer_scope is not None:
+                retry_grant["operation_scope"] = retry_observer_scope
+            retry_grant.update(retry_grant_changes or {})
+            grants.append(retry_grant)
+        for operation_id, operation in progress_operations.items():
+            run_id, _completed_units = progress_source_details[operation_id]
+            grants.append(grant(
+                operation,
+                "GetJob",
+                job_run_id=run_id,
+            ))
+        if complete_source_profile:
+            operation_by_id = {
+                operation.operation_id: operation
+                for operation in host_authorization.operations
+            }
+            for operation_id, operation in operation_by_id.items():
+                if "P" not in lifecycle_trace._SOURCE_REQUIREMENTS.get(
+                    operation_id, ""
+                ):
+                    continue
+                if (
+                    operation_id == baseline_operation.operation_id
+                    or operation_id == jobs_operation.operation_id
+                    or operation_id in progress_operations
+                    or operation_id == "and-05-35"
+                    or operation_id in lifecycle_trace._POST_EFFECT_PRODUCT_OPERATIONS
+                    or operation_id in lifecycle_trace._PRODUCT_SOURCE_CORRELATIONS
+                    or operation_id in lifecycle_trace._TERMINAL_PRODUCT_OPERATIONS
+                ):
+                    continue
+                if operation_id in lifecycle_trace._MEMBERSHIP_OPERATIONS:
+                    grants.append(
+                        grant(operation, "AllActiveLibraryMembership")
+                    )
+                elif operation_id in lifecycle_trace._HISTORY_OPERATIONS:
+                    grants.append(
+                        grant(operation, "RetainedLibraryRefreshHistory")
+                    )
+                else:
+                    job_run_id = (
+                        executor._transport.successor
+                        if operation_id in {
+                            "and-05-36", "and-05-37", "and-05-42", "and-05-44"
+                        }
+                        else executor._transport.parent
+                    )
+                    grants.append(
+                        grant(operation, "GetJob", job_run_id=job_run_id)
+                    )
+        if terminal_operation is not None:
+            executor._transport.successor = "d" * 32
+            terminal_observed_run_id = (
+                executor._transport.successor
+                if terminal_observed_run_id is None
+                else terminal_observed_run_id
+            )
+            grants.append(grant(
+                terminal_operation,
+                "GetJob",
+                job_run_id=terminal_observed_run_id,
+            ))
+
+        counter = getattr(self, "_trace_fixture_counter", 0) + 1
+        self._trace_fixture_counter = counter
+        root = self.directory / f"observer-{scenario_id.lower()}-{counter}"
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        root.chmod(0o700)
+        extension_path = write_private_json(
+            root,
+            "authorization-extension.json",
+            {
+                "record_type": "argus.observer.authorization-extension",
+                "record_version": 1,
+                "session_id": observer_session_id,
+                "session_authorization_sha256": host_authorization.canonical_sha256,
+                "attempt_count": len(grants),
+                "attempt_grants": grants,
+            },
+        )
+        valid_from = owner_approval.valid_from.astimezone(timezone.utc)
+        valid_until = owner_approval.valid_until.astimezone(timezone.utc)
+        valid_from_text = valid_from.strftime("%Y-%m-%dT%H:%M:%SZ")
+        valid_until_text = valid_until.strftime("%Y-%m-%dT%H:%M:%SZ")
+        approval_path = write_private_json(
+            root,
+            "authorization-approval.json",
+            {
+                "record_type": "argus.observer.authorization-approval",
+                "record_version": 1,
+                "session_authorization_sha256": host_authorization.canonical_sha256,
+                "extension_sha256": hashlib.sha256(
+                    extension_path.read_bytes()
+                ).hexdigest(),
+                "owner_approval_sha256": owner_approval._source_bytes_sha256,
+                "owner_identity": host_authorization.owner_identity,
+                "valid_from_utc": valid_from_text,
+                "valid_until_utc": valid_until_text,
+                "approval_ref": f"trace-approval-{scenario_id.lower()}",
+            },
+        )
+        authorized_at = valid_from + timedelta(seconds=1)
+        authorized_session = observer_successor.load_observer_authorization_extension(
+            extension_path,
+            approval_path,
+            host_authorization,
+            owner_approval,
+            observer_session_id,
+            now=authorized_at,
+        )
+
+        def frame(document: dict) -> bytes:
+            body = json.dumps(
+                document,
+                ensure_ascii=True,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("ascii")
+            return struct.pack(">I", len(body)) + body
+
+        membership_grant = authorized_session.extension.attempt_grants[0]
+        membership_identity = observer_successor.ObserverWireIdentity(
+            "1" * 32, "2" * 32, "3" * 32
+        )
+        membership_request = frame({
+            "protocol_id": observer_successor.PROTOCOL_ID,
+            "protocol_version": observer_successor.PROTOCOL_VERSION,
+            "request_id": membership_identity.request_id,
+            "connection_id": membership_identity.connection_id,
+            "attempt_id": membership_identity.attempt_id,
+            "remaining_budget_ms": 90_000,
+            "operation": {
+                "kind": "AllActiveLibraryMembership",
+                "prior_game_ids": list(membership_grant.authorized_prior_game_ids),
+            },
+        })
+        identity_tuple = {
+            "platformId": "NintendoNes",
+            "contentType": "CartridgeImage",
+            "schemeId": "sha256-v1",
+            "revision": 1,
+            "digest": "b" * 64,
+        }
+        membership_response = frame({
+            "protocol_id": observer_successor.PROTOCOL_ID,
+            "protocol_version": observer_successor.PROTOCOL_VERSION,
+            "request_id": membership_identity.request_id,
+            "connection_id": membership_identity.connection_id,
+            "attempt_id": membership_identity.attempt_id,
+            "outcome": {
+                "kind": "CompleteSuccess",
+                "result": {
+                    "query": "AllActiveDisplayTitleAscendingV1",
+                    "pageSize": observer_successor.OBSERVER_MEMBERSHIP_PAGE_SIZE_V1,
+                    "pageCount": 1,
+                    "identityMembershipRevision": 7,
+                    "identityViewContractVersion": 2,
+                    "queryContractVersion": query_version,
+                    "gameIds": list(membership_game_ids),
+                    "memberIdentityBindings": [
+                        {
+                            "requestedGameId": game_id,
+                            "result": {
+                                "kind": "Found",
+                                "gameId": game_id,
+                                "lifecycle": "Active",
+                                "contentIdentities": [identity_tuple],
+                            },
+                        }
+                        for game_id in membership_game_ids
+                    ],
+                    "priorLookups": [],
+                },
+            },
+            "observer_started_elapsed_realtime_ms": 100,
+            "observer_finished_elapsed_realtime_ms": 200,
+        })
+        products = {baseline_operation.operation_id: (
+            observer_successor.parse_observer_success_exchange(
+            membership_request,
+            membership_response,
+            expected_identity=membership_identity,
+            authorized_session=authorized_session,
+            grant_ref=membership_grant.grant_ref,
+            ),
+        )}
+
+        if complete_source_profile:
+            authorized_grants = {
+                item.operation_id: item
+                for item in authorized_session.extension.attempt_grants
+            }
+            for operation_id in sorted(
+                lifecycle_trace._MEMBERSHIP_OPERATIONS.intersection(
+                    operation.operation_id
+                    for operation in host_authorization.operations
+                )
+            ):
+                if operation_id == baseline_operation.operation_id:
+                    continue
+                operation_number = int(operation_id.rsplit("-", 1)[1])
+                identity = observer_successor.ObserverWireIdentity(
+                    f"{operation_number:032x}",
+                    f"{operation_number + 100:032x}",
+                    f"{operation_number + 200:032x}",
+                )
+                authorized_grant = authorized_grants[operation_id]
+                request = frame({
+                    "protocol_id": observer_successor.PROTOCOL_ID,
+                    "protocol_version": observer_successor.PROTOCOL_VERSION,
+                    "request_id": identity.request_id,
+                    "connection_id": identity.connection_id,
+                    "attempt_id": identity.attempt_id,
+                    "remaining_budget_ms": 2_000,
+                    "operation": {
+                        "kind": "AllActiveLibraryMembership",
+                        "prior_game_ids": list(
+                            authorized_grant.authorized_prior_game_ids
+                        ),
+                    },
+                })
+                response = frame({
+                    "protocol_id": observer_successor.PROTOCOL_ID,
+                    "protocol_version": observer_successor.PROTOCOL_VERSION,
+                    "request_id": identity.request_id,
+                    "connection_id": identity.connection_id,
+                    "attempt_id": identity.attempt_id,
+                    "outcome": {
+                        "kind": "CompleteSuccess",
+                        "result": {
+                            "query": "AllActiveDisplayTitleAscendingV1",
+                            "pageSize": observer_successor.OBSERVER_MEMBERSHIP_PAGE_SIZE_V1,
+                            "pageCount": 1,
+                            "identityMembershipRevision": 7,
+                            "identityViewContractVersion": 2,
+                            "queryContractVersion": query_version,
+                            "gameIds": list(membership_game_ids),
+                            "memberIdentityBindings": [
+                                {
+                                    "requestedGameId": game_id,
+                                    "result": {
+                                        "kind": "Found",
+                                        "gameId": game_id,
+                                        "lifecycle": "Active",
+                                        "contentIdentities": [identity_tuple],
+                                    },
+                                }
+                                for game_id in membership_game_ids
+                            ],
+                            "priorLookups": [],
+                        },
+                    },
+                    "observer_started_elapsed_realtime_ms": 300,
+                    "observer_finished_elapsed_realtime_ms": 400,
+                })
+                products[operation_id] = (
+                    observer_successor.parse_observer_success_exchange(
+                        request,
+                        response,
+                        expected_identity=identity,
+                        authorized_session=authorized_session,
+                        grant_ref=authorized_grant.grant_ref,
+                    ),
+                )
+
+        def include_retry_root(document):
+            if newly_eligible_root is None:
+                return
+            detail = document["operationDetail"]["detail"]
+            detail["requestedRootIds"].append(newly_eligible_root)
+            if detail["retrySourceJobRunId"] is None:
+                detail["exclusions"].append({
+                    "libraryRootId": newly_eligible_root,
+                    "reason": "no_longer_configured",
+                    "activeJobRunId": None,
+                    "activeScanRunId": None,
+                    "applicationError": None,
+                })
+            else:
+                detail["requestedRootIds"].reverse()
+                detail["scanRuns"].append({
+                    **detail["scanRuns"][0],
+                    "libraryRootId": newly_eligible_root,
+                    "scanRunId": "6" * 32,
+                    "displayName": "Newly eligible root",
+                    "safeLocationDisplay": "Second fixture directory",
+                })
+
+        def job_detail_document(
+            job_run_id: str,
+            state: str,
+            scan_run_id: str,
+            *,
+            completed_units: int,
+            retry_source: str | None = None,
+        ) -> dict:
+            root_id = executor._transport.expected_root_ref
+            terminal = state != "running"
+            scan_status = "running" if state == "running" else "complete"
+            document = {
+                "job": {
+                    "jobRunId": job_run_id,
+                    "operationType": "library_refresh",
+                    "state": state,
+                    "phase": "scan" if not terminal else "complete",
+                    "completedUnits": completed_units,
+                    "totalUnits": 3,
+                    "statusKey": "library_refresh.scanning",
+                    "createdAtMs": 1,
+                    "queuedAtMs": 1,
+                    "startedAtMs": 2,
+                    "terminalAtMs": 3 if terminal else None,
+                    "cancellationRequested": False,
+                    "controls": {
+                        "canCancel": state == "running",
+                        "canRetry": state
+                        in {"failed", "cancelled", "interrupted", "abandoned"},
+                    },
+                    "boundedTerminalFailure": None,
+                },
+                "operationDetail": {
+                    "kind": "LibraryRefresh",
+                    "detail": {
+                        "trigger": "manual",
+                        "triggerRootId": None,
+                        "mode": "eligible_only",
+                        "requestedRootIds": [root_id],
+                        "scanRuns": [{
+                            "scanRunId": scan_run_id,
+                            "jobRunId": job_run_id,
+                            "libraryRootId": root_id,
+                            "displayName": "Fixture root",
+                            "safeLocationDisplay": "Fixture directory",
+                            "status": scan_status,
+                            "startedAtMs": 2,
+                            "completedAtMs": 3 if terminal else None,
+                            "failureReason": None,
+                        }],
+                        "progress": {
+                            "phase": "scan",
+                            "completedUnits": completed_units,
+                            "totalUnits": 3,
+                            "statusKey": "library_refresh.scanning",
+                            "issueCount": 0,
+                            "issues": [],
+                        },
+                        "retrySourceJobRunId": retry_source,
+                        "retrySuccessorJobRunId": None,
+                        "exclusions": [],
+                        "rootOutcomeCoverage": "Complete",
+                    },
+                },
+            }
+            include_retry_root(document)
+            return document
+
+        preflight_jobs = [
+            job_detail_document(run_id, "completed", "8" * 32, completed_units=3)
+            for run_id in admitted_history
+        ]
+        if complete_source_profile and scenario_id == contract.JOB_LIFECYCLE_SCENARIO_AND_05:
+            history_operation = next(
+                item for item in host_authorization.operations
+                if item.operation_id == "and-05-31"
+            )
+            history_grant = authorized_grants[history_operation.operation_id]
+            history_operation_number = int(
+                history_operation.operation_id.rsplit("-", 1)[1]
+            )
+            history_identity = observer_successor.ObserverWireIdentity(
+                f"{history_operation_number:032x}",
+                f"{history_operation_number + 100:032x}",
+                f"{history_operation_number + 200:032x}",
+            )
+            history_request = frame({
+                "protocol_id": observer_successor.PROTOCOL_ID,
+                "protocol_version": observer_successor.PROTOCOL_VERSION,
+                "request_id": history_identity.request_id,
+                "connection_id": history_identity.connection_id,
+                "attempt_id": history_identity.attempt_id,
+                "remaining_budget_ms": 2_000,
+                "operation": {"kind": "RetainedLibraryRefreshHistory"},
+            })
+            history_document = job_detail_document(
+                executor._transport.parent,
+                "abandoned",
+                executor._transport.trace_parent_scan_run_id,
+                completed_units=2,
+            )
+            recovered = [history_document]
+            if recovery_history is not None:
+                recovered = recovery_history(history_document, job_detail_document)
+            history_response = frame({
+                "protocol_id": observer_successor.PROTOCOL_ID,
+                "protocol_version": observer_successor.PROTOCOL_VERSION,
+                "request_id": history_identity.request_id,
+                "connection_id": history_identity.connection_id,
+                "attempt_id": history_identity.attempt_id,
+                "outcome": {
+                    "kind": "CompleteSuccess",
+                    "result": {
+                        "retentionScope": "AllRetainedLibraryRefreshRunsAtSnapshot",
+                        "snapshotStartedElapsedRealtimeMs": 320,
+                        "snapshotFinishedElapsedRealtimeMs": 380,
+                        "retainedJobCount": len(recovered),
+                        "jobs": recovered,
+                    },
+                },
+                "observer_started_elapsed_realtime_ms": 300,
+                "observer_finished_elapsed_realtime_ms": 400,
+            })
+            products[history_operation.operation_id] = (
+                observer_successor.parse_observer_success_exchange(
+                    history_request,
+                    history_response,
+                    expected_identity=history_identity,
+                    authorized_session=authorized_session,
+                    grant_ref=history_grant.grant_ref,
+                ),
+            )
+
+        if include_history:
+            history_grant = authorized_session.extension.attempt_grants[1]
+            history_identity = observer_successor.ObserverWireIdentity(
+                "4" * 32, "5" * 32, "6" * 32
+            )
+            history_request = frame({
+                "protocol_id": observer_successor.PROTOCOL_ID,
+                "protocol_version": observer_successor.PROTOCOL_VERSION,
+                "request_id": history_identity.request_id,
+                "connection_id": history_identity.connection_id,
+                "attempt_id": history_identity.attempt_id,
+                "remaining_budget_ms": 2_000,
+                "operation": {"kind": "RetainedLibraryRefreshHistory"},
+            })
+            history_response = frame({
+                "protocol_id": observer_successor.PROTOCOL_ID,
+                "protocol_version": observer_successor.PROTOCOL_VERSION,
+                "request_id": history_identity.request_id,
+                "connection_id": history_identity.connection_id,
+                "attempt_id": history_identity.attempt_id,
+                "outcome": {
+                    "kind": "CompleteSuccess",
+                    "result": {
+                        "retentionScope": "AllRetainedLibraryRefreshRunsAtSnapshot",
+                        "snapshotStartedElapsedRealtimeMs": 120,
+                        "snapshotFinishedElapsedRealtimeMs": 180,
+                        "retainedJobCount": len(preflight_jobs),
+                        "jobs": preflight_jobs,
+                    },
+                },
+                "observer_started_elapsed_realtime_ms": 100,
+                "observer_finished_elapsed_realtime_ms": 200,
+            })
+            products[jobs_operation.operation_id] = (
+                observer_successor.parse_observer_success_exchange(
+                history_request,
+                history_response,
+                expected_identity=history_identity,
+                authorized_session=authorized_session,
+                grant_ref=history_grant.grant_ref,
+                ),
+            )
+
+        for operation_id, (job_run_id, completed_units) in (
+            (progress_source_details or {}).items()
+        ):
+            operation = progress_operations[operation_id]
+            operation_number = int(operation_id.rsplit("-", 1)[1])
+            progress_grant = next(
+                item for item in authorized_session.extension.attempt_grants
+                if item.operation_id == operation_id
+            )
+            identity = observer_successor.ObserverWireIdentity(
+                f"{operation_number:032x}",
+                f"{operation_number + 100:032x}",
+                f"{operation_number + 200:032x}",
+            )
+            progress_request = frame({
+                "protocol_id": observer_successor.PROTOCOL_ID,
+                "protocol_version": observer_successor.PROTOCOL_VERSION,
+                "request_id": identity.request_id,
+                "connection_id": identity.connection_id,
+                "attempt_id": identity.attempt_id,
+                "remaining_budget_ms": 2_000,
+                "operation": {
+                    "kind": "GetJob",
+                    "job_run_id": job_run_id,
+                },
+            })
+            root_id = executor._transport.expected_root_ref
+            scan_run_id = executor._transport.trace_parent_scan_run_id
+            progress_detail = {
+                "job": {
+                    "jobRunId": job_run_id,
+                    "operationType": "library_refresh",
+                    "state": "running",
+                    "phase": "scan",
+                    "completedUnits": completed_units,
+                    "totalUnits": 3,
+                    "statusKey": "library_refresh.scanning",
+                    "createdAtMs": 1,
+                    "queuedAtMs": 1,
+                    "startedAtMs": 2,
+                    "terminalAtMs": None,
+                    "cancellationRequested": False,
+                    "controls": {"canCancel": False, "canRetry": False},
+                    "boundedTerminalFailure": None,
+                },
+                "operationDetail": {
+                    "kind": "LibraryRefresh",
+                    "detail": {
+                        "trigger": "manual",
+                        "triggerRootId": None,
+                        "mode": "eligible_only",
+                        "requestedRootIds": [root_id],
+                        "scanRuns": [{
+                            "scanRunId": scan_run_id,
+                            "jobRunId": job_run_id,
+                            "libraryRootId": root_id,
+                            "displayName": "Fixture root",
+                            "safeLocationDisplay": "Fixture directory",
+                            "status": "running",
+                            "startedAtMs": 2,
+                            "completedAtMs": None,
+                            "failureReason": None,
+                        }],
+                        "progress": {
+                            "phase": "scan",
+                            "completedUnits": completed_units,
+                            "totalUnits": 3,
+                            "statusKey": "library_refresh.scanning",
+                            "issueCount": 0,
+                            "issues": [],
+                        },
+                        "retrySourceJobRunId": None,
+                        "retrySuccessorJobRunId": None,
+                        "exclusions": [],
+                        "rootOutcomeCoverage": "Complete",
+                    },
+                },
+            }
+            include_retry_root(progress_detail)
+            progress_response = frame({
+                "protocol_id": observer_successor.PROTOCOL_ID,
+                "protocol_version": observer_successor.PROTOCOL_VERSION,
+                "request_id": identity.request_id,
+                "connection_id": identity.connection_id,
+                "attempt_id": identity.attempt_id,
+                "outcome": {"kind": "CompleteSuccess", "result": progress_detail},
+                "observer_started_elapsed_realtime_ms": 300,
+                "observer_finished_elapsed_realtime_ms": 400,
+            })
+            products[operation_id] = (
+                observer_successor.parse_observer_success_exchange(
+                    progress_request,
+                    progress_response,
+                    expected_identity=identity,
+                    authorized_session=authorized_session,
+                    grant_ref=progress_grant.grant_ref,
+                ),
+            )
+
+        if complete_source_profile:
+            authorized_grants = {
+                item.operation_id: item
+                for item in authorized_session.extension.attempt_grants
+            }
+            for operation in host_authorization.operations:
+                operation_id = operation.operation_id
+                if (
+                    "P" not in lifecycle_trace._SOURCE_REQUIREMENTS.get(
+                        operation_id, ""
+                    )
+                    or operation_id in products
+                    or operation_id in lifecycle_trace._POST_EFFECT_PRODUCT_OPERATIONS
+                    or operation_id in lifecycle_trace._PRODUCT_SOURCE_CORRELATIONS
+                    or operation_id in lifecycle_trace._TERMINAL_PRODUCT_OPERATIONS
+                ):
+                    continue
+                authorized_grant = authorized_grants[operation_id]
+                is_successor = operation_id in {"and-05-36", "and-05-37", "and-05-42", "and-05-44"}
+                job_run_id = (
+                    executor._transport.successor
+                    if is_successor
+                    else executor._transport.parent
+                )
+                if scenario_id == contract.JOB_LIFECYCLE_SCENARIO_AND_04:
+                    state = (
+                        "completed"
+                        if operation_id in {"and-04-23", "and-04-25", "and-04-28", "and-04-30"}
+                        else "running"
+                    )
+                else:
+                    state = (
+                        "abandoned"
+                        if operation_id in {
+                            "and-05-27", "and-05-31", "and-05-33", "and-05-34",
+                            "and-05-35",
+                        }
+                        else "completed"
+                        if is_successor
+                        else "running"
+                    )
+                completed_units = 3 if is_successor else 2
+                scan_run_id = (
+                    executor._transport.trace_successor_scan_run_id
+                    if is_successor
+                    else executor._transport.trace_parent_scan_run_id
+                )
+                operation_number = int(operation_id.rsplit("-", 1)[1])
+                identity = observer_successor.ObserverWireIdentity(
+                    f"{operation_number:032x}",
+                    f"{operation_number + 100:032x}",
+                    f"{operation_number + 200:032x}",
+                )
+                request = frame({
+                    "protocol_id": observer_successor.PROTOCOL_ID,
+                    "protocol_version": observer_successor.PROTOCOL_VERSION,
+                    "request_id": identity.request_id,
+                    "connection_id": identity.connection_id,
+                    "attempt_id": identity.attempt_id,
+                    "remaining_budget_ms": 2_000,
+                    "operation": {
+                        "kind": "GetJob",
+                        "job_run_id": job_run_id,
+                    },
+                })
+                response = frame({
+                    "protocol_id": observer_successor.PROTOCOL_ID,
+                    "protocol_version": observer_successor.PROTOCOL_VERSION,
+                    "request_id": identity.request_id,
+                    "connection_id": identity.connection_id,
+                    "attempt_id": identity.attempt_id,
+                    "outcome": {
+                        "kind": "CompleteSuccess",
+                        "result": job_detail_document(
+                            job_run_id,
+                            state,
+                            scan_run_id,
+                            completed_units=completed_units,
+                            retry_source=(
+                                executor._transport.parent if is_successor else None
+                            ),
+                        ),
+                    },
+                    "observer_started_elapsed_realtime_ms": 300,
+                    "observer_finished_elapsed_realtime_ms": 400,
+                })
+                if operation_id == "and-05-35" and retry_wire_change:
+                    request_doc = json.loads(request[4:])
+                    response_doc = json.loads(response[4:])
+                    retry_wire_change(request_doc, response_doc)
+                    identity = observer_successor.ObserverWireIdentity(
+                        request_doc["request_id"], request_doc["connection_id"],
+                        request_doc["attempt_id"],
+                    )
+                    request, response = frame(request_doc), frame(response_doc)
+                products[operation_id] = (
+                    observer_successor.parse_observer_success_exchange(
+                        request,
+                        response,
+                        expected_identity=identity,
+                        authorized_session=authorized_session,
+                        grant_ref=authorized_grant.grant_ref,
+                    ),
+                )
+
+        if terminal_operation is not None:
+            terminal_grant = authorized_session.extension.attempt_grants[-1]
+            terminal_operation_number = int(
+                terminal_operation.operation_id.rsplit("-", 1)[1]
+            )
+            terminal_identity = observer_successor.ObserverWireIdentity(
+                f"{terminal_operation_number:032x}",
+                f"{terminal_operation_number + 100:032x}",
+                f"{terminal_operation_number + 200:032x}",
+            )
+            terminal_request = frame({
+                "protocol_id": observer_successor.PROTOCOL_ID,
+                "protocol_version": observer_successor.PROTOCOL_VERSION,
+                "request_id": terminal_identity.request_id,
+                "connection_id": terminal_identity.connection_id,
+                "attempt_id": terminal_identity.attempt_id,
+                "remaining_budget_ms": 2_000,
+                "operation": {
+                    "kind": "GetJob",
+                    "job_run_id": terminal_observed_run_id,
+                },
+            })
+            terminal_detail = job_detail_document(
+                terminal_observed_run_id,
+                terminal_state,
+                executor._transport.trace_successor_scan_run_id,
+                completed_units=3 if complete_source_profile else 1,
+                retry_source=executor._transport.parent,
+            )
+            terminal_response = frame({
+                "protocol_id": observer_successor.PROTOCOL_ID,
+                "protocol_version": observer_successor.PROTOCOL_VERSION,
+                "request_id": terminal_identity.request_id,
+                "connection_id": terminal_identity.connection_id,
+                "attempt_id": terminal_identity.attempt_id,
+                "outcome": {"kind": "CompleteSuccess", "result": terminal_detail},
+                "observer_started_elapsed_realtime_ms": 300,
+                "observer_finished_elapsed_realtime_ms": 400,
+            })
+            products[terminal_operation.operation_id] = (
+                observer_successor.parse_observer_success_exchange(
+                    terminal_request,
+                    terminal_response,
+                    expected_identity=terminal_identity,
+                    authorized_session=authorized_session,
+                    grant_ref=terminal_grant.grant_ref,
+                ),
+            )
+
+        def product_observations(operation):
+            return products.pop(operation.operation_id, ())
+
+        def ui_action_observation(operation, action, target_ref):
+            return lifecycle_trace.UiActionObservation(
+                session_id=executor._spec.session_id,
+                authorization_sha256=host_authorization.canonical_sha256,
+                artifact_sha256=host_authorization.apk_sha256,
+                operation_id=operation.operation_id,
+                action=action,
+                selected_route=lifecycle_trace._UI_ACTION_ROUTES[action],
+                target_ref=target_ref,
+                result_ref=None,
+                capture_ref=f"ui-capture-{operation.operation_id}",
+                observer_ref=f"ui-observer-{operation.operation_id}",
+            )
+
+        def os_artifact_observation(operation):
+            return lifecycle_trace.OperatingSystemArtifactObservation(
+                session_id=executor._spec.session_id,
+                authorization_sha256=host_authorization.canonical_sha256,
+                artifact_sha256=host_authorization.apk_sha256,
+                operation_id=operation.operation_id,
+                package_name=host_authorization.application_package,
+                version_code=host_authorization.version_code,
+                base_apk_sha256=host_authorization.apk_sha256,
+                split_apk_sha256s=(),
+                certificate_sha256=host_authorization.certificate_sha256,
+                signature_verified=True,
+                source_ref=f"os-artifact-{operation.operation_id}",
+            )
+
+        trace = lifecycle_trace.InactiveQualificationTrace(
+            observer_authorization=authorized_session,
+            product_observation_provider=product_observations,
+            ui_action_observation_provider=ui_action_observation,
+            os_artifact_observation_provider=os_artifact_observation,
+        )
+        executor._inactive_trace = trace
+        return trace
+
+    def _traced_executor(
+        self,
+        scenario: str = "AND-04",
+        *,
+        ui_game_ids: tuple[str, ...] = ("a" * 32,),
+        product_game_ids: tuple[str, ...] | None = None,
+        include_history: bool = True,
+        parent_run_id: str | None = None,
+        progress_source_details: dict[str, tuple[str, int]] | None = None,
+        authorization_id: str = "inactive-trace-test-authorization",
+        terminal_observed_run_id: str | None = None,
+        terminal_state: str = "completed",
+        complete_source_profile: bool = False,
+        retry_observer_operation: str = "GetJob",
+        retry_observer_scope: str | None = None,
+        retry_grant_changes=None,
+        retry_wire_change=None,
+        query_version=1,
+        newly_eligible_root=None,
+        admitted_history=(),
+        recovery_history=None,
+    ):
+        transport = ScriptedTransport(scenario)
+        transport.parent = parent_run_id or ("b" * 32)
+        transport.successor = "d" * 32
+        transport.expected_root_ref = "c" * 32
+        transport.trace_parent_scan_run_id = "f" * 32
+        transport.trace_successor_scan_run_id = "9" * 32
+        transport.scan_root_run_ref = transport.trace_parent_scan_run_id
+        transport.scan_root_post_retry_run_ref = (
+            transport.trace_successor_scan_run_id
+        )
+        if complete_source_profile:
+            transport.parent = parent_run_id or ("e" * 32)
+            transport.trace_distinct_process_refs = True
+        elif parent_run_id is not None:
+            transport.parent = parent_run_id
+        if complete_source_profile and progress_source_details is None:
+            progress_source_details = {
+                f"and-{scenario[-2:]}-{index:02d}": (
+                    transport.parent, index - 8
+                )
+                for index in (9, 10)
+            }
+        if progress_source_details is not None:
+            observe_jobs = transport.observe_jobs
+
+            def observe_jobs_after_refresh(timeout):
+                value = observe_jobs(timeout)
+                if admitted_history and not transport.start_refresh_calls:
+                    return replace(
+                        value, refresh_row_count=len(admitted_history),
+                        terminal_refresh_run_refs=admitted_history,
+                    )
+                if (
+                    transport.start_refresh_calls
+                    and not transport.return_calls
+                    and not transport.force_stop_calls
+                ):
+                    return replace(
+                        value,
+                        parent_run_ref=transport.parent,
+                        state=contract.RecoveryState.ACTIVE,
+                        refresh_row_count=1 + len(admitted_history),
+                        active_refresh_row_count=1,
+                        terminal_refresh_run_refs=admitted_history,
+                    )
+                return value
+
+            transport.observe_jobs = observe_jobs_after_refresh
+        transport.library_membership_ids = ui_game_ids
+        admitted_states = tuple((ref, "completed") for ref in admitted_history)
+        baseline = _baseline(
+            terminal_refresh_run_refs=admitted_history,
+            visible_refresh_row_count=len(admitted_history),
+            job_states=admitted_states,
+            library_membership_count=len(ui_game_ids),
+            library_membership_ids=ui_game_ids,
+            selected_root_ref=(
+                transport.expected_root_ref
+                if complete_source_profile
+                else "root-ref-synthetic"
+            ),
+        )
+        executor, transport, writer = self._executor(
+            scenario,
+            authorization_id=authorization_id,
+            baseline=baseline,
+            baseline_job_states=admitted_states,
+            transport=transport,
+            sleeper=lambda _seconds: None,
+            library_fixture_ids=ui_game_ids,
+        )
+        self._attach_inactive_trace(
+            executor,
+            membership_game_ids=(
+                ui_game_ids if product_game_ids is None else product_game_ids
+            ),
+            include_history=include_history,
+            progress_source_details=progress_source_details,
+            terminal_observed_run_id=terminal_observed_run_id,
+            terminal_state=terminal_state,
+            complete_source_profile=complete_source_profile,
+            retry_observer_operation=retry_observer_operation,
+            retry_observer_scope=retry_observer_scope,
+            retry_grant_changes=retry_grant_changes,
+            retry_wire_change=retry_wire_change,
+            query_version=query_version,
+            newly_eligible_root=newly_eligible_root,
+            admitted_history=admitted_history,
+            recovery_history=recovery_history,
+        )
+        return executor, transport, writer
+
+    def _bind_inactive_trace_to_session(self, executor):
+        trace = executor._inactive_trace
+        authorization = executor._session.authorization
+        executor._scenario_id = authorization.scenario_ids[0]
+        trace.bind_session(
+            scenario_id=executor._scenario_id,
+            session_id=executor._spec.session_id,
+            authorization_sha256=authorization.canonical_sha256,
+            artifact_sha256=authorization.apk_sha256,
+            plan_sha256=authorization.plan_sha256,
+            operation_ids=tuple(op.operation_id for op in authorization.operations),
+            host_authorization=authorization,
+            observer_authorization=trace._observer_authorization,
+        )
+        return trace
+
+    def _run_inactive_terminal_step(
+        self,
+        executor,
+        *,
+        terminal_observed_run_id: str | None = None,
+        omit_product: bool = False,
+        omit_ui: bool = False,
+        foreground: str = QUALIFICATION_PACKAGE,
+        state: contract.RecoveryState = contract.RecoveryState.COMPLETED,
+        timeout: bool = False,
+    ):
+        """Run only the admitted inactive terminal operation with injected sources."""
+        trace = self._bind_inactive_trace_to_session(executor)
+        authorization = executor._session.authorization
+        if omit_product:
+            trace._product_observation_provider = lambda _operation: ()
+        if omit_ui:
+            trace.capture_ui = lambda _operation, _observation: None
+
+        transport = executor._transport
+        transport.successor_state = state
+        transport.foreground = foreground
+        observed_run_id = terminal_observed_run_id or transport.successor
+        def observe_terminal_detail(_parent_ref, _timeout):
+            observed_state = (
+                contract.RecoveryState.ACTIVE
+                if transport.successor_stays_active
+                else state
+            )
+            return _detail(
+                observed_run_id,
+                observed_state,
+                progress=_progress(1, parent=observed_run_id),
+                retry=0,
+                source=transport.parent,
+            )
+
+        transport.observe_refresh_detail = observe_terminal_detail
+        original_process_observation = executor._observer.observe_process
+        process_sequence = 0
+
+        def observe_process_with_unique_source(package, process_timeout):
+            nonlocal process_sequence
+            process_sequence += 1
+            observed = original_process_observation(package, process_timeout)
+            return contract.ProcessAndForegroundObservation(
+                process_state=observed.process_state,
+                package_name=observed.package_name,
+                foreground_package=observed.foreground_package,
+                task_continuity_ref=observed.task_continuity_ref,
+                observer_ref=f"process-observer-{process_sequence}",
+            )
+
+        executor._observer.observe_process = observe_process_with_unique_source
+
+        operation = authorization.operations[-1]
+        spec = contract.JOB_LIFECYCLE_OPERATIONS[executor._scenario_id][-1]
+        executor._successor_ref = transport.successor
+        executor._attempted_index = spec.index - 1
+        executor._attempted_operation = operation
+        executor._attempted_outcome.reset()
+        if timeout:
+            now = [1.0]
+            executor._monotonic = lambda: now[0]
+            executor._sleeper = lambda _seconds: now.__setitem__(0, now[0] + 100.0)
+            transport.successor_stays_active = True
+        executor._base_time = NOW
+        executor._started = executor._monotonic()
+        try:
+            executor._dispatch(operation, spec)
+        except lifecycle_executor._JobLifecycleStop:
+            pass
+        return operation, trace
 
     def _force_stop_into(
         self,
@@ -4410,6 +5535,2547 @@ class ExecutorLifecycleTests(unittest.TestCase):
 
         executor._observe_detail = observe
 
+    def test_refresh_rechecks_prior_artifact_and_selected_destinations(self):
+        for scenario in ("AND-04", "AND-05"):
+            for index in (1, 2, 4, 6):
+                with self.subTest(scenario=scenario, index=index):
+                    executor, transport, _ = self._traced_executor(
+                        scenario, authorization_id=f"refresh-recheck-{scenario.lower()}-{index}",
+                    )
+                    trace = executor._inactive_trace
+                    gate = trace.g3_prerequisite
+                    missing = executor._session.authorization.operations[index - 1].operation_id
+
+                    def incomplete_gate():
+                        if index == 1:
+                            trace._os_artifact_events.clear()
+                        else:
+                            trace._ui_events = [
+                                event for event in trace.ui_events if event.operation_id != missing
+                            ]
+                        return gate()
+
+                    trace.g3_prerequisite = incomplete_gate
+                    result = executor.execute(now=NOW)
+                    self.assertEqual(result.completed_operations, 6)
+                    self.assertIs(trace.reduce().g3.outcome, evidence.AssertionOutcome.BLOCKED)
+                    self.assertEqual(transport.start_refresh_calls, 0)
+                    self.assertFalse(any(e.assertion_key.endswith("-07:intent") for e in trace.host_events))
+
+    def test_pre_stop_requires_the_earlier_source_receipts(self):
+        for index in (12, 15, 18, 19):
+            with self.subTest(index=index):
+                executor, transport, _ = self._traced_executor(
+                    "AND-05", complete_source_profile=True, authorization_id=f"guard-recheck-{index}",
+                )
+                trace = executor._inactive_trace
+                gate = trace.pre_effect_source_prerequisite
+
+                def incomplete_gate(operation):
+                    trace._ui_events = [
+                        event for event in trace.ui_events if event.operation_id != f"and-05-{index}"
+                    ]
+                    return gate(operation)
+
+                trace.pre_effect_source_prerequisite = incomplete_gate
+                result = executor.execute(now=NOW)
+                self.assertEqual(result.completed_operations, 20)
+                self.assertEqual(transport.force_stop_calls, 0)
+                self.assertEqual(transport.retry_calls, 0)
+                self.assertFalse(any(e.assertion_key == "and-05-21:intent" for e in trace.host_events))
+                self.assertIs(trace.reduce().g5.outcome, evidence.AssertionOutcome.BLOCKED)
+
+    def test_pre_stop_rechecks_required_product_and_host_receipts(self):
+        for source, index in (("P", 12), ("P", 15), ("P", 18), ("P", 19), ("H", 18)):
+            with self.subTest(source=source, index=index):
+                executor, transport, writer = self._traced_executor(
+                    "AND-05", complete_source_profile=True,
+                    authorization_id=f"guard-recheck-{source.lower()}-{index}",
+                )
+                trace = executor._inactive_trace
+                gate = trace.pre_effect_source_prerequisite
+                prior = f"and-05-{index}"
+                decisions = []
+
+                def incomplete_gate(operation):
+                    self.assertEqual(operation.operation_id, "and-05-20")
+                    if source == "P":
+                        events = trace._product_events
+                        rows = [e for e in events if e.operation_id == prior]
+                    else:
+                        events = trace._host_events
+                        rows = [e for e in events if e.assertion_key == prior + ":result"]
+                    self.assertEqual(len(rows), 1)
+                    events.remove(rows[0])
+                    decision = gate(operation)
+                    decisions.append((decision.outcome, decision.code))
+                    return decision
+
+                trace.pre_effect_source_prerequisite = incomplete_gate
+                result = executor.execute(now=NOW)
+                self.assertEqual(
+                    decisions, [(evidence.AssertionOutcome.BLOCKED, "pre_stop_prerequisite_unverified")],
+                    result.blocker,
+                )
+                self.assertEqual(result.completed_operations, 20, result.blocker)
+                self.assertEqual(transport.force_stop_calls, 0)
+                self.assertEqual(transport.retry_calls, 0)
+                self.assertFalse(any(e.assertion_key == "and-05-21:intent" for e in trace.host_events))
+                reduced = trace.reduce()
+                self.assertIs(reduced.g3.outcome, evidence.AssertionOutcome.PASSED)
+                self.assertIs(reduced.g5.outcome, evidence.AssertionOutcome.BLOCKED)
+                self._assert_operations_not_run(
+                    executor, writer, [f"and-05-{n}" for n in range(22, 46)],
+                )
+
+    def test_wrong_selected_destination_fails_before_refresh(self):
+        executor, transport, writer = self._traced_executor()
+        trace = executor._inactive_trace
+        observe = trace._ui_action_observation_provider
+
+        def selected_route(operation, action, target):
+            receipt = observe(operation, action, target)
+            return replace(receipt, selected_route="jobs") if action == "navigate_library" else receipt
+
+        trace._ui_action_observation_provider = selected_route
+        result = executor.execute(now=NOW)
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(transport.start_refresh_calls, 0)
+        self.assertIs(trace.reduce().g3.outcome, evidence.AssertionOutcome.FAILED)
+        self.assertIs(trace.reduce().g4.outcome, evidence.AssertionOutcome.NOT_RUN)
+        self._assert_operations_not_run(executor, writer, ["and-04-03", "and-04-07"])
+
+    def test_and05_wrong_library_destination_fails_before_refresh(self):
+        executor, transport, writer = self._traced_executor("AND-05", complete_source_profile=True)
+        trace = executor._inactive_trace
+        observe = trace._ui_action_observation_provider
+
+        def selected_route(operation, action, target):
+            receipt = observe(operation, action, target)
+            if operation.operation_id == "and-05-02":
+                return replace(receipt, selected_route="jobs")
+            return receipt
+
+        trace._ui_action_observation_provider = selected_route
+        result = executor.execute(now=NOW)
+        self.assertEqual(result.status, "failed", result.blocker)
+        self.assertTrue(self._assertion_recorded(
+            executor, writer, "and-05-02", "result", evidence.AssertionOutcome.FAILED,
+        ))
+        self.assertEqual(transport.start_refresh_calls, 0)
+        self.assertFalse(any(e.assertion_key == "and-05-07:intent" for e in trace.host_events))
+        reduced = trace.reduce()
+        self.assertIs(reduced.g3.outcome, evidence.AssertionOutcome.FAILED)
+        self.assertIs(reduced.g5.outcome, evidence.AssertionOutcome.NOT_RUN)
+        self._assert_operations_not_run(
+            executor, writer, [f"and-05-{n:02d}" for n in range(3, 46)],
+        )
+
+    def test_preflight_checks_admission_even_when_library_sources_agree(self):
+        executor, transport, _ = self._traced_executor(product_game_ids=("7" * 32,))
+        transport.library_membership_ids = ("7" * 32,)
+        executor.execute(now=NOW)
+        self.assertIs(executor.inactive_qualification_result.g3.outcome, evidence.AssertionOutcome.FAILED)
+        self.assertEqual(transport.start_refresh_calls, 0)
+
+    def test_preflight_accepts_positive_query_revision_with_fixed_identity_contract(self):
+        executor, transport, _ = self._traced_executor(query_version=2, complete_source_profile=True)
+        executor.execute(now=NOW)
+        self.assertIs(executor.inactive_qualification_result.g3.outcome, evidence.AssertionOutcome.PASSED)
+        self.assertEqual(transport.start_refresh_calls, 1)
+
+    def test_and05_recovered_history_requires_attributable_refresh_runs(self):
+        outcome = evidence.AssertionOutcome
+        other = "7" * 32
+        for case, expected in (
+            ("admitted", outcome.PASSED),
+            ("missing", outcome.BLOCKED),
+            ("inconsistent", outcome.BLOCKED),
+            ("wrong-parent", outcome.FAILED),
+            ("unattributed", outcome.BLOCKED),
+        ):
+            with self.subTest(case=case):
+                admitted = (other,) if case == "admitted" else ()
+                wrong_parent = case == "wrong-parent"
+
+                def recovered_jobs(original, detail):
+                    if case == "missing":
+                        return []
+                    # A different selected parent with reciprocal Retry links
+                    # contradicts recovery before any authorized Retry intent.
+                    parent_id = original["job"]["jobRunId"]
+                    extra = detail(
+                        other, "completed", "8" * 32, completed_units=3,
+                        retry_source=parent_id if wrong_parent else None,
+                    )
+                    if wrong_parent:
+                        original["operationDetail"]["detail"]["retrySuccessorJobRunId"] = other
+                        original["job"]["controls"]["canRetry"] = False
+                    return [original, extra]
+
+                executor, transport, writer = self._traced_executor(
+                    "AND-05", complete_source_profile=True,
+                    authorization_id=f"recovery-history-{case}",
+                    admitted_history=admitted, recovery_history=recovered_jobs,
+                )
+                self._run_and_05_with_force_stop(transport)
+                observe = transport.observe_jobs
+
+                def jobs(timeout):
+                    value = observe(timeout)
+                    if not transport.force_stop_calls or transport.retry_calls:
+                        return value
+                    if case in {"missing", "inconsistent"}:
+                        return value
+                    return replace(
+                        value, refresh_row_count=2,
+                        terminal_refresh_run_refs=(other, transport.parent),
+                        parent_run_ref=other if wrong_parent else transport.parent,
+                        state=contract.RecoveryState.COMPLETED if wrong_parent else value.state,
+                    )
+
+                transport.observe_jobs = jobs
+                result = executor.execute(now=NOW)
+                trace = executor._inactive_trace
+                reduced = trace.reduce()
+                self.assertIs(reduced.g3.outcome, outcome.PASSED, result.blocker)
+                self.assertEqual(executor._parent_ref, transport.parent)
+                history = trace._p_for(observer_successor.ObserverRetainedHistoryObservation, "and-05-31")
+                self.assertEqual(history.job_run_ids, () if case == "missing" else (transport.parent, other))
+                ui = trace._ui_for("and-05-31", contract.JobsSurfaceObservation)
+                self.assertEqual(ui.parent_run_ref, other if wrong_parent else transport.parent)
+                retry = expected is outcome.PASSED
+                intent = any(e.assertion_key == "and-05-35:intent" for e in trace.host_events)
+                missing_stops = [
+                    n for n in range(32, 46) if not retry and not self._assertion_recorded(
+                        executor, writer, f"and-05-{n}", "not-run", outcome.NOT_RUN,
+                    )
+                ]
+                actual = dict(
+                    recovered=trace._operation_outcome("and-05-31"), g5=reduced.g5.outcome,
+                    intent=intent, dispatch=transport.retry_calls, missing_not_run=missing_stops,
+                )
+                self.assertEqual(actual, dict(
+                    recovered=expected, g5=expected, intent=retry,
+                    dispatch=int(retry), missing_not_run=[],
+                ), (result.completed_operations, result.blocker, reduced.g5.code,
+                    trace._operation_source_result("and-05-31").code, actual))
+
+    def test_recovered_history_allows_retention_loss_of_unrelated_terminal_run(self):
+        executor, transport, _ = self._traced_executor(
+            "AND-05", complete_source_profile=True, admitted_history=("7" * 32,),
+        )
+        self._run_and_05_with_force_stop(transport)
+        result = executor.execute(now=NOW)
+        self.assertEqual(result.completed_operations, 45, result.blocker)
+        self.assertEqual(transport.retry_calls, 1)
+        reduced = executor.inactive_qualification_result
+        self.assertIs(reduced.g3.outcome, evidence.AssertionOutcome.PASSED)
+        self.assertIs(reduced.g5.outcome, evidence.AssertionOutcome.PASSED)
+
+    def test_recovered_history_distinguishes_resume_from_unattributed_activity(self):
+        outcome = evidence.AssertionOutcome
+        other = "7" * 32
+        for case, expected in (
+            ("original-active", outcome.FAILED),
+            ("unattributed-active", outcome.BLOCKED),
+            ("changed-terminal", outcome.BLOCKED),
+        ):
+            with self.subTest(case=case):
+                def recovered(original, detail):
+                    if case == "original-active":
+                        return [detail(
+                            original["job"]["jobRunId"], "running",
+                            original["operationDetail"]["detail"]["scanRuns"][0]["scanRunId"],
+                            completed_units=2,
+                        )]
+                    state = "running" if case == "unattributed-active" else "abandoned"
+                    return [original, detail(other, state, "8" * 32, completed_units=2)]
+
+                executor, transport, writer = self._traced_executor(
+                    "AND-05", complete_source_profile=True, authorization_id=f"history-{case}",
+                    admitted_history=(other,) if case == "changed-terminal" else (),
+                    recovery_history=recovered,
+                )
+                self._run_and_05_with_force_stop(transport)
+                observe = transport.observe_jobs
+
+                def jobs(timeout):
+                    value = observe(timeout)
+                    if not transport.force_stop_calls or case == "original-active":
+                        return value
+                    active = case == "unattributed-active"
+                    return replace(
+                        value, refresh_row_count=2, active_refresh_row_count=int(active),
+                        terminal_refresh_run_refs=(transport.parent,) if active else (other, transport.parent),
+                    )
+
+                transport.observe_jobs = jobs
+                result = executor.execute(now=NOW)
+                trace = executor._inactive_trace
+                self.assertEqual(result.completed_operations, 30, result.blocker)
+                self.assertIs(trace._operation_outcome("and-05-31"), expected)
+                reduced = trace.reduce()
+                self.assertIs(reduced.g3.outcome, outcome.PASSED)
+                self.assertIs(reduced.g5.outcome, expected)
+                self.assertEqual(transport.retry_calls, 0)
+                self.assertFalse(any(e.assertion_key == "and-05-35:intent" for e in trace.host_events))
+                self._assert_operations_not_run(
+                    executor, writer, [f"and-05-{n}" for n in range(32, 46)],
+                )
+
+    def test_recovery_and_retry_recheck_bound_history_sources(self):
+        outcome = evidence.AssertionOutcome
+        for boundary, prior, source in ((31, 19, "P"), (35, 31, "P"), (35, 31, "H")):
+            with self.subTest(boundary=boundary, prior=prior, source=source):
+                executor, transport, writer = self._traced_executor(
+                    "AND-05", complete_source_profile=True,
+                    authorization_id=f"history-recheck-{boundary}-{source.lower()}",
+                )
+                self._run_and_05_with_force_stop(transport)
+                trace = executor._inactive_trace
+                gate = (trace.operation_source_prerequisite if boundary == 31
+                        else trace.pre_effect_source_prerequisite)
+                decisions = []
+
+                def check(operation):
+                    if operation.operation_id != f"and-05-{boundary}":
+                        return gate(operation)
+                    if source == "H":
+                        events = trace._host_events
+                        rows = [e for e in events if e.assertion_key == f"and-05-{prior}:result"]
+                    else:
+                        events = trace._product_events
+                        rows = [e for e in events if e.operation_id == f"and-05-{prior}"]
+                    self.assertEqual(len(rows), 1)
+                    events.remove(rows[0])
+                    decision = gate(operation)
+                    decisions.append(decision.outcome)
+                    return decision
+
+                if boundary == 31:
+                    trace.operation_source_prerequisite = check
+                else:
+                    trace.pre_effect_source_prerequisite = check
+                result = executor.execute(now=NOW)
+                self.assertEqual(decisions, [outcome.BLOCKED], result.blocker)
+                self.assertEqual(result.completed_operations, boundary - 1, result.blocker)
+                self.assertEqual(transport.retry_calls, 0)
+                self.assertFalse(any(e.assertion_key == "and-05-35:intent" for e in trace.host_events))
+                reduced = trace.reduce()
+                self.assertIs(reduced.g3.outcome, outcome.PASSED)
+                self.assertIs(reduced.g5.outcome, outcome.BLOCKED)
+                self._assert_operations_not_run(
+                    executor, writer, [f"and-05-{n}" for n in range(boundary + 1, 46)],
+                )
+
+    def test_and05_accepts_positive_query_revision_with_fixed_identity_contract(self):
+        executor, transport, _ = self._traced_executor(
+            "AND-05", query_version=2, complete_source_profile=True,
+        )
+        self._run_and_05_with_force_stop(transport)
+        result = executor.execute(now=NOW)
+        self.assertEqual(result.completed_operations, 45, result.blocker)
+        self.assertEqual(transport.start_refresh_calls, 1)
+        reduced = executor.inactive_qualification_result
+        self.assertIs(reduced.g3.outcome, evidence.AssertionOutcome.PASSED)
+        self.assertIs(reduced.g5.outcome, evidence.AssertionOutcome.PASSED)
+
+    def test_and05_retry_accepts_reordered_roots_with_new_eligibility(self):
+        second = "7" * 32
+        executor, transport, _ = self._traced_executor(
+            "AND-05", complete_source_profile=True, newly_eligible_root=second,
+        )
+        self._run_and_05_with_force_stop(transport)
+        first = transport.expected_root_ref
+        observe = executor._observer.observe_identity
+
+        def identity(parent, timeout):
+            value = observe(parent, timeout)
+            source = replace(value, requested_root_refs=(first, second), excluded_root_refs=(second,))
+            if value.successor_run_ref is None:
+                return source
+            return replace(
+                source,
+                successor_requested_root_refs=(second, first),
+                successor_admitted_root_refs=(first, second),
+                successor_scan_run_relations=value.successor_scan_run_relations + (
+                    contract.ScanRunRelation(
+                        parent_run_ref=transport.successor, scan_run_ref="6" * 32, root_ref=second,
+                    ),
+                ),
+            )
+
+        executor._observer.observe_identity = identity
+        result = executor.execute(now=NOW)
+        self.assertEqual(result.completed_operations, 45, result.blocker)
+        self.assertEqual(transport.retry_calls, 1)
+        trace = executor._inactive_trace
+        source = trace._p_for(observer_successor.ObserverJobDetailObservation, "and-05-19")
+        self.assertEqual(source.requested_root_ids, (first, second))
+        self.assertEqual(source.admitted_root_ids, (first,))
+        self.assertEqual(source.exclusions[0].library_root_id, second)
+        self.assertEqual(source.exclusions[0].reason, "no_longer_configured")
+        for operation in ("and-05-36", "and-05-37"):
+            successor = trace._p_for(observer_successor.ObserverJobDetailObservation, operation)
+            self.assertEqual(successor.requested_root_ids, (second, first))
+            self.assertEqual(set(successor.admitted_root_ids), {first, second})
+            self.assertEqual(successor.exclusions, ())
+            self.assertTrue(set(source.scan_run_ids).isdisjoint(successor.scan_run_ids))
+            self.assertEqual(
+                {row[:3] for row in successor.scan_run_relations},
+                {(transport.trace_successor_scan_run_id, transport.successor, first),
+                 ("6" * 32, transport.successor, second)},
+            )
+            self.assertTrue(trace._host_result_event(operation))
+        reduced = trace.reduce()
+        self.assertIs(reduced.g3.outcome, evidence.AssertionOutcome.PASSED)
+        self.assertIs(reduced.g5.outcome, evidence.AssertionOutcome.PASSED)
+
+    def test_inactive_progress_rejects_a_different_first_parent(self):
+        foreign = "7" * 32
+        executor, transport, writer = self._traced_executor(
+            complete_source_profile=True,
+            progress_source_details={"and-04-09": (foreign, 1), "and-04-10": ("e" * 32, 2)},
+        )
+        transport.observe_refresh_progress = lambda parent, timeout: _progress(1, parent=foreign)
+        self.assertEqual(executor.execute(now=NOW).status, "failed")
+        self.assertIs(executor.inactive_qualification_result.g4.outcome, evidence.AssertionOutcome.FAILED)
+        self._assert_operations_not_run(executor, writer, ["and-04-10"])
+
+    def test_retry_requires_fresh_product_eligibility(self):
+        def unavailable(_request, response):
+            response["outcome"]["result"]["job"]["controls"]["canRetry"] = False
+
+        executor, transport, writer = self._traced_executor(
+            "AND-05", complete_source_profile=True, retry_wire_change=unavailable,
+        )
+        self._run_and_05_with_force_stop(transport)
+        result = executor.execute(now=NOW)
+        self.assertEqual(result.completed_operations, 34)
+        self.assertEqual(transport.retry_calls, 0)
+        self.assertNotIn("and-05-35:intent", [e.assertion_key for e in executor._inactive_trace.host_events])
+        self._assert_operations_not_run(executor, writer, ["and-05-36", "and-05-45"])
+
+    def test_terminal_claims_require_support_before_the_host_verdict(self):
+        executor, _, _ = self._terminal_scenario(
+            "terminal-order", state=contract.RecoveryState.COMPLETED,
+        )
+        trace = executor._inactive_trace
+        self.assertIs(trace.reduce().g5.outcome, evidence.AssertionOutcome.PASSED)
+        product = next(event for event in trace.product_events if event.operation_id == "and-05-45")
+        trace._host_events = [
+            replace(event, host_monotonic_ns=product.host_received_monotonic_ns)
+            if event.assertion_key == "and-05-45:terminal" else event
+            for event in trace.host_events
+        ]
+        reduced = trace.reduce()
+        self.assertIs(reduced.g5.outcome, evidence.AssertionOutcome.BLOCKED)
+        self.assertIs(reduced.terminal_observation.outcome, evidence.AssertionOutcome.BLOCKED)
+        self.assertIs(reduced.retry_success.outcome, evidence.AssertionOutcome.BLOCKED)
+
+    def test_inactive_trace_blocks_incomplete_prerequisites_before_refresh(self):
+        cases = (
+            {
+                "authorization_id": "inactive-trace-missing-history",
+                "include_history": False,
+                "ambiguous_ui": False,
+            },
+            {
+                "authorization_id": "inactive-trace-ambiguous-membership",
+                "include_history": True,
+                "ambiguous_ui": True,
+            },
+        )
+        for case in cases:
+            with self.subTest(case=case["authorization_id"]):
+                executor, transport, _writer = self._traced_executor(
+                    include_history=case["include_history"],
+                    authorization_id=case["authorization_id"],
+                )
+                if case["ambiguous_ui"]:
+                    transport.membership_identity_available = False
+
+                result = executor.execute(now=NOW)
+                reduced = executor.inactive_qualification_result
+                self.assertIsNotNone(reduced)
+                self.assertIs(reduced.g3.outcome, evidence.AssertionOutcome.BLOCKED)
+                self.assertIs(reduced.g4.outcome, evidence.AssertionOutcome.NOT_RUN)
+                self.assertEqual(transport.start_refresh_calls, 0)
+                self.assertEqual(result.status, "blocked")
+                self.assertEqual(
+                    result.completed_operations,
+                    4 if not case["include_history"] else 6,
+                )
+                self.assertNotIn(
+                    "and-04-07:intent",
+                    [event.assertion_key for event in executor._inactive_trace.host_events],
+                )
+                self.assertIn(
+                    "and-04-08:not-run",
+                    [event.assertion_key for event in executor._inactive_trace.host_events],
+                )
+                self.assertEqual(
+                    executor._inactive_trace._operation_outcome("and-04-07"),
+            evidence.AssertionOutcome.NOT_RUN
+            if not case["include_history"]
+            else evidence.AssertionOutcome.BLOCKED,
+                )
+                self.assertEqual(result.total_operations, 31)
+
+    def test_invalid_successor_authority_does_not_enable_the_inactive_executor(self):
+        def run(authorization_id, trace_kind):
+            executor, transport, writer = self._executor(
+                "AND-05", authorization_id=authorization_id
+            )
+            self._run_and_05_with_force_stop(transport)
+            trace = None
+            if trace_kind == "missing":
+                trace = lifecycle_trace.InactiveQualificationTrace()
+            elif trace_kind == "mismatched":
+                source_executor, _source_transport, _source_writer = self._traced_executor(
+                    "AND-05", authorization_id=authorization_id + "-other-session"
+                )
+                trace = source_executor._inactive_trace
+            executor._inactive_trace = trace
+
+            result = executor.execute(now=NOW)
+            signature = tuple(
+                (kind, value)
+                for kind, value in writer.events
+                if kind != "open"
+            )
+            return executor, transport, writer, result, trace, signature
+
+        legacy = run("legacy-terminal-parity", "absent")
+        for trace_kind in ("missing", "mismatched"):
+            with self.subTest(trace_kind=trace_kind):
+                candidate = run(f"legacy-terminal-parity-{trace_kind}", trace_kind)
+                executor, transport, writer, result, trace, signature = candidate
+                legacy_executor, legacy_transport, legacy_writer, legacy_result, _, legacy_signature = legacy
+                self.assertIsNone(executor._inactive_trace)
+                self.assertEqual(result.status, legacy_result.status)
+                self.assertEqual(
+                    result.completed_operations, legacy_result.completed_operations
+                )
+                self.assertEqual(transport.retry_calls, legacy_transport.retry_calls)
+                self.assertEqual(
+                    transport.successor_detail_observations,
+                    legacy_transport.successor_detail_observations,
+                )
+                self.assertEqual(signature, legacy_signature)
+                self.assertEqual(
+                    [outcome for _key, outcome in writer.assertion_keys],
+                    [outcome for _key, outcome in legacy_writer.assertion_keys],
+                )
+                self.assertTrue(self._assertion_recorded(
+                    executor, writer, "and-05-45", "terminal",
+                    evidence.AssertionOutcome.PASSED,
+                ))
+                self.assertTrue(self._assertion_recorded(
+                    executor, writer, "and-05-45", "result",
+                    evidence.AssertionOutcome.PASSED,
+                ))
+                self.assertFalse(
+                    self._successor_terminal_keys(executor, writer, "retry-success")
+                )
+                self.assertEqual(transport.force_stop_calls, legacy_transport.force_stop_calls)
+                if trace is not None:
+                    self.assertTrue(trace._binding_error)
+
+    def test_inactive_pre_stop_source_gate_blocks_force_stop_dispatch(self):
+        executor, transport, _writer = self._traced_executor(
+            "AND-05", authorization_id="inactive-pre-stop-source-gate"
+        )
+        self._bind_inactive_trace_to_session(executor)
+        authorization = executor._session.authorization
+        operation = authorization.operations[20]
+        spec = contract.JOB_LIFECYCLE_OPERATIONS["AND-05"][20]
+        executor._attempted_index = spec.index - 1
+        executor._attempted_operation = operation
+        executor._planned_operations = authorization.operations
+        executor._base_time = NOW
+        executor._started = executor._monotonic()
+        executor._verify_effect_target = lambda *_args, **_kwargs: None
+
+        try:
+            executor._dispatch(operation, spec)
+        except lifecycle_executor._JobLifecycleStop:
+            pass
+
+        outcomes = {
+            event.assertion_key: event.outcome
+            for event in executor._inactive_trace.host_events
+        }
+        self.assertIs(
+            outcomes.get("and-05-21:pre_effect_product_evidence_incomplete"),
+            evidence.AssertionOutcome.BLOCKED,
+        )
+        self.assertNotIn("and-05-21:intent", outcomes)
+        self.assertEqual(transport.force_stop_calls, 0)
+        self.assertEqual(transport.retry_calls, 0)
+
+    def test_inactive_source_requirements_match_every_normative_crosswalk_row(self):
+        crosswalk = (
+            Path(__file__).resolve().parents[2]
+            / "docs/qualification/android-job-lifecycle.md"
+        )
+        observed = {}
+        for line in crosswalk.read_text(encoding="utf-8").splitlines():
+            if not line.startswith(("| AND-04-", "| AND-05-")):
+                continue
+            columns = [column.strip() for column in line.strip("|").split("|")]
+            operation_id = columns[0].lower()
+            source_column = columns[6]
+            sources = set()
+            for segment in source_column.split(";"):
+                source_token = segment.strip().lstrip("*` ").split(maxsplit=1)[0]
+                if source_token and all(char in "PUOH/+" for char in source_token):
+                    sources.update(source_token.replace("/", "").replace("+", ""))
+            observed[operation_id] = "".join(
+                source for source in "PUO" if source in sources
+            )
+
+        self.assertEqual(len(observed), 76)
+        self.assertEqual(observed, lifecycle_trace._SOURCE_REQUIREMENTS)
+
+    def test_refresh_product_observation_follows_admitted_refresh_dispatch(self):
+        for scenario, group_name, total_operations in (
+            ("AND-04", "g4", 31),
+            ("AND-05", "g5", 45),
+        ):
+            with self.subTest(scenario=scenario):
+                executor, transport, _writer = self._traced_executor(
+                    scenario,
+                    parent_run_id="e" * 32,
+                    progress_source_details={
+                        scenario.lower() + "-08": ("e" * 32, 1)
+                    },
+                    authorization_id=f"refresh-source-timing-{scenario.lower()}",
+                )
+                trace = executor._inactive_trace
+                original_provider = trace._product_observation_provider
+                operation_id = scenario.lower() + "-08"
+                refresh_dispatch_counts = []
+
+                def product_observations(operation):
+                    if operation.operation_id == operation_id:
+                        refresh_dispatch_counts.append(
+                            transport.start_refresh_calls
+                        )
+                    return original_provider(operation)
+
+                trace._product_observation_provider = product_observations
+                result = executor.execute(now=NOW)
+                reduced = executor.inactive_qualification_result
+
+                self.assertEqual(transport.start_refresh_calls, 1)
+                self.assertEqual(refresh_dispatch_counts, [1])
+                self.assertEqual(result.total_operations, total_operations)
+                self.assertIsNotNone(reduced)
+                self.assertIs(
+                    reduced.g3.outcome, evidence.AssertionOutcome.PASSED
+                )
+                self.assertIs(
+                    getattr(reduced, group_name).outcome,
+                    evidence.AssertionOutcome.BLOCKED,
+                )
+
+    def test_inactive_progress_pair_passes_with_correlated_p_u_h_sources(self):
+        parent_run_id = "e" * 32
+        executor, transport, _writer = self._traced_executor(
+            parent_run_id=parent_run_id,
+            progress_source_details={
+                "and-04-08": (parent_run_id, 1),
+                "and-04-09": (parent_run_id, 1),
+                "and-04-10": (parent_run_id, 2),
+            },
+            authorization_id="inactive-progress-source-pair",
+        )
+
+        result = executor.execute(now=NOW)
+        trace = executor._inactive_trace
+        operation_ids = ("and-04-09", "and-04-10")
+
+        self.assertEqual(transport.start_refresh_calls, 1)
+        self.assertEqual(transport.progress_calls, 2)
+        self.assertEqual(result.total_operations, 31)
+        self.assertTrue(trace._progress_pair_complete(operation_ids))
+        self.assertIs(
+            trace._group_outcome(operation_ids, code_prefix="g4_progress").outcome,
+            evidence.AssertionOutcome.PASSED,
+        )
+        self.assertIs(
+            trace._operation_source_result("and-04-07").outcome,
+            evidence.AssertionOutcome.PASSED,
+        )
+        self.assertTrue(trace._operation_sources_complete("and-04-07"))
+        self.assertIs(
+            trace._group_outcome(
+                ("and-04-07",), code_prefix="g4_post_refresh_source"
+            ).outcome,
+            evidence.AssertionOutcome.PASSED,
+        )
+        self.assertTrue(any(
+            event.operation_id == "and-04-02" for event in trace.ui_events
+        ))
+        self.assertTrue(any(
+            event.operation_id == "and-04-08"
+            and type(event.observation)
+            is observer_successor.ObserverJobDetailObservation
+            for event in trace.product_events
+        ))
+        self.assertTrue(any(
+            event.operation_id == "and-04-08"
+            and type(event.observation)
+            is contract.JobsSurfaceObservation
+            for event in trace.ui_events
+        ))
+        self.assertFalse(any(
+            event.operation_id == "and-04-07"
+            and type(event.observation)
+            in {
+                observer_successor.ObserverJobDetailObservation,
+                contract.JobsSurfaceObservation,
+            }
+            for event in (*trace.product_events, *trace.ui_events)
+        ))
+        for operation_id in operation_ids:
+            product = trace._p_for(
+                observer_successor.ObserverJobDetailObservation, operation_id
+            )
+            ui = trace._ui_for(
+                operation_id, contract.RefreshProgressFacts
+            )
+            host = next(
+                event for event in trace.host_events
+                if event.operation_id == operation_id
+                and event.assertion_key == operation_id + ":result"
+            )
+            product_event = next(
+                event for event in trace.product_events
+                if event.operation_id == operation_id
+                and event.observation is product
+            )
+            ui_event = next(
+                event for event in trace.ui_events
+                if event.operation_id == operation_id
+                and event.observation is ui
+            )
+            self.assertEqual(product.job_run_id, parent_run_id)
+            self.assertEqual(ui.parent_run_ref, parent_run_id)
+            self.assertEqual(product_event.session_id, ui_event.session_id)
+            self.assertEqual(product_event.artifact_sha256, ui_event.artifact_sha256)
+            self.assertLess(
+                product_event.host_received_monotonic_ns,
+                ui_event.host_received_monotonic_ns,
+            )
+            self.assertLess(ui_event.host_received_monotonic_ns, host.host_monotonic_ns)
+            self.assertTrue(trace._event_in_operation_window(
+                operation_id, product_event.host_received_monotonic_ns
+            ))
+
+    def test_and05_progress_pair_passes_with_correlated_p_u_h_sources(self):
+        scenario = contract.JOB_LIFECYCLE_SCENARIO_AND_05
+        scenario_prefix = scenario.lower()
+        parent_run_id = "e" * 32
+        executor, transport, _writer = self._traced_executor(
+            scenario,
+            parent_run_id=parent_run_id,
+            progress_source_details={
+                f"{scenario_prefix}-08": (parent_run_id, 1),
+                f"{scenario_prefix}-09": (parent_run_id, 1),
+                f"{scenario_prefix}-10": (parent_run_id, 2),
+            },
+            authorization_id="inactive-and05-progress-source-pair",
+        )
+
+        result = executor.execute(now=NOW)
+        trace = executor._inactive_trace
+        operation_ids = (f"{scenario_prefix}-09", f"{scenario_prefix}-10")
+
+        self.assertEqual(transport.progress_calls, 2)
+        self.assertEqual(result.total_operations, 45)
+        self.assertTrue(trace._progress_pair_complete(operation_ids))
+        self.assertIs(
+            trace._group_outcome(operation_ids, code_prefix="g5_progress").outcome,
+            evidence.AssertionOutcome.PASSED,
+        )
+        self.assertIs(
+            trace._operation_source_result(f"{scenario_prefix}-07").outcome,
+            evidence.AssertionOutcome.PASSED,
+        )
+        self.assertTrue(
+            trace._operation_sources_complete(f"{scenario_prefix}-07")
+        )
+        self.assertIs(
+            trace._group_outcome(
+                (f"{scenario_prefix}-07",),
+                code_prefix="g5_post_refresh_source",
+            ).outcome,
+            evidence.AssertionOutcome.PASSED,
+        )
+        self.assertFalse(any(
+            event.operation_id == f"{scenario_prefix}-07"
+            and type(event.observation)
+            in {
+                observer_successor.ObserverJobDetailObservation,
+                contract.JobsSurfaceObservation,
+            }
+            for event in (*trace.product_events, *trace.ui_events)
+        ))
+
+    def test_inactive_source_append_failure_after_g3_blocks_both_groups(self):
+        for scenario, group_name in (("AND-04", "g4"), ("AND-05", "g5")):
+            with self.subTest(scenario=scenario):
+                executor, transport, writer = self._traced_executor(
+                    scenario,
+                    authorization_id=f"inactive-source-append-{scenario.lower()}",
+                )
+                operation_id = f"{scenario.lower()}-07"
+                original_append = executor._append_assertion
+                append_failed = False
+
+                def fail_refresh_result(key, outcome, *, measurements=()):
+                    nonlocal append_failed
+                    if key == operation_id + ":result" and not append_failed:
+                        append_failed = True
+                        writer.fail_next_assertion = True
+                    return original_append(
+                        key, outcome, measurements=measurements
+                    )
+
+                executor._append_assertion = fail_refresh_result
+                execution = executor.execute(now=NOW)
+                result = executor.inactive_qualification_result
+
+                self.assertTrue(append_failed)
+                self.assertEqual(execution.status, "blocked")
+                self.assertIs(result.g3.outcome, evidence.AssertionOutcome.PASSED)
+                self.assertIs(
+                    getattr(result, group_name).outcome,
+                    evidence.AssertionOutcome.BLOCKED,
+                )
+                self.assertFalse(executor._inactive_trace._append_integrity)
+                self.assertEqual(transport.start_refresh_calls, 1)
+                self.assertEqual(transport.force_stop_calls, 0)
+                self.assertEqual(transport.retry_calls, 0)
+
+    def test_post_refresh_source_correlation_rejects_pre_effect_samples(self):
+        for source_kind in ("P", "U"):
+            with self.subTest(source_kind=source_kind):
+                parent_run_id = "e" * 32
+                executor, _transport, _writer = self._traced_executor(
+                    parent_run_id=parent_run_id,
+                    progress_source_details={
+                        "and-04-08": (parent_run_id, 1),
+                        "and-04-09": (parent_run_id, 1),
+                        "and-04-10": (parent_run_id, 2),
+                    },
+                    authorization_id=f"early-post-refresh-{source_kind.lower()}",
+                )
+                executor.execute(now=NOW)
+                trace = executor._inactive_trace
+                effect = next(
+                    event for event in trace.host_events
+                    if event.operation_id == "and-04-07"
+                    and event.assertion_key == "and-04-07:result"
+                )
+                if source_kind == "P":
+                    events = trace._product_events
+                    index = next(
+                        index for index, event in enumerate(events)
+                        if event.operation_id == "and-04-08"
+                    )
+                else:
+                    events = trace._ui_events
+                    index = next(
+                        index for index, event in enumerate(events)
+                        if event.operation_id == "and-04-08"
+                        and type(event.observation) is contract.JobsSurfaceObservation
+                    )
+                events[index] = replace(
+                    events[index],
+                    host_received_monotonic_ns=effect.host_monotonic_ns,
+                )
+
+                self.assertEqual(
+                    trace._operation_outcome("and-04-07"),
+                    evidence.AssertionOutcome.PASSED,
+                )
+                self.assertIs(
+                    trace._group_outcome(
+                        ("and-04-07",), code_prefix="g4_post_refresh_timing"
+                    ).outcome,
+                    evidence.AssertionOutcome.BLOCKED,
+                )
+
+    def test_inactive_progress_pair_blocks_missing_or_misbound_source(self):
+        parent_run_id = "e" * 32
+        cases = (
+            (
+                "missing-arrival-P",
+                {
+                    "and-04-09": (parent_run_id, 1),
+                    "and-04-10": (parent_run_id, 2),
+                },
+                None,
+                "and-04-08",
+            ),
+            (
+                "missing-first-P",
+                {
+                    "and-04-08": (parent_run_id, 1),
+                    "and-04-10": (parent_run_id, 2),
+                },
+                None,
+                "and-04-09",
+            ),
+            ("misbound-second-P", {
+                "and-04-08": (parent_run_id, 1),
+                "and-04-09": (parent_run_id, 1),
+                "and-04-10": ("f" * 32, 2),
+            }, None, "and-04-10"),
+            ("misbound-second-U", {
+                "and-04-08": (parent_run_id, 1),
+                "and-04-09": (parent_run_id, 1),
+                "and-04-10": (parent_run_id, 2),
+            }, "and-04-10", "and-04-10"),
+        )
+        for index, (name, product_details, misbound_ui_operation,
+                    expected_unpassed_operation) in enumerate(cases):
+            with self.subTest(name=name):
+                executor, transport, _writer = self._traced_executor(
+                    parent_run_id=parent_run_id,
+                    progress_source_details=product_details,
+                    authorization_id=f"inactive-progress-source-blocked-{index}",
+                )
+                if misbound_ui_operation is not None:
+                    observe_progress = transport.observe_refresh_progress
+
+                    def misbind_second_ui(parent_ref, timeout):
+                        value = observe_progress(parent_ref, timeout)
+                        if transport.progress_calls == 2:
+                            return replace(value, parent_run_ref="f" * 32)
+                        return value
+
+                    transport.observe_refresh_progress = misbind_second_ui
+
+                result = executor.execute(now=NOW)
+                trace = executor._inactive_trace
+                outcome = trace._group_outcome(
+                    ("and-04-09", "and-04-10"), code_prefix="g4_progress"
+                )
+
+                self.assertIs(
+                    outcome.outcome, evidence.AssertionOutcome.BLOCKED
+                )
+                self.assertEqual(result.total_operations, 31)
+                self.assertEqual(transport.start_refresh_calls, 1)
+                self.assertEqual(transport.force_stop_calls, 0)
+                self.assertIs(
+                    trace._operation_outcome(expected_unpassed_operation),
+                    evidence.AssertionOutcome.BLOCKED,
+                )
+                blocked_index = int(expected_unpassed_operation.rsplit("-", 1)[1])
+                for operation_number in range(blocked_index + 1, 12):
+                    self.assertIs(
+                        trace._operation_outcome(
+                            f"and-04-{operation_number:02d}"
+                        ),
+                        evidence.AssertionOutcome.NOT_RUN,
+                    )
+
+    def test_inactive_trace_fails_complete_membership_contradiction_before_refresh(self):
+        executor, transport, writer = self._traced_executor(
+            ui_game_ids=("b" * 32,),
+            product_game_ids=("a" * 32,),
+            authorization_id="inactive-trace-membership-contradiction",
+        )
+
+        result = executor.execute(now=NOW)
+        reduced = executor.inactive_qualification_result
+        self.assertIsNotNone(reduced)
+        self.assertIs(reduced.g3.outcome, evidence.AssertionOutcome.FAILED)
+        self.assertIs(reduced.g4.outcome, evidence.AssertionOutcome.NOT_RUN)
+        self.assertEqual(transport.start_refresh_calls, 0)
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.completed_operations, 6)
+        self.assertEqual(
+            executor._inactive_trace._operation_outcome("and-04-07"),
+            evidence.AssertionOutcome.FAILED,
+        )
+        self.assertNotIn(
+            "and-04-07:intent",
+            [event.assertion_key for event in executor._inactive_trace.host_events],
+        )
+        self.assertIn(
+            "and-04-08:not-run",
+            [event.assertion_key for event in executor._inactive_trace.host_events],
+        )
+        self.assertEqual(result.total_operations, 31)
+
+    def test_jobs_preflight_history_mismatch_blocks_before_refresh(self):
+        executor, transport, _writer = self._traced_executor(
+            authorization_id="inactive-trace-jobs-preflight-mismatch"
+        )
+        observed_jobs = executor._observe_jobs
+        preflight_id = executor._session.authorization.operations[4].operation_id
+
+        def mismatch_preflight(operation):
+            observed = observed_jobs(operation)
+            if operation.operation_id == preflight_id:
+                return replace(
+                    observed,
+                    refresh_row_count=1,
+                    terminal_refresh_run_refs=("unadmitted-terminal-job",),
+                )
+            return observed
+
+        executor._observe_jobs = mismatch_preflight
+        execution = executor.execute(now=NOW)
+        reduced = executor.inactive_qualification_result
+
+        self.assertEqual(execution.status, "blocked")
+        self.assertEqual(execution.completed_operations, 4)
+        self.assertEqual(execution.total_operations, 31)
+        self.assertIn("preflight Jobs history", execution.blocker)
+        self.assertIs(reduced.g3.outcome, evidence.AssertionOutcome.BLOCKED)
+        self.assertIs(reduced.g4.outcome, evidence.AssertionOutcome.NOT_RUN)
+        self.assertEqual(transport.start_refresh_calls, 0)
+        self.assertFalse(any(
+            event.assertion_key == "and-04-07:intent"
+            for event in executor._inactive_trace.host_events
+        ))
+
+    def test_g3_classifies_complete_jobs_history_mismatch_as_blocked(self):
+        executor, _transport, _writer = self._traced_executor(
+            authorization_id="inactive-trace-jobs-g3-mismatch"
+        )
+        executor.execute(now=NOW)
+        trace = executor._inactive_trace
+        jobs_id = executor._session.authorization.operations[4].operation_id
+        for index, event in enumerate(trace._ui_events):
+            if event.operation_id == jobs_id:
+                changed = replace(
+                    event.observation,
+                    refresh_row_count=1,
+                    terminal_refresh_run_refs=("unadmitted-terminal-job",),
+                )
+                trace._ui_events[index] = replace(
+                    event,
+                    observation=changed,
+                    source_sha256=changed.digest(),
+                )
+                break
+        else:
+            self.fail("Jobs preflight UI evidence was not captured")
+
+        result = trace.g3_prerequisite()
+
+        self.assertIs(result.outcome, evidence.AssertionOutcome.BLOCKED)
+        self.assertEqual(result.code, "g3_jobs_preflight_history_mismatch")
+
+    def test_inactive_trace_reduces_independent_and_groups_and_retry_outcomes(self):
+        and_04_executor, _and_04_transport, _and_04_writer = self._traced_executor(
+            "AND-04",
+            authorization_id="inactive-trace-and04-authorization",
+        )
+        and_04_result = and_04_executor.execute(now=NOW)
+
+        and_05_executor, and_05_transport, _and_05_writer = self._traced_executor(
+            "AND-05",
+            authorization_id="inactive-trace-and05-authorization",
+        )
+        and_05_transport.successor_state = contract.RecoveryState.FAILED
+        self._run_and_05_with_force_stop(and_05_transport)
+        and_05_result = and_05_executor.execute(now=NOW)
+
+        reduced_04 = and_04_executor.inactive_qualification_result
+        reduced_05 = and_05_executor.inactive_qualification_result
+        self.assertIsNotNone(reduced_04)
+        self.assertIsNotNone(reduced_05)
+        pair = lifecycle_trace.reduce_inactive_qualification_pair(
+            reduced_04, reduced_05
+        )
+
+        self.assertEqual(pair.artifact_sha256, reduced_04.artifact_sha256)
+        self.assertEqual(and_04_result.completed_operations, 7)
+        self.assertEqual(and_04_result.total_operations, 31)
+        self.assertEqual(and_05_result.completed_operations, 7)
+        self.assertEqual(and_05_result.total_operations, 45)
+        self.assertIs(pair.and_04_g3.outcome, evidence.AssertionOutcome.PASSED)
+        self.assertIs(pair.and_04_g4.outcome, evidence.AssertionOutcome.BLOCKED)
+        self.assertIs(pair.and_05_g3.outcome, evidence.AssertionOutcome.PASSED)
+        self.assertIs(pair.and_05_g5.outcome, evidence.AssertionOutcome.BLOCKED)
+        self.assertIs(
+            pair.terminal_observation.outcome,
+            evidence.AssertionOutcome.NOT_RUN,
+        )
+        self.assertIs(pair.retry_success.outcome, evidence.AssertionOutcome.NOT_RUN)
+        self.assertEqual(and_05_result.completed_operations, 7)
+        self.assertEqual(and_05_result.total_operations, 45)
+        self.assertEqual(and_05_transport.force_stop_calls, 0)
+        self.assertEqual(and_05_transport.retry_calls, 0)
+
+    def test_complete_source_profiles_pass_inactive_g4_g5_and_terminal_assertions(self):
+        and_04_executor, and_04_transport, _and_04_writer = self._traced_executor(
+            "AND-04",
+            authorization_id="complete-source-profile-and04",
+            complete_source_profile=True,
+        )
+        and_04_execution = and_04_executor.execute(now=NOW)
+
+        and_05_executor, and_05_transport, _and_05_writer = self._traced_executor(
+            "AND-05",
+            authorization_id="complete-source-profile-and05",
+            complete_source_profile=True,
+        )
+        self._run_and_05_with_force_stop(and_05_transport)
+        and_05_execution = and_05_executor.execute(now=NOW)
+
+        and_04 = and_04_executor.inactive_qualification_result
+        and_05 = and_05_executor.inactive_qualification_result
+        pair = lifecycle_trace.reduce_inactive_qualification_pair(and_04, and_05)
+
+        self.assertEqual(and_04_execution.completed_operations, 31)
+        self.assertEqual(and_04_execution.total_operations, 31)
+        self.assertEqual(and_05_execution.completed_operations, 45)
+        self.assertEqual(and_05_execution.total_operations, 45)
+        self.assertEqual(and_04_execution.status, "blocked")
+        self.assertEqual(and_05_execution.status, "blocked")
+        self.assertIn("Host simulation cannot establish physical", and_04_execution.blocker)
+        self.assertIn("Host simulation cannot establish physical", and_05_execution.blocker)
+        self.assertIs(pair.and_04_g3.outcome, evidence.AssertionOutcome.PASSED)
+        self.assertIs(pair.and_04_g4.outcome, evidence.AssertionOutcome.PASSED)
+        self.assertIs(pair.and_05_g3.outcome, evidence.AssertionOutcome.PASSED)
+        self.assertIs(pair.and_05_g5.outcome, evidence.AssertionOutcome.PASSED)
+        self.assertIs(
+            pair.terminal_observation.outcome,
+            evidence.AssertionOutcome.PASSED,
+        )
+        self.assertIs(pair.retry_success.outcome, evidence.AssertionOutcome.PASSED)
+        self.assertEqual(and_04_transport.start_refresh_calls, 1)
+        self.assertEqual(and_05_transport.start_refresh_calls, 1)
+        self.assertEqual(and_05_transport.force_stop_calls, 1)
+        self.assertEqual(and_05_transport.retry_calls, 1)
+
+        and_05_trace = and_05_executor._inactive_trace
+        self.assertIsNotNone(and_05_trace)
+        for operation_id in ("and-05-34", "and-05-36", "and-05-37"):
+            product = and_05_trace._p_for(
+                observer_successor.ObserverJobDetailObservation,
+                operation_id,
+            )
+            self.assertIs(
+                type(product), observer_successor.ObserverJobDetailObservation
+            )
+            event = next(
+                event for event in and_05_trace.product_events
+                if event.operation_id == operation_id
+            )
+            self.assertEqual(event.attempt_id, product.identity.attempt_id)
+            self.assertEqual(event.request_id, product.identity.request_id)
+            self.assertEqual(event.connection_id, product.identity.connection_id)
+            self.assertEqual(product.operation_id, operation_id)
+
+        for trace in (
+            and_04_executor._inactive_trace,
+            and_05_executor._inactive_trace,
+        ):
+            for operation_id in trace._operation_ids:
+                self.assertTrue(trace._operation_sources_complete(operation_id))
+                self.assertTrue(trace._host_operation_complete(operation_id))
+                self.assertIs(
+                    trace._operation_outcome(operation_id),
+                    evidence.AssertionOutcome.PASSED,
+                )
+
+    def test_inactive_retry_requires_parser_bound_product_attempt(self):
+        executor, transport, _writer = self._traced_executor(
+            "AND-05",
+            authorization_id="inactive-retry-missing-parser-product",
+            complete_source_profile=True,
+        )
+        trace = executor._inactive_trace
+        product_provider = trace._product_observation_provider
+        trace._product_observation_provider = lambda operation: (
+            ()
+            if operation.operation_id == "and-05-36"
+            else product_provider(operation)
+        )
+        self._run_and_05_with_force_stop(transport)
+
+        executor.execute(now=NOW)
+
+        self.assertEqual(transport.retry_calls, 1)
+        self.assertIsNotNone(trace._product_identity_for("and-05-36"))
+        self.assertIs(
+            trace._operation_source_result("and-05-36").outcome,
+            evidence.AssertionOutcome.BLOCKED,
+        )
+        self.assertIs(
+            trace._operation_outcome("and-05-37"),
+            evidence.AssertionOutcome.NOT_RUN,
+        )
+        self.assertIs(
+            executor.inactive_qualification_result.g5.outcome,
+            evidence.AssertionOutcome.BLOCKED,
+        )
+
+    def test_retry_getjob_authorization_is_bound_to_refresh_action(self):
+        executor, transport, _writer = self._traced_executor(
+            "AND-05", authorization_id="retry-getjob-authorization"
+        )
+        operation = next(
+            item for item in executor._session.authorization.operations
+            if item.operation_id == "and-05-35"
+        )
+        self._bind_inactive_trace_to_session(executor)
+        arguments = dict(operation.arguments)
+        grants = executor._inactive_trace._observer_authorization.extension.attempt_grants
+        grant = next(item for item in grants if item.operation_id == operation.operation_id)
+
+        self.assertIs(operation.category, OperationCategory.REFRESH)
+        self.assertEqual(arguments.get("action"), "retry_library_refresh")
+        self.assertNotIn("observation", arguments)
+        self.assertEqual(grant.operation_scope, arguments["action"])
+        self.assertEqual(grant.observer_operation, "GetJob")
+        self.assertEqual(grant.authorized_job_run_id, transport.parent)
+        self.assertTrue(executor._inactive_trace._operation_grant_matches(operation))
+
+    def test_retry_getjob_authorization_rejects_other_operation_or_scope(self):
+        for index, options in enumerate((
+            {"retry_observer_operation": "AllActiveLibraryMembership"},
+            {"retry_observer_scope": "recovered_lifecycle"},
+        )):
+            with self.subTest(options=options):
+                with self.assertRaises(observer_successor.ObserverEvidenceError):
+                    self._traced_executor(
+                        "AND-05",
+                        authorization_id=f"retry-invalid-grant-{index}",
+                        **options,
+                    )
+
+    def test_retry_rejects_rebound_assertion_and_artifact_grants(self):
+        for index, changes in enumerate((
+            {"assertion_key": "AND-05-34"},
+            {"assertion_key": "C5.backend-membership.complete",
+             "source_artifact_scope": "C5TerminalAddScanV1",
+             "fixture_identity_manifest_sha256": "a" * 64,
+             "oracle_contract_sha256": "b" * 64},
+        )):
+            with self.subTest(index=index):
+                with self.assertRaises(observer_successor.ObserverEvidenceError) as error:
+                    self._traced_executor(
+                        "AND-05", authorization_id=f"retry-rebound-{index}",
+                        complete_source_profile=True, retry_grant_changes=changes,
+                    )
+                self.assertEqual(error.exception.code, "UnauthorizedPeer")
+
+    def test_retry_rejects_foreign_target_changed_source_and_reused_ids(self):
+        for case in (
+            "target", "scan", "status", "root", "exclusion", "state", "source", "successor",
+            "request_id", "connection_id", "attempt_id",
+        ):
+            with self.subTest(case=case):
+                foreign = "7" * 32
+
+                def change(request, response):
+                    result = response["outcome"]["result"]
+                    detail = result["operationDetail"]["detail"]
+                    scan = detail["scanRuns"][0]
+                    if case == "target":
+                        request["operation"]["job_run_id"] = foreign
+                        scan["jobRunId"] = result["job"]["jobRunId"] = foreign
+                    elif case == "scan":
+                        scan["scanRunId"] = foreign
+                    elif case == "status":
+                        scan["status"] = "partial"
+                    elif case == "root":
+                        detail["requestedRootIds"] = [foreign]
+                        scan["libraryRootId"] = foreign
+                    elif case == "exclusion":
+                        detail["requestedRootIds"].append(foreign)
+                        detail["exclusions"].append({
+                            "libraryRootId": foreign, "reason": "no_longer_configured",
+                            "activeJobRunId": None, "activeScanRunId": None,
+                            "applicationError": None,
+                        })
+                    elif case == "state":
+                        result["job"]["state"] = "failed"
+                    elif case == "source":
+                        detail["retrySourceJobRunId"] = foreign
+                    elif case == "successor":
+                        detail["retrySuccessorJobRunId"] = foreign
+                    else:
+                        offset = {"request_id": 0, "connection_id": 100, "attempt_id": 200}
+                        request[case] = response[case] = f"{34 + offset[case]:032x}"
+
+                executor, transport, _ = self._traced_executor(
+                    "AND-05", authorization_id=f"retry-wire-{case.replace('_', '-')}",
+                    complete_source_profile=True, retry_wire_change=change,
+                    retry_grant_changes={"request_scope": {
+                        "kind": "GetJob", "job_run_id": foreign,
+                    }} if case == "target" else None,
+                )
+                self._run_and_05_with_force_stop(transport)
+                trace = executor._inactive_trace
+                provider = mock.Mock(wraps=trace._product_observation_provider)
+                trace._product_observation_provider = provider
+                execution = executor.execute(now=NOW)
+                calls = sum(call.args[0].operation_id == "and-05-35"
+                            for call in provider.call_args_list)
+                keys = [e.assertion_key for e in trace.host_events
+                        if e.operation_id == "and-05-35"]
+                diagnostic = (execution.status, execution.completed_operations,
+                              calls, transport.retry_calls, keys,
+                              executor.inactive_qualification_result.g5.code,
+                              trace._product_acquisition_errors)
+                self.assertEqual(execution.completed_operations, 34, diagnostic)
+                self.assertEqual(calls, 0 if case == "target" else 1, diagnostic)
+                self.assertEqual(transport.retry_calls, 0, diagnostic)
+                self.assertNotIn("and-05-35:intent", keys)
+                self.assertIs(trace._operation_outcome("and-05-35"),
+                              evidence.AssertionOutcome.BLOCKED, diagnostic)
+                if case == "target" or case.endswith("_id"):
+                    self.assertFalse(any(e.operation_id == "and-05-35"
+                                         for e in trace.product_events))
+                    self.assertEqual(
+                        trace._product_acquisition_errors["and-05-35"],
+                        "retry_target_unbound" if case == "target"
+                        else "product_observation_attempt_ambiguous",
+                    )
+                else:
+                    self.assertIsNotNone(trace._p_for(
+                        observer_successor.ObserverJobDetailObservation, "and-05-35"
+                    ))
+                self.assertTrue(all(
+                    trace._operation_outcome(f"and-05-{number:02d}")
+                    is evidence.AssertionOutcome.NOT_RUN for number in range(36, 46)
+                ), diagnostic)
+                self.assertIs(executor.inactive_qualification_result.g5.outcome,
+                              evidence.AssertionOutcome.BLOCKED, diagnostic)
+
+    def test_retry_wrong_parent_fails_before_observer_or_intent(self):
+        executor, transport, _ = self._traced_executor(
+            "AND-05", complete_source_profile=True, authorization_id="retry-wrong-parent"
+        )
+        self._run_and_05_with_force_stop(transport)
+        observe = executor._observer.observe_identity
+
+        def identity(parent, timeout):
+            value = observe(parent, timeout)
+            if executor._attempted_operation.operation_id == "and-05-35":
+                return replace(value, parent_run_ref="7" * 32)
+            return value
+
+        executor._observer.observe_identity = identity
+        trace = executor._inactive_trace
+        provider = mock.Mock(wraps=trace._product_observation_provider)
+        trace._product_observation_provider = provider
+        execution = executor.execute(now=NOW)
+        self.assertEqual(execution.completed_operations, 34, execution.blocker)
+        self.assertIs(trace._operation_outcome("and-05-35"), evidence.AssertionOutcome.FAILED)
+        self.assertFalse(any(call.args[0].operation_id == "and-05-35"
+                             for call in provider.call_args_list))
+        self.assertFalse(any(e.assertion_key == "and-05-35:intent" for e in trace.host_events))
+        self.assertEqual(transport.retry_calls, 0)
+        self.assertTrue(all(
+            trace._operation_outcome(f"and-05-{number:02d}") is evidence.AssertionOutcome.NOT_RUN
+            for number in range(36, 46)
+        ))
+
+    def test_retry_product_lookup_follows_fresh_ui_and_precedes_intent(self):
+        executor, transport, _writer = self._traced_executor(
+            "AND-05",
+            authorization_id="retry-product-freshness-order",
+            complete_source_profile=True,
+        )
+        trace = executor._inactive_trace
+        boundary_order = []
+        original_capture_ui = trace.capture_ui
+        original_provider = trace._product_observation_provider
+
+        def capture_ui(operation, observation):
+            if (
+                operation.operation_id == "and-05-35"
+                and type(observation) is contract.RefreshDetailObservation
+            ):
+                boundary_order.append("U")
+            return original_capture_ui(operation, observation)
+
+        def product_observations(operation):
+            if operation.operation_id == "and-05-35":
+                boundary_order.append("P")
+            return original_provider(operation)
+
+        trace.capture_ui = capture_ui
+        trace._product_observation_provider = product_observations
+        self._run_and_05_with_force_stop(transport)
+        execution = executor.execute(now=NOW)
+
+        detail_event = next(
+            event for event in trace._ui_events
+            if event.operation_id == "and-05-35"
+            and type(event.observation) is contract.RefreshDetailObservation
+        )
+        product_event = next(
+            event for event in trace._product_events
+            if event.operation_id == "and-05-35"
+        )
+        intent_event = next(
+            event for event in trace.host_events
+            if event.operation_id == "and-05-35"
+            and event.assertion_key == "and-05-35:intent"
+        )
+        self.assertEqual(boundary_order, ["U", "P"])
+        self.assertLess(
+            detail_event.host_received_monotonic_ns,
+            product_event.host_received_monotonic_ns,
+        )
+        self.assertLess(
+            product_event.host_received_monotonic_ns,
+            intent_event.host_monotonic_ns,
+        )
+        self.assertIsNot(
+            product_event.observation,
+            trace._p_for(observer_successor.ObserverJobDetailObservation, "and-05-34"),
+        )
+        self.assertEqual(transport.retry_calls, 1)
+        self.assertEqual(execution.completed_operations, 45)
+
+    def test_retry_missing_fresh_product_prevents_dispatch(self):
+        executor, transport, _writer = self._traced_executor(
+            "AND-05",
+            authorization_id="retry-product-missing-before-dispatch",
+            complete_source_profile=True,
+        )
+        trace = executor._inactive_trace
+        original_provider = trace._product_observation_provider
+        provider_calls = []
+
+        def product_observations(operation):
+            if operation.operation_id == "and-05-35":
+                provider_calls.append(operation.operation_id)
+                return ()
+            return original_provider(operation)
+
+        trace._product_observation_provider = product_observations
+        self._run_and_05_with_force_stop(transport)
+        executor.execute(now=NOW)
+
+        self.assertIsNotNone(
+            trace._p_for(observer_successor.ObserverJobDetailObservation, "and-05-34")
+        )
+        self.assertIsNone(
+            trace._p_for(observer_successor.ObserverJobDetailObservation, "and-05-35")
+        )
+        self.assertEqual(provider_calls, ["and-05-35"])
+        self.assertEqual(transport.retry_calls, 0)
+        self.assertFalse(any(
+            event.operation_id == "and-05-35"
+            and event.assertion_key == "and-05-35:intent"
+            for event in trace.host_events
+        ))
+        self.assertIs(
+            trace._operation_outcome("and-05-35"),
+            evidence.AssertionOutcome.BLOCKED,
+        )
+        self.assertIs(
+            trace._operation_outcome("and-05-36"),
+            evidence.AssertionOutcome.NOT_RUN,
+        )
+
+    def test_g5_reducer_requires_p_u_o_and_h_rows_after_g3(self):
+        executor, transport, writer = self._traced_executor(
+            "AND-05",
+            authorization_id="complete-source-row-removal",
+            complete_source_profile=True,
+        )
+        self._run_and_05_with_force_stop(transport)
+        executor.execute(now=NOW)
+        trace = executor._inactive_trace
+        baseline = trace.reduce()
+        self.assertIs(baseline.g3.outcome, evidence.AssertionOutcome.PASSED)
+        self.assertIs(baseline.g5.outcome, evidence.AssertionOutcome.PASSED)
+        self.assertIs(baseline.terminal_observation.outcome, evidence.AssertionOutcome.PASSED)
+        self.assertIs(baseline.retry_success.outcome, evidence.AssertionOutcome.PASSED)
+        self.assertTrue(trace._host_result_event("and-05-45"))
+        self.assertTrue(self._assertion_recorded(
+            executor, writer, "and-05-45", "result", evidence.AssertionOutcome.PASSED,
+        ))
+        recorded, = (
+            event for event in trace._host_entries("and-05-45")
+            if event.assertion_key == "and-05-45:result"
+        )
+        self.assertIs(recorded.outcome, evidence.AssertionOutcome.PASSED)
+        saved = {
+            "P": trace._product_events,
+            "U": trace._ui_events,
+            "O": trace._os_process_events,
+            "H": trace._host_events,
+        }
+        removals = (
+            (
+                "P",
+                "and-05-45",
+                lambda event: event.operation_id != "and-05-45",
+            ),
+            (
+                "U",
+                "and-05-45",
+                lambda event: not (
+                    event.operation_id == "and-05-45"
+                    and type(event.observation)
+                    is contract.RefreshDetailObservation
+                ),
+            ),
+            (
+                "O",
+                "and-05-45",
+                lambda event: event.operation_id != "and-05-45",
+            ),
+            (
+                "H",
+                "and-05-45",
+                lambda event: not (
+                    event.operation_id == "and-05-45"
+                    and event.assertion_key == "and-05-45:result"
+                ),
+            ),
+        )
+        attributes = {
+            "P": "_product_events",
+            "U": "_ui_events",
+            "O": "_os_process_events",
+            "H": "_host_events",
+        }
+        for source, operation_id, keep in removals:
+            with self.subTest(source=source):
+                remaining = [event for event in saved[source] if keep(event)]
+                self.assertLess(len(remaining), len(saved[source]))
+                with mock.patch.object(trace, attributes[source], remaining):
+                    result = trace.reduce()
+                    self.assertIs(
+                        result.g3.outcome,
+                        evidence.AssertionOutcome.PASSED,
+                    )
+                    self.assertIs(
+                        result.g5.outcome,
+                        evidence.AssertionOutcome.BLOCKED,
+                    )
+                    self.assertEqual(recorded in trace._host_entries(operation_id), source != "H")
+                    self.assertFalse(trace._host_result_event(operation_id))
+                    self.assertTrue(
+                        self._assertion_recorded(
+                            executor,
+                            writer,
+                            operation_id,
+                            "result",
+                            evidence.AssertionOutcome.PASSED,
+                        )
+                    )
+
+    def test_missing_pre_stop_source_blocks_force_stop_dispatch(self):
+        for source in ("P", "U", "O", "H"):
+            with self.subTest(source=source):
+                executor, transport, writer = self._traced_executor(
+                    "AND-05",
+                    authorization_id=f"pre-stop-{source.lower()}-missing",
+                    complete_source_profile=True,
+                )
+                self._run_and_05_with_force_stop(transport)
+                trace = executor._inactive_trace
+                if source == "P":
+                    provider = trace._product_observation_provider
+                    trace._product_observation_provider = lambda operation: (
+                        ()
+                        if operation.operation_id == "and-05-20"
+                        else provider(operation)
+                    )
+                elif source == "U":
+                    capture = trace.capture_ui
+                    trace.capture_ui = lambda operation, observation: (
+                        None
+                        if operation.operation_id == "and-05-20"
+                        else capture(operation, observation)
+                    )
+                elif source == "O":
+                    capture = trace.capture_os_process
+                    trace.capture_os_process = lambda operation, observation: (
+                        None
+                        if operation.operation_id == "and-05-20"
+                        else capture(operation, observation)
+                    )
+                else:
+                    record = trace.record_assertion
+                    trace.record_assertion = lambda operation, key, outcome, request: (
+                        None
+                        if operation is not None
+                        and operation.operation_id == "and-05-20"
+                        and key == "and-05-20:result"
+                        else record(operation, key, outcome, request)
+                    )
+
+                executor.execute(now=NOW)
+                self.assertIs(
+                    trace._g3_gate_result.outcome,
+                    evidence.AssertionOutcome.PASSED,
+                )
+                self.assertEqual(transport.force_stop_calls, 0)
+                self.assertEqual(transport.retry_calls, 0)
+                self.assertFalse(any(
+                    event.operation_id == "and-05-21"
+                    and event.assertion_key == "and-05-21:intent"
+                    for event in trace.host_events
+                ))
+                self.assertIs(
+                    trace._operation_outcome("and-05-21"),
+                    evidence.AssertionOutcome.NOT_RUN
+                    if source != "H"
+                    else evidence.AssertionOutcome.BLOCKED,
+                )
+                if source == "H":
+                    self.assertTrue(
+                        self._assertion_recorded(
+                            executor,
+                            writer,
+                            "and-05-20",
+                            "result",
+                            evidence.AssertionOutcome.PASSED,
+                        )
+                    )
+                for operation_number in range(22, 46):
+                    self.assertIs(
+                        trace._operation_outcome(
+                            f"and-05-{operation_number:02d}"
+                        ),
+                        evidence.AssertionOutcome.NOT_RUN,
+                    )
+
+    def test_g5_is_evaluated_when_and04_g4_is_not_run(self):
+        and_04_executor, _and_04_transport, _and_04_writer = self._traced_executor(
+            "AND-04",
+            include_history=False,
+            authorization_id="independent-g4-blocked",
+        )
+        and_04_execution = and_04_executor.execute(now=NOW)
+        and_05_executor, and_05_transport, _and_05_writer = self._traced_executor(
+            "AND-05", authorization_id="independent-g5-evaluated"
+        )
+        and_05_transport.successor_state = contract.RecoveryState.FAILED
+        self._run_and_05_with_force_stop(and_05_transport)
+        and_05_execution = and_05_executor.execute(now=NOW)
+
+        and_04 = and_04_executor.inactive_qualification_result
+        and_05 = and_05_executor.inactive_qualification_result
+        pair = lifecycle_trace.reduce_inactive_qualification_pair(and_04, and_05)
+
+        self.assertIs(and_04.g3.outcome, evidence.AssertionOutcome.BLOCKED)
+        self.assertIs(and_04.g4.outcome, evidence.AssertionOutcome.NOT_RUN)
+        self.assertIs(and_05.g3.outcome, evidence.AssertionOutcome.PASSED)
+        self.assertIs(and_05.g5.outcome, evidence.AssertionOutcome.BLOCKED)
+        self.assertIs(pair.and_04_g4.outcome, evidence.AssertionOutcome.NOT_RUN)
+        self.assertIs(pair.and_05_g5.outcome, evidence.AssertionOutcome.BLOCKED)
+        self.assertEqual(pair.artifact_sha256, and_04.artifact_sha256)
+        self.assertEqual(and_04_execution.total_operations, 31)
+        self.assertEqual(and_05_execution.total_operations, 45)
+
+    def test_inactive_terminal_executor_passes_with_correlated_p_u_o_sources(self):
+        executor, _transport, writer = self._traced_executor("AND-05")
+        operation, trace = self._run_inactive_terminal_step(executor)
+
+        outcomes = {event.assertion_key: event.outcome for event in trace.host_events}
+        self.assertIs(
+            outcomes[f"{operation.operation_id}:terminal"],
+            evidence.AssertionOutcome.PASSED,
+        )
+        self.assertIs(
+            outcomes[f"{operation.operation_id}:retry-success"],
+            evidence.AssertionOutcome.PASSED,
+        )
+        self.assertIs(
+            outcomes[f"{operation.operation_id}:result"],
+            evidence.AssertionOutcome.PASSED,
+        )
+        self.assertEqual(len(writer.assertion_keys), len(trace.host_events))
+
+    def test_inactive_terminal_polling_accepts_active_then_terminal_sources(self):
+        executor, transport, _writer = self._traced_executor(
+            "AND-05",
+            authorization_id="inactive-terminal-active-then-complete",
+            complete_source_profile=True,
+        )
+        terminal_operation = executor._session.authorization.operations[-1]
+        terminal_poll_started = False
+        original_observe_detail = executor._observe_detail
+
+        def terminal_scoped_detail(operation, parent_ref):
+            nonlocal terminal_poll_started
+            if (
+                operation.operation_id == terminal_operation.operation_id
+                and parent_ref == transport.successor
+                and not terminal_poll_started
+            ):
+                transport.successor_detail_observations = 0
+                transport.successor_completes_after = 2
+                terminal_poll_started = True
+            return original_observe_detail(operation, parent_ref)
+
+        executor._observe_detail = terminal_scoped_detail
+        self._run_and_05_with_force_stop(transport)
+        execution = executor.execute(now=NOW)
+        operation = terminal_operation
+        trace = executor._inactive_trace
+
+        details = [
+            event.observation for event in trace.ui_events
+            if event.operation_id == operation.operation_id
+            and type(event.observation) is contract.RefreshDetailObservation
+        ]
+        self.assertEqual(
+            [detail.state for detail in details],
+            [contract.RecoveryState.ACTIVE, contract.RecoveryState.COMPLETED],
+        )
+        self.assertTrue(terminal_poll_started)
+        terminal_process_events = [
+            event for event in trace._os_process_events
+            if event.operation_id == operation.operation_id
+        ]
+        self.assertEqual(len(terminal_process_events), 4)
+        self.assertTrue(trace._operation_sources_complete(operation.operation_id))
+        self.assertIs(
+            trace._operation_source_result(operation.operation_id).outcome,
+            evidence.AssertionOutcome.PASSED,
+        )
+        outcomes = {event.assertion_key: event.outcome for event in trace.host_events}
+        self.assertIs(
+            outcomes[f"{operation.operation_id}:terminal"],
+            evidence.AssertionOutcome.PASSED,
+        )
+        self.assertIs(
+            outcomes[f"{operation.operation_id}:retry-success"],
+            evidence.AssertionOutcome.PASSED,
+        )
+        self.assertIs(
+            trace._operation_outcome(operation.operation_id),
+            evidence.AssertionOutcome.PASSED,
+        )
+        self.assertIs(
+            executor.inactive_qualification_result.g5.outcome,
+            evidence.AssertionOutcome.PASSED,
+        )
+        self.assertEqual(execution.completed_operations, 45)
+
+    def test_inactive_terminal_product_observation_follows_terminal_ui(self):
+        executor, _transport, _writer = self._traced_executor("AND-05")
+        trace = executor._inactive_trace
+        operation_id = executor._session.authorization.operations[-1].operation_id
+        observation_order = []
+        original_capture_ui = trace.capture_ui
+
+        def capture_ui(operation, observation):
+            if (
+                operation.operation_id == operation_id
+                and observation.state in contract.TERMINAL_STATES
+            ):
+                observation_order.append("U")
+            return original_capture_ui(operation, observation)
+
+        trace.capture_ui = capture_ui
+        original_provider = trace._product_observation_provider
+
+        def product_observations(operation):
+            if operation.operation_id == operation_id:
+                observation_order.append("P")
+            return original_provider(operation)
+
+        trace._product_observation_provider = product_observations
+        operation, trace = self._run_inactive_terminal_step(executor)
+
+        self.assertEqual(observation_order, ["U", "P"])
+        product_event = next(
+            event for event in trace._product_events
+            if event.operation_id == operation.operation_id
+        )
+        ui_event = next(
+            event for event in trace._ui_events
+            if event.operation_id == operation.operation_id
+        )
+        self.assertGreaterEqual(
+            product_event.host_received_monotonic_ns,
+            ui_event.host_received_monotonic_ns,
+        )
+        outcomes = {event.assertion_key: event.outcome for event in trace.host_events}
+        self.assertIs(
+            outcomes[f"{operation.operation_id}:terminal"],
+            evidence.AssertionOutcome.PASSED,
+        )
+        self.assertIs(
+            outcomes[f"{operation.operation_id}:retry-success"],
+            evidence.AssertionOutcome.PASSED,
+        )
+
+    def test_inactive_terminal_executor_blocks_missing_p_or_u_sources(self):
+        for missing_source in ("P", "U"):
+            with self.subTest(missing_source=missing_source):
+                executor, _transport, writer = self._traced_executor(
+                    "AND-05",
+                    authorization_id=f"inactive-terminal-missing-{missing_source}",
+                )
+                operation, trace = self._run_inactive_terminal_step(
+                    executor,
+                    omit_product=missing_source == "P",
+                    omit_ui=missing_source == "U",
+                )
+
+                outcomes = {event.assertion_key: event.outcome for event in trace.host_events}
+                for assertion in ("terminal", "retry-success"):
+                    self.assertIs(
+                        outcomes[f"{operation.operation_id}:{assertion}"],
+                        evidence.AssertionOutcome.BLOCKED,
+                    )
+                self.assertTrue(any(
+                    event.operation_id == operation.operation_id
+                    and event.assertion_key.endswith("_source_incomplete")
+                    and event.outcome is evidence.AssertionOutcome.BLOCKED
+                    for event in trace.host_events
+                ))
+                self.assertEqual(len(writer.assertion_keys), len(trace.host_events))
+
+    def test_inactive_retry_success_blocks_missing_terminal_observer_provenance(self):
+        executor, _transport, writer = self._traced_executor(
+            "AND-05", authorization_id="inactive-terminal-missing-observer-ref"
+        )
+        original_detail = executor._observe_detail
+
+        def observe_detail(operation, parent_ref):
+            observed = original_detail(operation, parent_ref)
+            if operation.operation_id == "and-05-45":
+                return replace(observed, observer_ref=None)
+            return observed
+
+        executor._observe_detail = observe_detail
+        operation, trace = self._run_inactive_terminal_step(executor)
+        outcomes = {
+            event.assertion_key: event.outcome for event in trace.host_events
+        }
+
+        self.assertIs(
+            outcomes[f"{operation.operation_id}:terminal"],
+            evidence.AssertionOutcome.BLOCKED,
+        )
+        self.assertIs(
+            outcomes[f"{operation.operation_id}:retry-success"],
+            evidence.AssertionOutcome.BLOCKED,
+        )
+        self.assertNotIn(f"{operation.operation_id}:result", outcomes)
+        self.assertFalse(
+            self._assertion_recorded(
+                executor,
+                writer,
+                operation.operation_id,
+                "retry-success",
+                evidence.AssertionOutcome.PASSED,
+            )
+        )
+        self.assertEqual(len(writer.assertion_keys), len(trace.host_events))
+
+    def test_inactive_terminal_executor_separates_foreground_and_retry_outcomes(self):
+        executor, _transport, writer = self._traced_executor(
+            "AND-05", authorization_id="inactive-terminal-foreground"
+        )
+        operation, trace = self._run_inactive_terminal_step(
+            executor,
+            foreground="com.android.launcher3",
+        )
+
+        outcomes = {event.assertion_key: event.outcome for event in trace.host_events}
+        self.assertIs(
+            outcomes[f"{operation.operation_id}:terminal"],
+            evidence.AssertionOutcome.BLOCKED,
+        )
+        self.assertIs(
+            outcomes[f"{operation.operation_id}:retry-success"],
+            evidence.AssertionOutcome.PASSED,
+        )
+        self.assertTrue(any(
+            key.startswith(operation.operation_id + ":successor_foreground")
+            and outcome is evidence.AssertionOutcome.BLOCKED
+            for key, outcome in outcomes.items()
+        ))
+
+        failed, _transport, failed_writer = self._traced_executor(
+            "AND-05", authorization_id="inactive-terminal-failed",
+            terminal_state="failed"
+        )
+        failed_operation, failed_trace = self._run_inactive_terminal_step(
+            failed, state=contract.RecoveryState.FAILED
+        )
+        failed_outcomes = {
+            event.assertion_key: event.outcome for event in failed_trace.host_events
+        }
+        self.assertIs(
+            failed_outcomes[f"{failed_operation.operation_id}:terminal"],
+            evidence.AssertionOutcome.PASSED,
+        )
+        self.assertIs(
+            failed_outcomes[f"{failed_operation.operation_id}:retry-success"],
+            evidence.AssertionOutcome.FAILED,
+        )
+        self.assertIs(
+            failed_outcomes[f"{failed_operation.operation_id}:result"],
+            evidence.AssertionOutcome.FAILED,
+        )
+        self.assertEqual(len(failed_writer.assertion_keys), len(failed_trace.host_events))
+
+    def test_inactive_terminal_executor_uses_the_pinned_retry_outcome_matrix(self):
+        for index, state in enumerate((
+            contract.RecoveryState.FAILED,
+            contract.RecoveryState.CANCELLED,
+            contract.RecoveryState.ABANDONED,
+            contract.RecoveryState.INTERRUPTED,
+        )):
+            with self.subTest(state=state):
+                executor, _transport, _writer = self._traced_executor(
+                    "AND-05",
+                    authorization_id=f"inactive-terminal-state-{index}",
+                    terminal_state=state.value,
+                )
+                operation, trace = self._run_inactive_terminal_step(
+                    executor, state=state
+                )
+                outcomes = {
+                    event.assertion_key: event.outcome for event in trace.host_events
+                }
+                self.assertIs(
+                    outcomes[f"{operation.operation_id}:terminal"],
+                    evidence.AssertionOutcome.PASSED,
+                )
+                self.assertIs(
+                    outcomes[f"{operation.operation_id}:retry-success"],
+                    evidence.AssertionOutcome.FAILED,
+                )
+                self.assertIs(
+                    outcomes[f"{operation.operation_id}:result"],
+                    evidence.AssertionOutcome.FAILED,
+                )
+
+        issues, _transport, _writer = self._traced_executor(
+            "AND-05",
+            authorization_id="inactive-terminal-completed-with-issues",
+            terminal_state=contract.RecoveryState.COMPLETED_WITH_ISSUES.value,
+        )
+        operation, trace = self._run_inactive_terminal_step(
+            issues, state=contract.RecoveryState.COMPLETED_WITH_ISSUES
+        )
+        outcomes = {event.assertion_key: event.outcome for event in trace.host_events}
+        self.assertIs(
+            outcomes[f"{operation.operation_id}:terminal"],
+            evidence.AssertionOutcome.PASSED,
+        )
+        self.assertIs(
+            outcomes[f"{operation.operation_id}:retry-success"],
+            evidence.AssertionOutcome.BLOCKED,
+        )
+
+    def test_inactive_terminal_executor_rejects_wrong_successor_and_timeout(self):
+        wrong, _transport, wrong_writer = self._traced_executor(
+            "AND-05", authorization_id="inactive-terminal-wrong-identity",
+            terminal_observed_run_id="e" * 32
+        )
+        wrong_operation, wrong_trace = self._run_inactive_terminal_step(
+            wrong, terminal_observed_run_id="e" * 32
+        )
+        wrong_outcomes = {event.assertion_key: event.outcome for event in wrong_trace.host_events}
+        for assertion in ("terminal", "retry-success", "result"):
+            self.assertIs(
+                wrong_outcomes[f"{wrong_operation.operation_id}:{assertion}"],
+                evidence.AssertionOutcome.FAILED,
+            )
+        self.assertEqual(len(wrong_writer.assertion_keys), len(wrong_trace.host_events))
+
+        wrong_active_id = "f" * 32
+        wrong_active, wrong_active_transport, _writer = self._traced_executor(
+            "AND-05",
+            authorization_id="inactive-terminal-wrong-active-identity",
+            terminal_observed_run_id=wrong_active_id,
+            terminal_state="running",
+        )
+        wrong_active_operation, wrong_active_trace = self._run_inactive_terminal_step(
+            wrong_active,
+            terminal_observed_run_id=wrong_active_id,
+            state=contract.RecoveryState.ACTIVE,
+        )
+        wrong_active_outcomes = {
+            event.assertion_key: event.outcome
+            for event in wrong_active_trace.host_events
+        }
+        for assertion in ("terminal", "retry-success", "result"):
+            self.assertIs(
+                wrong_active_outcomes[
+                    f"{wrong_active_operation.operation_id}:{assertion}"
+                ],
+                evidence.AssertionOutcome.FAILED,
+            )
+        self.assertEqual(wrong_active_transport.retry_calls, 0)
+
+        timed, _transport, timed_writer = self._traced_executor(
+            "AND-05", authorization_id="inactive-terminal-timeout"
+        )
+        timed_operation, timed_trace = self._run_inactive_terminal_step(
+            timed, timeout=True
+        )
+        timed_outcomes = {event.assertion_key: event.outcome for event in timed_trace.host_events}
+        self.assertIs(
+            timed_outcomes[f"{timed_operation.operation_id}:terminal"],
+            evidence.AssertionOutcome.BLOCKED,
+        )
+        self.assertIs(
+            timed_outcomes[f"{timed_operation.operation_id}:retry-success"],
+            evidence.AssertionOutcome.BLOCKED,
+        )
+        self.assertTrue(any(
+            key.startswith(timed_operation.operation_id + ":successor_still_active")
+            and outcome is evidence.AssertionOutcome.BLOCKED
+            for key, outcome in timed_outcomes.items()
+        ))
+        self.assertEqual(len(timed_writer.assertion_keys), len(timed_trace.host_events))
+        self.assertEqual(timed._transport.retry_calls, 0)
+
+    def _terminal_scenario(
+        self, authorization_id, *, foreign=False, state=contract.RecoveryState.COMPLETED,
+        lose_foreground=False,
+    ):
+        """Run all 45 operations and vary only the final observation."""
+        observed = "f" * 32 if foreign else None
+        executor, transport, _writer = self._traced_executor(
+            "AND-05", authorization_id=authorization_id,
+            terminal_observed_run_id=observed,
+            terminal_state="running" if state is contract.RecoveryState.ACTIVE else state.value,
+            complete_source_profile=True,
+        )
+        self._run_and_05_with_force_stop(transport)
+        observe_refresh_detail = transport.observe_refresh_detail
+
+        def observe_terminal(parent_ref, timeout):
+            operation = executor._attempted_operation
+            if operation is not None and operation.operation_id == "and-05-45":
+                if lose_foreground:
+                    transport.foreground = "com.android.launcher3"
+                target = observed or transport.successor
+                return _detail(
+                    target, state, progress=_progress(3, parent=target),
+                    retry=0, source=transport.parent,
+                )
+            return observe_refresh_detail(parent_ref, timeout)
+
+        transport.observe_refresh_detail = observe_terminal
+        execution = executor.execute(now=NOW)
+        self.assertEqual(transport.retry_calls, 1)
+        self.assertTrue(executor._inactive_trace._manifest_verified)
+        self.assertIs(executor.inactive_qualification_result.g3.outcome,
+                      evidence.AssertionOutcome.PASSED)
+        self.assertIn("and-05-45", executor._inactive_trace._operation_windows)
+        return executor, transport, execution
+
+    def test_unsuccessful_retry_survives_missing_terminal_foreground_checkpoint(self):
+        executor, transport, _ = self._traced_executor(
+            "AND-05", complete_source_profile=True, terminal_state="failed",
+        )
+        self._run_and_05_with_force_stop(transport)
+        trace = executor._inactive_trace
+        capture = trace.capture_os_process
+
+        def omit_terminal_checkpoint(operation, observation):
+            if operation.operation_id != "and-05-45":
+                capture(operation, observation)
+
+        trace.capture_os_process = omit_terminal_checkpoint
+        observe = transport.observe_refresh_detail
+
+        def failed_successor(parent_ref, timeout):
+            detail = observe(parent_ref, timeout)
+            if executor._attempted_operation.operation_id == "and-05-45":
+                return replace(detail, state=contract.RecoveryState.FAILED)
+            return detail
+
+        transport.observe_refresh_detail = failed_successor
+        result = executor.execute(now=NOW)
+        reduced = executor.inactive_qualification_result
+        self.assertEqual(result.completed_operations, 44)
+        self.assertEqual(transport.retry_calls, 1)
+        self.assertIs(reduced.terminal_observation.outcome, evidence.AssertionOutcome.BLOCKED)
+        self.assertIs(reduced.retry_success.outcome, evidence.AssertionOutcome.FAILED)
+        self.assertIs(trace._operation_outcome("and-05-45"), evidence.AssertionOutcome.FAILED)
+        self.assertIs(reduced.g5.outcome, evidence.AssertionOutcome.FAILED)
+
+    def test_inactive_terminal_wrong_active_successor_fails_full_scenario(self):
+        wrong_active_id = "f" * 32
+        executor, transport, execution = self._terminal_scenario(
+            "inactive-terminal-wrong-active-full-scenario",
+            foreign=True, state=contract.RecoveryState.ACTIVE,
+        )
+        qualification = executor.inactive_qualification_result
+        trace = executor._inactive_trace
+
+        self.assertEqual(execution.status, "failed")
+        self.assertEqual(execution.completed_operations, 44)
+        self.assertEqual(execution.total_operations, 45)
+        self.assertEqual(transport.start_refresh_calls, 1)
+        self.assertEqual(transport.force_stop_calls, 1)
+        self.assertEqual(transport.retry_calls, 1)
+        self.assertIsNotNone(qualification)
+        self.assertIsNotNone(trace)
+        self.assertTrue(trace._g3_checked)
+        self.assertIs(
+            trace._g3_gate_result.outcome,
+            evidence.AssertionOutcome.PASSED,
+        )
+        self.assertTrue(trace._manifest_verified)
+        self.assertEqual(len(trace._manifest_sha256), 64)
+        self.assertIs(qualification.g3.outcome, evidence.AssertionOutcome.PASSED)
+        self.assertIs(qualification.g5.outcome, evidence.AssertionOutcome.FAILED)
+        self.assertIs(
+            qualification.terminal_observation.outcome,
+            evidence.AssertionOutcome.FAILED,
+        )
+        self.assertIs(
+            qualification.retry_success.outcome,
+            evidence.AssertionOutcome.FAILED,
+        )
+
+        operation_id = "and-05-45"
+        self.assertIs(
+            trace._operation_outcome(operation_id),
+            evidence.AssertionOutcome.FAILED,
+        )
+        self.assertTrue(
+            all(
+                trace._host_operation_complete(item)
+                for item in trace._operation_ids[:45]
+            )
+        )
+        self.assertTrue(trace._verified_terminal_identity_failure(operation_id))
+        self.assertFalse(trace._operation_sources_complete(operation_id))
+
+        dependent_ids = trace._operation_ids[6:]
+        for evidence_case in (
+            "missing-P", "misbound-P", "missing-U", "misbound-U"
+        ):
+            with self.subTest(evidence_case=evidence_case):
+                product_events = trace._product_events[:]
+                ui_events = trace._ui_events[:]
+                try:
+                    if evidence_case == "missing-P":
+                        trace._product_events[:] = [
+                            event for event in trace._product_events
+                            if event.operation_id != operation_id
+                        ]
+                    elif evidence_case == "misbound-P":
+                        trace._product_events[:] = [
+                            replace(event, observer_session_id="other-session")
+                            if event.operation_id == operation_id else event
+                            for event in trace._product_events
+                        ]
+                    elif evidence_case == "missing-U":
+                        trace._ui_events[:] = [
+                            event for event in trace._ui_events
+                            if event.operation_id != operation_id
+                        ]
+                    else:
+                        trace._ui_events[:] = [
+                            replace(event, authorization_sha256="0" * 64)
+                            if event.operation_id == operation_id else event
+                            for event in trace._ui_events
+                        ]
+                    self.assertFalse(
+                        trace._verified_terminal_identity_failure(operation_id)
+                    )
+                    self.assertIs(
+                        trace._operation_source_result(operation_id).outcome,
+                        evidence.AssertionOutcome.BLOCKED,
+                    )
+                    self.assertFalse(trace._operation_sources_complete(operation_id))
+                    self.assertIs(
+                        trace._group_outcome(
+                            dependent_ids, code_prefix="g5"
+                        ).outcome,
+                        evidence.AssertionOutcome.BLOCKED,
+                    )
+                finally:
+                    trace._product_events[:] = product_events
+                    trace._ui_events[:] = ui_events
+
+        expected_id = trace._verified_terminal_identity_failures[operation_id]
+        try:
+            trace._verified_terminal_identity_failures[operation_id] = wrong_active_id
+            self.assertFalse(trace._verified_terminal_identity_failure(operation_id))
+            self.assertIs(
+                trace._operation_source_result(operation_id).outcome,
+                evidence.AssertionOutcome.BLOCKED,
+            )
+            self.assertFalse(trace._operation_sources_complete(operation_id))
+        finally:
+            trace._verified_terminal_identity_failures[operation_id] = expected_id
+
+        host_events = trace._host_events[:]
+        result_index = next(
+            index for index, event in enumerate(trace._host_events)
+            if event.operation_id == operation_id
+            and event.assertion_key == operation_id + ":result"
+        )
+        try:
+            trace._host_events.pop(result_index)
+            self.assertFalse(trace._host_operation_complete(operation_id))
+            self.assertIs(
+                trace._group_outcome(
+                    dependent_ids, code_prefix="g5"
+                ).outcome,
+                evidence.AssertionOutcome.BLOCKED,
+            )
+        finally:
+            trace._host_events[:] = host_events
+
+        manifest_verified = trace._manifest_verified
+        try:
+            trace._manifest_verified = False
+            unverified = trace.reduce()
+            self.assertIs(unverified.g3.outcome, evidence.AssertionOutcome.BLOCKED)
+            self.assertIs(unverified.g5.outcome, evidence.AssertionOutcome.NOT_RUN)
+        finally:
+            trace._manifest_verified = manifest_verified
+
+    def _assert_terminal_claims_blocked(self, trace):
+        result = trace.reduce()
+        for claim in (result.g5, result.terminal_observation, result.retry_success):
+            self.assertIs(claim.outcome, evidence.AssertionOutcome.BLOCKED, result)
+
+    def test_terminal_claims_require_consistent_bound_host_entries(self):
+        passed, failed = evidence.AssertionOutcome.PASSED, evidence.AssertionOutcome.FAILED
+        op = "and-05-45"
+        for index, (foreign, state) in enumerate((
+            (True, contract.RecoveryState.ACTIVE),
+            (True, contract.RecoveryState.COMPLETED),
+            (False, contract.RecoveryState.COMPLETED),
+        )):
+            executor, transport, _ = self._terminal_scenario(
+                f"terminal-host-claims-{index}", foreign=foreign, state=state,
+            )
+            trace = executor._inactive_trace
+            expected, opposite = (failed, passed) if foreign else (passed, failed)
+            baseline = trace.reduce()
+            for claim in (baseline.g5, baseline.terminal_observation, baseline.retry_success):
+                self.assertIs(claim.outcome, expected, baseline)
+            self.assertEqual(trace._operation_sources_complete(op), not foreign)
+            prior = [event for event in trace.host_events if event.operation_id != op]
+            entries = [event for event in trace.host_events if event.operation_id == op]
+            self.assertEqual([event.assertion_key for event in entries],
+                             [op + ":" + key for key in ("terminal", "retry-success", "result")])
+            variants = {
+                "all-reversed": [replace(event, outcome=opposite) for event in entries],
+                "reordered": list(reversed(entries)),
+            }
+            for n, event in enumerate(entries):
+                variants[f"missing-{n}"] = entries[:n] + entries[n+1:]
+                variants[f"duplicate-{n}"] = entries + [event]
+                for field, patch in (
+                    ("outcome", dict(outcome=opposite)),
+                    ("session", dict(session_id="unrelated")),
+                    ("operation", dict(operation_id="and-05-44")),
+                    ("authorization", dict(authorization_sha256="0" * 64)),
+                    ("artifact", dict(artifact_sha256="0" * 64)),
+                    ("request", dict(attempt_id="foreign", request_id="foreign")),
+                    ("time", dict(host_monotonic_ns=trace._operation_windows[op][1] + 1)),
+                ):
+                    variants[f"{field}-{n}"] = entries[:n] + [replace(event, **patch)] + entries[n+1:]
+            for name, changed in variants.items():
+                with self.subTest(foreign=foreign, state=state, name=name), mock.patch.object(
+                    trace, "_host_events", prior + changed
+                ):
+                    self._assert_terminal_claims_blocked(trace)
+            with mock.patch.object(trace, "_append_integrity", False):
+                self._assert_terminal_claims_blocked(trace)
+            with mock.patch.object(trace, "_g3_checked", False):
+                result = trace.reduce()
+                for claim in (result.g5, result.terminal_observation, result.retry_success):
+                    self.assertIs(claim.outcome, evidence.AssertionOutcome.NOT_RUN)
+            with mock.patch.object(trace, "_manifest_verified", False):
+                result = trace.reduce()
+                self.assertIs(result.g5.outcome, evidence.AssertionOutcome.NOT_RUN)
+                self.assertIs(result.terminal_observation.outcome, evidence.AssertionOutcome.BLOCKED)
+                self.assertIs(result.retry_success.outcome, evidence.AssertionOutcome.BLOCKED)
+            for source in ("_product_events", "_ui_events"):
+                for operation_id in ("and-05-36", "and-05-37", op):
+                    remaining = [e for e in getattr(trace, source) if e.operation_id != operation_id]
+                    with mock.patch.object(trace, source, remaining):
+                        self._assert_terminal_claims_blocked(trace)
+            with mock.patch.object(trace, "_verified_terminal_identity_failures",
+                                   {op: "e" * 32}):
+                self._assert_terminal_claims_blocked(trace)
+            self.assertEqual(transport.retry_calls, 1)
+
+    def test_terminal_reduction_preserves_independent_outcomes(self):
+        passed = evidence.AssertionOutcome.PASSED
+        blocked = evidence.AssertionOutcome.BLOCKED
+        failed = evidence.AssertionOutcome.FAILED
+        for index, (state, lost, terminal, retry, group) in enumerate((
+            (contract.RecoveryState.COMPLETED, True, blocked, passed, blocked),
+            (contract.RecoveryState.COMPLETED_WITH_ISSUES, False, passed, blocked, blocked),
+            (contract.RecoveryState.FAILED, False, passed, failed, failed),
+            (contract.RecoveryState.CANCELLED, False, passed, failed, failed),
+            (contract.RecoveryState.INTERRUPTED, False, passed, failed, failed),
+            (contract.RecoveryState.ABANDONED, False, passed, failed, failed),
+        )):
+            with self.subTest(state=state, lost=lost):
+                executor, _, _ = self._terminal_scenario(
+                    f"terminal-reduction-{index}", state=state, lose_foreground=lost,
+                )
+                result = executor.inactive_qualification_result
+                self.assertIs(result.terminal_observation.outcome, terminal, result)
+                self.assertIs(result.retry_success.outcome, retry, result)
+                self.assertIs(result.g5.outcome, group, result)
+
+    def test_inactive_group_reducer_requires_bound_p_u_o_and_h_events(self):
+        mutations = (
+            ("missing-P", lambda trace, operation_id: trace._product_events.clear()),
+            ("misbound-P", lambda trace, operation_id: trace._product_events.__setitem__(
+                -1, replace(trace._product_events[-1], observer_session_id="other-session")
+            )),
+            ("missing-U", lambda trace, operation_id: trace._ui_events.clear()),
+            ("misbound-U", lambda trace, operation_id: trace._ui_events.__setitem__(
+                -1, replace(trace._ui_events[-1], authorization_sha256="0" * 64)
+            )),
+            ("missing-O", lambda trace, operation_id: trace._os_process_events.clear()),
+            ("misbound-O", lambda trace, operation_id: trace._os_process_events.__setitem__(
+                -1, replace(trace._os_process_events[-1], attempt_id="other-attempt")
+            )),
+            ("missing-H", lambda trace, operation_id: trace._host_events.remove(
+                next(
+                    event for event in trace._host_events
+                    if event.assertion_key == operation_id + ":result"
+                )
+            )),
+            ("misbound-H", lambda trace, operation_id: trace._host_events.__setitem__(
+                next(index for index, event in enumerate(trace._host_events)
+                     if event.assertion_key == operation_id + ":result"),
+                replace(next(event for event in trace._host_events
+                             if event.assertion_key == operation_id + ":result"),
+                        authorization_sha256="0" * 64),
+            )),
+        )
+        for index, (name, mutate) in enumerate(mutations):
+            with self.subTest(name=name):
+                executor, _, _ = self._terminal_scenario(f"inactive-source-binding-{index}")
+                trace = executor._inactive_trace
+                operation = executor._session.authorization.operations[-1]
+                complete = trace._group_outcome(
+                    (operation.operation_id,), code_prefix="g5"
+                )
+                self.assertIs(complete.outcome, evidence.AssertionOutcome.PASSED)
+
+                mutate(trace, operation.operation_id)
+                blocked = trace._group_outcome(
+                    (operation.operation_id,), code_prefix="g5"
+                )
+                self.assertIs(blocked.outcome, evidence.AssertionOutcome.BLOCKED)
+
+    def test_inactive_group_preserves_complete_failed_host_result(self):
+        executor, _, _ = self._terminal_scenario(
+            "inactive-failed-host-result", state=contract.RecoveryState.FAILED,
+        )
+        trace = executor._inactive_trace
+        operation = executor._session.authorization.operations[-1]
+        outcome = trace._group_outcome(
+            (operation.operation_id,), code_prefix="g5"
+        )
+
+        self.assertIs(outcome.outcome, evidence.AssertionOutcome.FAILED)
+
+    def test_inactive_executor_preserves_verified_progress_failure(self):
+        executor, transport, _writer = self._traced_executor(
+            "AND-05",
+            authorization_id="inactive-progress-decrease-failure",
+            complete_source_profile=True,
+            progress_source_details={
+                "and-05-09": ("e" * 32, 2),
+                "and-05-10": ("e" * 32, 1),
+            },
+        )
+        progress_values = iter((2, 1))
+        transport.observe_refresh_progress = lambda parent_ref, _timeout: _progress(
+            next(progress_values), parent=parent_ref
+        )
+        self._run_and_05_with_force_stop(transport)
+
+        execution = executor.execute(now=NOW)
+        trace = executor._inactive_trace
+        result = executor.inactive_qualification_result
+
+        self.assertIs(
+            trace._operation_outcome("and-05-10"),
+            evidence.AssertionOutcome.FAILED,
+        )
+        self.assertTrue(all(
+            trace._operation_outcome(f"and-05-{index:02d}")
+            is evidence.AssertionOutcome.NOT_RUN
+            for index in range(11, 46)
+        ))
+        self.assertEqual(transport.force_stop_calls, 0)
+        self.assertEqual(transport.retry_calls, 0)
+        self.assertIs(result.g5.outcome, evidence.AssertionOutcome.FAILED)
+        self.assertEqual(execution.total_operations, 45)
+
+    def test_inactive_product_observation_after_operation_deadline_blocks(self):
+        executor, _transport, _writer = self._traced_executor(
+            "AND-05", authorization_id="inactive-product-window-expiry"
+        )
+        trace = self._bind_inactive_trace_to_session(executor)
+        operation = executor._session.authorization.operations[-1]
+        self.assertEqual(trace.product_events, ())
+
+        timestamps = iter((100, 1_000_000_101))
+        trace._monotonic_ns = lambda: next(timestamps)
+        trace.begin_operation(operation, timeout_seconds=1)
+        provider_calls = []
+        original_provider = trace._product_observation_provider
+
+        def product_observations(attempted_operation):
+            provider_calls.append(attempted_operation.operation_id)
+            return original_provider(attempted_operation)
+
+        trace._product_observation_provider = product_observations
+        expired = trace.successor_terminal_outcomes(
+            operation,
+            expected_run_id=executor._transport.successor,
+            ui_observation=_detail(
+                executor._transport.successor,
+                contract.RecoveryState.COMPLETED,
+            ),
+        )
+
+        self.assertEqual(trace.product_events, ())
+        self.assertEqual(provider_calls, [])
+        self.assertIs(expired[0].outcome, evidence.AssertionOutcome.BLOCKED)
+        self.assertIs(
+            trace._operation_source_result(operation.operation_id).outcome,
+            evidence.AssertionOutcome.BLOCKED,
+        )
+
+    def test_inactive_pair_blocks_results_for_different_artifacts(self):
+        passed = oracle.OracleResult(evidence.AssertionOutcome.PASSED, "test_passed")
+
+        def qualification_result(scenario_id, session_id, authorization_sha256, artifact_sha256):
+            return lifecycle_trace.InactiveQualificationResult(
+                scenario_id=scenario_id,
+                session_id=session_id,
+                authorization_sha256=authorization_sha256,
+                artifact_sha256=artifact_sha256,
+                execution_manifest_sha256="d" * 64,
+                g3=passed,
+                g4=passed,
+                g5=passed,
+                terminal_observation=passed,
+                retry_success=passed,
+            )
+
+        and_04 = qualification_result(
+            contract.JOB_LIFECYCLE_SCENARIO_AND_04,
+            "and-04-session",
+            "a" * 64,
+            "b" * 64,
+        )
+        and_05 = qualification_result(
+            contract.JOB_LIFECYCLE_SCENARIO_AND_05,
+            "and-05-session",
+            "c" * 64,
+            "e" * 64,
+        )
+
+        pair = lifecycle_trace.reduce_inactive_qualification_pair(and_04, and_05)
+
+        self.assertIsNone(pair.artifact_sha256)
+        self.assertEqual(
+            {
+                pair.and_04_g3.outcome,
+                pair.and_04_g4.outcome,
+                pair.and_05_g3.outcome,
+                pair.and_05_g5.outcome,
+                pair.terminal_observation.outcome,
+                pair.retry_success.outcome,
+            },
+            {evidence.AssertionOutcome.BLOCKED},
+        )
+
+    def test_inactive_reducer_requires_recorded_pre_refresh_g3_gate(self):
+        cases = (
+            ("AND-04", "g4", "missing-g3-and-04"),
+            ("AND-05", "g5", "missing-g3-and-05"),
+        )
+        for scenario, dependent_name, authorization_id in cases:
+            with self.subTest(scenario=scenario):
+                executor, transport, _writer = self._traced_executor(
+                    scenario, authorization_id=authorization_id
+                )
+                if scenario == "AND-05":
+                    self._run_and_05_with_force_stop(transport)
+                execution = executor.execute(now=NOW)
+                trace = executor._inactive_trace
+                self.assertIsNotNone(trace)
+                self.assertIs(
+                    executor.inactive_qualification_result.g3.outcome,
+                    evidence.AssertionOutcome.PASSED,
+                )
+
+                trace._g3_checked = False
+                trace._g3_gate_result = None
+                with mock.patch.object(
+                    trace,
+                    "g3_prerequisite",
+                    side_effect=AssertionError("reduction must not re-evaluate G3"),
+                ):
+                    reduced = trace.reduce()
+
+                self.assertIs(reduced.g3.outcome, evidence.AssertionOutcome.BLOCKED)
+                self.assertIs(
+                    getattr(reduced, dependent_name).outcome,
+                    evidence.AssertionOutcome.NOT_RUN,
+                )
+                self.assertEqual(
+                    execution.total_operations,
+                    31 if scenario == "AND-04" else 45,
+                )
+
+    def test_missing_post_g3_product_source_blocks_dependent_retry_effects(self):
+        executor, transport, _writer = self._traced_executor(
+            "AND-05", authorization_id="missing-post-g3-product-source"
+        )
+        self._run_and_05_with_force_stop(transport)
+        execution = executor.execute(now=NOW)
+        result = executor.inactive_qualification_result
+
+        self.assertEqual(execution.status, "blocked")
+        self.assertEqual(execution.completed_operations, 7)
+        self.assertEqual(execution.total_operations, 45)
+        self.assertIs(result.g3.outcome, evidence.AssertionOutcome.PASSED)
+        self.assertIs(result.g5.outcome, evidence.AssertionOutcome.BLOCKED)
+        self.assertIs(
+            result.terminal_observation.outcome,
+            evidence.AssertionOutcome.NOT_RUN,
+        )
+        self.assertIs(
+            result.retry_success.outcome,
+            evidence.AssertionOutcome.NOT_RUN,
+        )
+        self.assertEqual(transport.start_refresh_calls, 1)
+        self.assertEqual(transport.force_stop_calls, 0)
+        self.assertEqual(transport.retry_calls, 0)
+        self.assertFalse(any(
+            event.assertion_key == "and-05-35:intent"
+            for event in executor._inactive_trace.host_events
+        ))
+
     def test_and_04_completes_host_workflow_but_stays_blocked(self):
         executor, transport, writer = self._executor()
         result = executor.execute(now=NOW)
@@ -4445,7 +8111,7 @@ class ExecutorLifecycleTests(unittest.TestCase):
             return original(parent_ref, timeout)
 
         transport.observe_refresh_detail = detail
-        executor, _, _ = self._executor(
+        executor, _, writer = self._executor(
             transport=transport,
             observer=observer,
             monotonic=clock.monotonic,
@@ -4459,6 +8125,15 @@ class ExecutorLifecycleTests(unittest.TestCase):
         self.assertEqual(result.completed_operations, 31)
         self.assertEqual(state["calls"], 2)
         self.assertEqual(executor._parent_state, contract.RecoveryState.COMPLETED)
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-04-25",
+                "result",
+                evidence.AssertionOutcome.PASSED,
+            )
+        )
 
     def test_and_04_active_recovery_at_observation_deadline_blocks(self):
         transport = ScriptedTransport("AND-04")
@@ -4479,7 +8154,7 @@ class ExecutorLifecycleTests(unittest.TestCase):
             return original(parent_ref, timeout)
 
         transport.observe_refresh_detail = detail
-        executor, _, _ = self._executor(
+        executor, _, writer = self._executor(
             transport=transport,
             observer=observer,
             monotonic=clock.monotonic,
@@ -4517,7 +8192,7 @@ class ExecutorLifecycleTests(unittest.TestCase):
             return original(parent_ref, timeout)
 
         transport.observe_refresh_detail = detail
-        executor, _, _ = self._executor(
+        executor, _, writer = self._executor(
             transport=transport,
             observer=observer,
             monotonic=clock.monotonic,
@@ -4531,6 +8206,20 @@ class ExecutorLifecycleTests(unittest.TestCase):
         self.assertEqual(result.completed_operations, 24)
         self.assertEqual(state["calls"], 1)
         self.assertNotIn("navigate_sources", transport.navigations)
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-04-25",
+                "recovered_state_unavailable",
+                evidence.AssertionOutcome.BLOCKED,
+            )
+        )
+        self._assert_operations_not_run(
+            executor,
+            writer,
+            [f"and-04-{index:02d}" for index in range(26, 32)],
+        )
 
     def test_and_05_completes_host_workflow_but_stays_blocked(self):
         executor, transport, writer = self._executor("AND-05")
@@ -4569,6 +8258,20 @@ class ExecutorLifecycleTests(unittest.TestCase):
         )
         return (key, outcome.value) in writer.assertion_keys
 
+    def _assert_operations_not_run(self, executor, writer, operation_ids):
+        for operation_id in operation_ids:
+            with self.subTest(operation_id=operation_id):
+                self.assertTrue(
+                    self._assertion_recorded(
+                        executor,
+                        writer,
+                        operation_id,
+                        "not-run",
+                        evidence.AssertionOutcome.NOT_RUN,
+                    ),
+                    f"{operation_id} must remain NOT_RUN",
+                )
+
     def test_successor_completed_passes_retry_success_assertion(self):
         executor, transport, writer = self._executor("AND-05")
         self._run_and_05_with_force_stop(transport)
@@ -4582,6 +8285,186 @@ class ExecutorLifecycleTests(unittest.TestCase):
         self.assertTrue(
             self._successor_terminal_keys(executor, writer, "result")
         )
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-05-45",
+                "terminal",
+                evidence.AssertionOutcome.PASSED,
+            )
+        )
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-05-45",
+                "result",
+                evidence.AssertionOutcome.PASSED,
+            )
+        )
+
+    def test_trace_disabled_terminal_poll_preserves_legacy_calls_and_keys(self):
+        executor, transport, writer = self._executor("AND-05")
+        self._run_and_05_with_force_stop(transport)
+        detail_calls = []
+        process_calls = []
+        terminal_call_order = []
+        original_detail = executor._observe_detail
+        original_process = executor._observe_process
+
+        def observe_detail(operation, parent_ref):
+            detail_calls.append(operation.operation_id)
+            if operation.operation_id == "and-05-45":
+                terminal_call_order.append(("detail", operation.operation_id))
+            return original_detail(operation, parent_ref)
+
+        def observe_process(operation):
+            process_calls.append(operation.operation_id)
+            if operation.operation_id == "and-05-45":
+                terminal_call_order.append(("process", operation.operation_id))
+            return original_process(operation)
+
+        executor._observe_detail = observe_detail
+        executor._observe_process = observe_process
+        executor.execute(now=NOW)
+
+        self.assertEqual(detail_calls.count("and-05-45"), 1)
+        self.assertEqual(process_calls.count("and-05-45"), 1)
+        self.assertEqual(
+            terminal_call_order,
+            [("detail", "and-05-45"), ("process", "and-05-45")],
+        )
+        self.assertEqual(transport.retry_calls, 1)
+        terminal_key = admission._add_scan_alias(
+            "operation", f"{executor._spec.session_id}:and-05-45:terminal"
+        )
+        result_key = admission._add_scan_alias(
+            "operation", f"{executor._spec.session_id}:and-05-45:result"
+        )
+        self.assertEqual(
+            [
+                (key, outcome)
+                for key, outcome in writer.assertion_keys
+                if key in {terminal_key, result_key}
+            ],
+            [
+                (terminal_key, evidence.AssertionOutcome.PASSED.value),
+                (result_key, evidence.AssertionOutcome.PASSED.value),
+            ],
+        )
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-05-45",
+                "terminal",
+                evidence.AssertionOutcome.PASSED,
+            )
+        )
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-05-45",
+                "result",
+                evidence.AssertionOutcome.PASSED,
+            )
+        )
+        self.assertFalse(
+            self._successor_terminal_keys(executor, writer, "retry-success")
+        )
+
+    def test_trace_disabled_terminal_adverse_evidence_keeps_legacy_classifications(self):
+        cases = (
+            ("wrong-package", evidence.AssertionOutcome.FAILED),
+            ("foreground-loss", evidence.AssertionOutcome.BLOCKED),
+            ("missing-process", evidence.AssertionOutcome.BLOCKED),
+            ("missing-detail", evidence.AssertionOutcome.BLOCKED),
+        )
+        for case, expected_result in cases:
+            with self.subTest(case=case):
+                executor, transport, writer = self._executor(
+                    "AND-05", authorization_id=f"legacy-adverse-{case}"
+                )
+                self._run_and_05_with_force_stop(transport)
+                original_process = executor._observe_process
+                original_detail = executor._observe_detail
+
+                if case in {"wrong-package", "foreground-loss", "missing-process"}:
+                    def observe_process(operation):
+                        if operation.operation_id == "and-05-45":
+                            if case == "missing-process":
+                                raise lifecycle_executor._JobLifecycleStop(
+                                    "Terminal process evidence is unavailable."
+                                )
+                            observed = original_process(operation)
+                            if case == "wrong-package":
+                                return replace(
+                                    observed, package_name="com.example.foreign"
+                                )
+                            return replace(
+                                observed,
+                                foreground_package="com.android.launcher3",
+                            )
+                        return original_process(operation)
+
+                    executor._observe_process = observe_process
+
+                if case == "missing-detail":
+                    def observe_detail(operation, run_ref):
+                        if operation.operation_id == "and-05-45":
+                            raise lifecycle_executor._JobLifecycleStop(
+                                "Terminal detail evidence is unavailable."
+                            )
+                        return original_detail(operation, run_ref)
+
+                    executor._observe_detail = observe_detail
+
+                result = executor.execute(now=NOW)
+                self.assertIsNone(executor._inactive_trace)
+                self.assertEqual(result.completed_operations, 44)
+                self.assertEqual(result.total_operations, 45)
+                self.assertEqual(transport.retry_calls, 1)
+                self.assertEqual(
+                    [outcome for key, outcome in writer.assertion_keys
+                     if key.endswith(":retry-success")],
+                    [],
+                )
+                self.assertFalse(
+                    self._assertion_recorded(
+                        executor,
+                        writer,
+                        "and-05-45",
+                        "terminal",
+                        evidence.AssertionOutcome.PASSED,
+                    )
+                )
+                self.assertFalse(
+                    self._assertion_recorded(
+                        executor,
+                        writer,
+                        "and-05-45",
+                        "result",
+                        evidence.AssertionOutcome.PASSED,
+                    )
+                )
+                if case == "wrong-package":
+                    self.assertEqual(result.status, "failed")
+                    self.assertTrue(
+                        self._assertion_recorded(
+                            executor,
+                            writer,
+                            "and-05-45",
+                            "result",
+                            expected_result,
+                        )
+                    )
+                else:
+                    self.assertEqual(result.status, "blocked")
+                    self.assertIs(
+                        expected_result, evidence.AssertionOutcome.BLOCKED
+                    )
 
     def _post_retry_scanrun_attribution_recorded(self, executor, writer):
         key = admission._add_scan_alias(
@@ -4698,9 +8581,23 @@ class ExecutorLifecycleTests(unittest.TestCase):
         self.assertEqual(result.status, "blocked")
         self.assertEqual(result.completed_operations, 44)
         self.assertFalse(result.workflow_completed)
-        self.assertIn("undecided", result.blocker)
         self.assertTrue(
-            self._successor_terminal_keys(executor, writer, "terminal")
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-05-45",
+                "terminal",
+                evidence.AssertionOutcome.PASSED,
+            )
+        )
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-05-45",
+                "retry_acceptance_undecided",
+                evidence.AssertionOutcome.BLOCKED,
+            )
         )
 
     def test_successor_failed_disproves_retry_success(self):
@@ -4710,21 +8607,50 @@ class ExecutorLifecycleTests(unittest.TestCase):
         result = executor.execute(now=NOW)
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.completed_operations, 44)
-        self.assertIn("disproves Retry success", result.blocker)
         self.assertTrue(
-            self._successor_terminal_keys(executor, writer, "terminal")
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-05-45",
+                "terminal",
+                evidence.AssertionOutcome.PASSED,
+            )
         )
         self.assertTrue(
-            self._successor_terminal_keys(executor, writer, "result")
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-05-45",
+                "result",
+                evidence.AssertionOutcome.FAILED,
+            )
         )
 
     def test_successor_cancelled_disproves_retry_success(self):
-        executor, transport, _ = self._executor("AND-05")
+        executor, transport, writer = self._executor("AND-05")
         transport.successor_state = contract.RecoveryState.CANCELLED
         self._run_and_05_with_force_stop(transport)
         result = executor.execute(now=NOW)
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.completed_operations, 44)
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-05-45",
+                "terminal",
+                evidence.AssertionOutcome.PASSED,
+            )
+        )
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-05-45",
+                "result",
+                evidence.AssertionOutcome.FAILED,
+            )
+        )
 
     def test_interrupted_retry_successor_is_terminal_and_failed_without_second_retry(self):
         executor, transport, writer = self._executor("AND-05")
@@ -4766,19 +8692,23 @@ class ExecutorLifecycleTests(unittest.TestCase):
         ))
 
     def test_and_05_missing_or_unchanged_progress_prevents_dependent_effects(self):
-        for label, progress in (
-            ("unavailable", None),
+        for label, progress, operation_id, suffix in (
+            ("unavailable", None, "and-05-09", "operation-outcome-unrecorded"),
             (
                 "unchanged",
                 lambda parent_ref: _progress(1, parent=parent_ref),
+                "and-05-10",
+                "refresh_active_interval_not_established",
             ),
             (
                 "mismatched-parent",
                 lambda parent_ref: _progress(1, parent="different-parent"),
+                "and-05-10",
+                "refresh_parent_mismatch",
             ),
         ):
             with self.subTest(label=label):
-                executor, transport, _ = self._executor(
+                executor, transport, writer = self._executor(
                     "AND-05",
                     authorization_id=f"session-progress-{label}",
                 )
@@ -4792,9 +8722,27 @@ class ExecutorLifecycleTests(unittest.TestCase):
                 self.assertEqual(result.status, "blocked")
                 self.assertEqual(transport.force_stop_calls, 0)
                 self.assertEqual(transport.retry_calls, 0)
+                self.assertTrue(
+                    self._assertion_recorded(
+                        executor,
+                        writer,
+                        operation_id,
+                        suffix,
+                        evidence.AssertionOutcome.BLOCKED,
+                    )
+                )
+                first_dependent = int(operation_id[-2:]) + 1
+                self._assert_operations_not_run(
+                    executor,
+                    writer,
+                    [
+                        f"and-05-{index:02d}"
+                        for index in range(first_dependent, 46)
+                    ],
+                )
 
     def test_issue_only_progress_cannot_authorize_process_loss_or_retry(self):
-        executor, transport, _ = self._executor("AND-05")
+        executor, transport, writer = self._executor("AND-05")
         transport.observe_refresh_progress = lambda parent_ref, timeout: (
             contract.RefreshProgressFacts(
                 "scan",
@@ -4810,6 +8758,20 @@ class ExecutorLifecycleTests(unittest.TestCase):
         self.assertEqual(result.status, "blocked")
         self.assertEqual(transport.force_stop_calls, 0)
         self.assertEqual(transport.retry_calls, 0)
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-05-09",
+                "refresh_completed_units_unavailable",
+                evidence.AssertionOutcome.BLOCKED,
+            )
+        )
+        self._assert_operations_not_run(
+            executor,
+            writer,
+            [f"and-05-{index:02d}" for index in range(10, 46)],
+        )
 
     def test_scan_attribution_uses_parent_and_scanrun_not_view_job_as_scanrun(self):
         transport = ScriptedTransport("AND-04")
@@ -4963,6 +8925,20 @@ class ExecutorLifecycleTests(unittest.TestCase):
         self.assertEqual(result.status, "failed")
         self.assertEqual(transport.force_stop_calls, 0)
         self.assertEqual(transport.retry_calls, 0)
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-05-20",
+                "result",
+                evidence.AssertionOutcome.FAILED,
+            )
+        )
+        self._assert_operations_not_run(
+            executor,
+            writer,
+            [f"and-05-{index:02d}" for index in range(21, 46)],
+        )
         self.assertFalse(
             self._assertion_recorded(
                 executor,
@@ -5004,6 +8980,11 @@ class ExecutorLifecycleTests(unittest.TestCase):
                 self.assertEqual(result.completed_operations, 19)
                 self.assertEqual(transport.force_stop_calls, 0)
                 self.assertEqual(transport.retry_calls, 0)
+                self._assert_operations_not_run(
+                    executor,
+                    writer,
+                    [f"and-05-{index:02d}" for index in range(21, 46)],
+                )
                 self.assertFalse(
                     self._assertion_recorded(
                         executor,
@@ -5091,13 +9072,48 @@ class ExecutorLifecycleTests(unittest.TestCase):
 
         self.assertEqual(result.status, "failed")
         self.assertEqual(transport.retry_calls, 1)
+        self.assertTrue(self._assertion_recorded(
+            executor,
+            writer,
+            operation_id,
+            "result",
+            evidence.AssertionOutcome.FAILED,
+        ))
         self.assertFalse(
+            self._successor_terminal_keys(executor, writer, "terminal")
+        )
+
+    def test_successor_terminal_blocks_unproven_foreground_loss(self):
+        transport = ScriptedTransport("AND-05")
+        transport.successor_state = contract.RecoveryState.COMPLETED
+        transport.successor_completes_after = 2
+        observer = ScriptedObserver(transport)
+        executor, _, writer = self._executor(
+            "AND-05", transport=transport, observer=observer
+        )
+        operation_id = self._operation_id_for_handler("AND-05", "successor_terminal")
+        self._override_process_for_operation(
+            executor,
+            observer,
+            operation_id,
+            lambda observed: replace(
+                observed, foreground_package="com.android.launcher3"
+            ),
+            occurrence=1,
+        )
+        self._run_and_05_with_force_stop(transport)
+
+        result = executor.execute(now=NOW)
+
+        self.assertEqual(result.status, "blocked")
+        self.assertEqual(transport.retry_calls, 1)
+        self.assertTrue(
             self._assertion_recorded(
                 executor,
                 writer,
                 operation_id,
-                "terminal",
-                evidence.AssertionOutcome.PASSED,
+                "successor_foreground_unproven",
+                evidence.AssertionOutcome.BLOCKED,
             )
         )
 
@@ -5148,7 +9164,7 @@ class ExecutorLifecycleTests(unittest.TestCase):
     def test_process_absent_missing_foreground_identity_blocks_relaunch(self):
         transport = ScriptedTransport("AND-05")
         observer = ScriptedObserver(transport)
-        executor, _, _ = self._executor(
+        executor, _, writer = self._executor(
             "AND-05",
             transport=transport,
             observer=observer,
@@ -5491,6 +9507,52 @@ class ExecutorLifecycleTests(unittest.TestCase):
         self.assertEqual(transport.retry_calls, 1)
         self.assertIn("successor identity", result.blocker)
 
+    def test_inactive_retry_successor_scanrun_owner_mismatch_fails_relation(self):
+        executor, transport, writer = self._traced_executor(
+            "AND-05", complete_source_profile=True,
+        )
+        observer = executor._observer
+        original = observer.observe_identity
+
+        def identity(parent_ref, timeout):
+            observed = original(parent_ref, timeout)
+            attempted = executor._attempted_operation
+            if attempted is not None and attempted.operation_id == "and-05-37":
+                return replace(
+                    observed,
+                    successor_scan_run_relations=(
+                        contract.ScanRunRelation(
+                            parent_run_ref=transport.parent,
+                            scan_run_ref="wrong-scan-run",
+                            root_ref="root-ref-synthetic",
+                        ),
+                    ),
+                )
+            return observed
+
+        observer.observe_identity = identity
+        self._run_and_05_with_force_stop(transport)
+
+        result = executor.execute(now=NOW)
+
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.completed_operations, 36)
+        self.assertEqual(transport.retry_calls, 1)
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-05-37",
+                "result",
+                evidence.AssertionOutcome.FAILED,
+            )
+        )
+        self._assert_operations_not_run(
+            executor,
+            writer,
+            [f"and-05-{index:02d}" for index in range(38, 46)],
+        )
+
     def test_evidence_append_failure_blocks_owner_recovery(self):
         executor, transport, writer = self._executor()
         writer.fail_assertion = True
@@ -5519,7 +9581,7 @@ class ExecutorLifecycleTests(unittest.TestCase):
             admission._execute_closed_admitted_session(object(), now=NOW)
 
     def test_baseline_change_after_admission_fails(self):
-        executor, _, _ = self._executor()
+        executor, transport, writer = self._executor()
         executor._observer.observe_baseline = lambda timeout: _baseline(
             selected_root_ref="changed-root"
         )
@@ -5527,6 +9589,113 @@ class ExecutorLifecycleTests(unittest.TestCase):
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.completed_operations, 0)
         self.assertIn("baseline", result.blocker)
+        self.assertEqual(transport.start_refresh_calls, 0)
+        refresh = executor._session.authorization.operations[6]
+        refresh_result = executor._request(f"{refresh.operation_id}:not-run")
+        self.assertIn(
+            (refresh_result.operation_id, evidence.AssertionOutcome.NOT_RUN.value),
+            writer.assertion_keys,
+        )
+
+    def test_trace_disabled_history_digest_change_preserves_baseline_failure(self):
+        executor, transport, _ = self._executor()
+        executor._observer.observe_baseline = lambda timeout: _baseline(jobs_history_complete=False)
+        self.assertEqual(executor.execute(now=NOW).status, "failed")
+        self.assertEqual(transport.start_refresh_calls, 0)
+
+    def test_incomplete_baseline_blocks_refresh_and_records_dependents_not_run(self):
+        executor, transport, writer = self._executor()
+        self._attach_inactive_trace(executor)
+        executor._observer.observe_baseline = lambda timeout: _baseline(
+            interference_free=None
+        )
+
+        result = executor.execute(now=NOW)
+
+        self.assertEqual(result.status, "blocked")
+        self.assertEqual(result.completed_operations, 0)
+        self.assertEqual(transport.start_refresh_calls, 0)
+        refresh = executor._session.authorization.operations[6]
+        refresh_result = executor._request(f"{refresh.operation_id}:not-run")
+        self.assertIn(
+            (refresh_result.operation_id, evidence.AssertionOutcome.NOT_RUN.value),
+            writer.assertion_keys,
+        )
+
+    def test_semantically_incomplete_baselines_block_before_digest_comparison(self):
+        cases = (
+            ("history incomplete", {"jobs_history_complete": False}),
+            ("duplicate serial", {"connected_serials": (_SERIAL, _SERIAL)}),
+            (
+                "membership count mismatch",
+                {"library_membership_count": 2},
+            ),
+            (
+                "duplicate membership identity",
+                {
+                    "library_membership_count": 2,
+                    "library_membership_ids": ("fixture-synthetic", "fixture-synthetic"),
+                },
+            ),
+            (
+                "refresh row count mismatch",
+                {"visible_refresh_row_count": 1},
+            ),
+            (
+                "duplicate terminal identity",
+                {
+                    "visible_refresh_row_count": 2,
+                    "terminal_refresh_run_refs": ("terminal-a", "terminal-a"),
+                },
+            ),
+            (
+                "duplicate job identity",
+                {
+                    "job_states": (("job-a", "completed"), ("job-a", "failed")),
+                },
+            ),
+            (
+                "duplicate cleanup identity",
+                {"pending_cleanup_refs": ("cleanup-a", "cleanup-a")},
+            ),
+            (
+                "untyped cleanup identity",
+                {"pending_cleanup_refs": (None,)},
+            ),
+            (
+                "unhashable restoration identity",
+                {"pending_restoration_refs": ([],)},
+            ),
+        )
+        for index, (label, overrides) in enumerate(cases):
+            with self.subTest(label=label):
+                case_directory = self.directory / f"baseline-case-{index}"
+                case_directory.mkdir(mode=0o700, parents=True)
+                executor, transport, writer = self._executor(
+                    directory=case_directory,
+                    authorization_id=f"baseline-semantic-{index}",
+                )
+                self._attach_inactive_trace(executor)
+                executor._observer.observe_baseline = (
+                    lambda timeout, values=overrides: _baseline(**values)
+                )
+
+                result = executor.execute(now=NOW)
+
+                self.assertEqual(result.status, "blocked")
+                self.assertEqual(result.completed_operations, 0)
+                self.assertEqual(transport.start_refresh_calls, 0)
+                refresh = executor._session.authorization.operations[6]
+                refresh_result = executor._request(
+                    f"{refresh.operation_id}:not-run"
+                )
+                self.assertIn(
+                    (
+                        refresh_result.operation_id,
+                        evidence.AssertionOutcome.NOT_RUN.value,
+                    ),
+                    writer.assertion_keys,
+                )
 
     def test_jobs_preflight_permits_independently_identified_terminal_history(self):
         executor, transport, _ = self._executor(
@@ -6037,7 +10206,7 @@ class ExecutorLifecycleTests(unittest.TestCase):
         self.assertIn("restoration", result.blocker)
 
     def test_retry_successor_already_present_does_not_dispatch(self):
-        executor, transport, _ = self._executor("AND-05")
+        executor, transport, writer = self._executor("AND-05")
         transport.already_retried = True
 
         def force_stop(package, timeout):
@@ -6052,9 +10221,23 @@ class ExecutorLifecycleTests(unittest.TestCase):
         self.assertEqual(result.completed_operations, 34)
         self.assertEqual(transport.retry_calls, 0)
         self.assertIn("retry successor", result.blocker)
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-05-35",
+                "retry_pre_dispatch_state_stale",
+                evidence.AssertionOutcome.BLOCKED,
+            )
+        )
+        self._assert_operations_not_run(
+            executor,
+            writer,
+            [f"and-05-{index:02d}" for index in range(36, 46)],
+        )
 
     def test_retry_relation_mismatch_fails_without_second_effect(self):
-        executor, transport, _ = self._executor("AND-05")
+        executor, transport, writer = self._executor("AND-05")
         transport.retry_source_override = "different-source"
 
         def force_stop(package, timeout):
@@ -6068,6 +10251,68 @@ class ExecutorLifecycleTests(unittest.TestCase):
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.completed_operations, 36)
         self.assertEqual(transport.retry_calls, 1)
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-05-37",
+                "result",
+                evidence.AssertionOutcome.FAILED,
+            )
+        )
+        self._assert_operations_not_run(
+            executor,
+            writer,
+            [f"and-05-{index:02d}" for index in range(38, 46)],
+        )
+
+    def test_retry_successor_scanrun_overlap_blocks_relation(self):
+        transport = ScriptedTransport("AND-05")
+        observer = ScriptedObserver(transport)
+        executor, _, writer = self._executor(
+            "AND-05", transport=transport, observer=observer
+        )
+        original = observer.observe_identity
+
+        def identity(parent_ref, timeout):
+            observed = original(parent_ref, timeout)
+            attempted = executor._attempted_operation
+            if attempted is not None and attempted.operation_id == "and-05-36":
+                source_relation = observed.scan_run_relations[0]
+                return replace(
+                    observed,
+                    successor_scan_run_relations=(
+                        contract.ScanRunRelation(
+                            parent_run_ref=transport.successor,
+                            scan_run_ref=source_relation.scan_run_ref,
+                            root_ref=source_relation.root_ref,
+                        ),
+                    ),
+                )
+            return observed
+
+        observer.observe_identity = identity
+        self._run_and_05_with_force_stop(transport)
+
+        result = executor.execute(now=NOW)
+
+        self.assertEqual(result.status, "blocked")
+        self.assertEqual(result.completed_operations, 35)
+        self.assertEqual(transport.retry_calls, 1)
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-05-36",
+                "retry_identity_incomplete",
+                evidence.AssertionOutcome.BLOCKED,
+            )
+        )
+        self._assert_operations_not_run(
+            executor,
+            writer,
+            [f"and-05-{index:02d}" for index in range(37, 46)],
+        )
 
     def test_retry_relation_scope_change_blocks_without_second_effect(self):
         transport = ScriptedTransport("AND-05")
@@ -6223,6 +10468,64 @@ class ExecutorLifecycleTests(unittest.TestCase):
                 "retry_successor_scope_mismatch",
                 evidence.AssertionOutcome.BLOCKED,
             )
+        )
+
+    def test_inactive_retry_relation_observer_source_mismatch_fails_and_skips_dependents(self):
+
+        class SourceChangingObserver(ScriptedObserver):
+            def observe_identity(self, parent_ref, timeout):
+                value = super().observe_identity(parent_ref, timeout)
+                attempted = getattr(self, "executor", None)
+                attempted = (
+                    None if attempted is None else attempted._attempted_operation
+                )
+                if (
+                    self.transport.retry_calls
+                    and parent_ref == self.transport.parent
+                    and attempted is not None
+                    and attempted.operation_id == self.target_operation_id
+                ):
+                    return replace(value, source_run_ref="different-source")
+                return value
+
+        executor, transport, writer = self._traced_executor(
+            "AND-05", complete_source_profile=True,
+        )
+        observer = SourceChangingObserver(transport, executor._observer.baseline)
+        executor._observer = observer
+        observer.target_operation_id = "and-05-37"
+        observer.executor = executor
+        self._run_and_05_with_force_stop(transport)
+        relation_id = observer.target_operation_id
+
+        result = executor.execute(now=NOW)
+
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.completed_operations, 36)
+        self.assertEqual(transport.force_stop_calls, 1)
+        self.assertEqual(transport.launch_calls, 1)
+        self.assertEqual(transport.retry_calls, 1)
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                relation_id,
+                "result",
+                evidence.AssertionOutcome.FAILED,
+            )
+        )
+        relation_index = next(
+            index
+            for index, operation in enumerate(executor._planned_operations)
+            if operation.operation_id == relation_id
+        )
+        self._assert_operations_not_run(
+            executor,
+            writer,
+            [
+                operation.operation_id
+                for operation in executor._planned_operations[relation_index + 1 :]
+            ],
         )
 
     def test_retry_relation_detail_requires_observer_provenance(self):
@@ -6633,7 +10936,7 @@ class ExecutorLifecycleTests(unittest.TestCase):
         self.assertIn("terminal state was unavailable", result.blocker)
 
     def test_successor_terminal_without_expected_foreground_blocks(self):
-        executor, transport, _ = self._executor("AND-05")
+        executor, transport, writer = self._executor("AND-05")
         transport.fail_successor_foreground = True
 
         def force_stop(package, timeout):
@@ -6646,7 +10949,15 @@ class ExecutorLifecycleTests(unittest.TestCase):
         result = executor.execute(now=NOW)
         self.assertEqual(result.status, "blocked")
         self.assertEqual(result.completed_operations, 44)
-        self.assertIn("qualification foreground", result.blocker)
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-05-45",
+            "successor_foreground_unproven",
+                evidence.AssertionOutcome.BLOCKED,
+            )
+        )
 
     def test_terminal_receipt_mismatch_blocks(self):
         executor, _, writer = self._executor()
@@ -6992,7 +11303,7 @@ class ExecutorLifecycleTests(unittest.TestCase):
             return original(package, timeout)
 
         observer.observe_process = process
-        executor, _, _ = self._executor(
+        executor, _, writer = self._executor(
             "AND-05",
             transport=transport,
             observer=observer,
@@ -7001,13 +11312,71 @@ class ExecutorLifecycleTests(unittest.TestCase):
         self.assertEqual(result.status, "blocked")
         self.assertEqual(result.completed_operations, 19)
         self.assertIn("process", result.blocker)
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-05-20",
+                "process_state_unknown",
+                evidence.AssertionOutcome.BLOCKED,
+            )
+        )
+        self._assert_operations_not_run(
+            executor,
+            writer,
+            [f"and-05-{index:02d}" for index in range(21, 46)],
+        )
 
     def test_invalid_scan_root_observation_blocks(self) -> None:
-        executor, transport, _ = self._executor()
-        transport.observe_scan_root = lambda root_ref, timeout: None
+        executor, transport, writer = self._executor()
+        transport.scan_root_state_override = None
         result = executor.execute(now=NOW)
         self.assertEqual(result.status, "blocked")
         self.assertEqual(result.completed_operations, 27)
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-04-28",
+                "scan_root_state_unavailable",
+                evidence.AssertionOutcome.BLOCKED,
+            )
+        )
+        self._assert_operations_not_run(
+            executor,
+            writer,
+            ["and-04-29", "and-04-30", "and-04-31"],
+        )
+
+    def test_scanrun_state_must_match_historical_root_terminal_state(self) -> None:
+        transport = ScriptedTransport("AND-04")
+        observer = ScriptedObserver(transport)
+        original = transport.observe_scan_run
+
+        def scan_run(parent_ref, scan_run_ref, root_ref, timeout):
+            return replace(
+                original(parent_ref, scan_run_ref, root_ref, timeout),
+                scan_state="scanning",
+            )
+
+        transport.observe_scan_run = scan_run
+        executor, _, writer = self._executor(
+            "AND-04", transport=transport, observer=observer
+        )
+        result = executor.execute(now=NOW)
+
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.completed_operations, 29)
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                "and-04-30",
+                "result",
+                evidence.AssertionOutcome.FAILED,
+            )
+        )
+        self._assert_operations_not_run(executor, writer, ["and-04-31"])
 
     def test_uncertain_restoration_effect_blocks(self) -> None:
         executor, transport, _ = self._executor()
@@ -7228,12 +11597,27 @@ class ExecutorLifecycleTests(unittest.TestCase):
         self.assertIn("Jobs surface", result.blocker)
 
     def test_completed_before_process_loss_blocks_retry_obligations(self) -> None:
-        executor, transport, _ = self._executor("AND-05")
+        executor, transport, writer = self._executor("AND-05")
         self._force_stop_into(transport, contract.RecoveryState.COMPLETED)
         result = executor.execute(now=NOW)
         self.assertEqual(result.status, "blocked")
         self.assertEqual(result.completed_operations, 32)
         self.assertIn("terminal_before_process_loss_proven", result.blocker)
+        operation_id = self._operation_id_for_handler("AND-05", "recovered_lifecycle")
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                operation_id,
+                "terminal_before_process_loss_proven",
+                evidence.AssertionOutcome.BLOCKED,
+            )
+        )
+        self._assert_operations_not_run(
+            executor,
+            writer,
+            [f"and-05-{index:02d}" for index in range(34, 46)],
+        )
 
     def test_interrupted_recovery_state_fails(self) -> None:
         executor, transport, _ = self._executor("AND-05")
@@ -7808,14 +12192,19 @@ class ExecutorLifecycleTests(unittest.TestCase):
         self.assertEqual(result.status, "blocked")
         self.assertEqual(result.completed_operations, 34)
         self.assertEqual(transport.retry_calls, 0)
-        self.assertFalse(
+        self.assertTrue(
             self._assertion_recorded(
                 executor,
                 writer,
                 "and-05-35",
-                "intent",
-                evidence.AssertionOutcome.NOT_RUN,
+                "retry_pre_dispatch_identity_unavailable",
+                evidence.AssertionOutcome.BLOCKED,
             )
+        )
+        self._assert_operations_not_run(
+            executor,
+            writer,
+            [f"and-05-{index:02d}" for index in range(36, 46)],
         )
 
     def test_pre_retry_identity_observer_exception_blocks_before_retry_intent(self):
@@ -7860,6 +12249,11 @@ class ExecutorLifecycleTests(unittest.TestCase):
             f"{executor._spec.session_id}:and-05-35:intent",
         )
         self.assertFalse(any(key == intent_key for key, _ in writer.assertion_keys))
+        self._assert_operations_not_run(
+            executor,
+            writer,
+            [f"and-05-{index:02d}" for index in range(36, 46)],
+        )
 
     def test_pre_retry_identity_session_binding_change_keeps_integrity_blocker(self):
         transport = ScriptedTransport("AND-05")
@@ -7913,6 +12307,11 @@ class ExecutorLifecycleTests(unittest.TestCase):
                 "operation-outcome-unrecorded",
                 evidence.AssertionOutcome.BLOCKED,
             )
+        )
+        self._assert_operations_not_run(
+            executor,
+            writer,
+            [f"and-05-{index:02d}" for index in range(36, 46)],
         )
 
     def test_pre_retry_identity_operation_deadline_expiry_keeps_deadline_blocker(self):
@@ -7970,6 +12369,11 @@ class ExecutorLifecycleTests(unittest.TestCase):
                 "operation-outcome-unrecorded",
                 evidence.AssertionOutcome.BLOCKED,
             )
+        )
+        self._assert_operations_not_run(
+            executor,
+            writer,
+            [f"and-05-{index:02d}" for index in range(36, 46)],
         )
 
     def test_pre_retry_equality_impersonation_blocks_before_retry_intent(self):
@@ -8740,7 +13144,25 @@ class ExecutorLifecycleTests(unittest.TestCase):
         self.assertEqual(transport.force_stop_calls, 1)
         self.assertEqual(transport.launch_calls, 1)
         self.assertEqual(transport.retry_calls, 1)
-        self.assertFalse(self._successor_terminal_keys(executor, writer, "terminal"))
+        terminal_operation_id = self._operation_id_for_handler(
+            "AND-05", "successor_terminal"
+        )
+        self.assertTrue(
+            self._assertion_recorded(
+                executor,
+                writer,
+                terminal_operation_id,
+                "successor_terminal_unavailable",
+                evidence.AssertionOutcome.BLOCKED,
+            )
+        )
+        self.assertFalse(self._assertion_recorded(
+            executor,
+            writer,
+            terminal_operation_id,
+            "result",
+            evidence.AssertionOutcome.NOT_RUN,
+        ))
 
 
 if __name__ == "__main__":

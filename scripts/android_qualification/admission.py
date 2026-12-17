@@ -1867,6 +1867,28 @@ def _admit_job_lifecycle_session(
         return _result(AdmissionCode.ADD_SCAN_PLAN_INVALID)
     if not _complete_lifecycle_artifact(artifact):
         return _result(AdmissionCode.ARTIFACT_OBSERVATION_UNAVAILABLE)
+
+    def recheck_window() -> AdmissionResult | None:
+        instant = clock()
+        if (
+            not _now_is_utc(instant)
+            or instant >= authorization.session_deadline
+            or not _validate_approval(authorization, approval, instant)
+        ):
+            return _result(AdmissionCode.APPROVAL_INVALID)
+        if instant > authorization.issued_at + timedelta(
+            seconds=JOB_LIFECYCLE_LATEST_ADMISSION_SECONDS
+        ):
+            return _result(AdmissionCode.SESSION_EXPIRED)
+        if (
+            instant + timedelta(seconds=span) > authorization.session_deadline
+            or authorization.session_deadline + timedelta(seconds=closure)
+            > authorization.cleanup_deadline
+            or instant + timedelta(seconds=span) > approval.valid_until
+        ):
+            return _result(AdmissionCode.ADD_SCAN_PLAN_INVALID)
+        return None
+
     try:
         pending = pending_for_device(
             authorization.target_serial,
@@ -1877,6 +1899,9 @@ def _admit_job_lifecycle_session(
     if pending is not None:
         return _result(AdmissionCode.DEVICE_RESTORATION_PENDING)
     if not _validate_host_artifact(authorization, artifact) or artifact.source_dirty:
+        window_error = recheck_window()
+        if window_error is not None:
+            return window_error
         return _lifecycle_failure(AdmissionCode.ARTIFACT_MISMATCH)
     timeout = min(30, int((authorization.session_deadline - instant).total_seconds()))
     if timeout < 1:
@@ -1895,24 +1920,9 @@ def _admit_job_lifecycle_session(
         AdmissionCode.NO_RESET_BASELINE_MISMATCH,
     ):
         return _result(code)
-    instant = clock()
-    if (
-        not _now_is_utc(instant)
-        or instant >= authorization.session_deadline
-        or not _validate_approval(authorization, approval, instant)
-    ):
-        return _result(AdmissionCode.APPROVAL_INVALID)
-    if instant > authorization.issued_at + timedelta(
-        seconds=JOB_LIFECYCLE_LATEST_ADMISSION_SECONDS
-    ):
-        return _result(AdmissionCode.SESSION_EXPIRED)
-    if (
-        instant + timedelta(seconds=span) > authorization.session_deadline
-        or authorization.session_deadline + timedelta(seconds=closure)
-        > authorization.cleanup_deadline
-        or instant + timedelta(seconds=span) > approval.valid_until
-    ):
-        return _result(AdmissionCode.ADD_SCAN_PLAN_INVALID)
+    window_error = recheck_window()
+    if window_error is not None:
+        return window_error
     try:
         pending = pending_for_device(
             authorization.target_serial,
@@ -1922,7 +1932,10 @@ def _admit_job_lifecycle_session(
         return _result(AdmissionCode.DEVICE_SAFETY_STATE_UNAVAILABLE)
     if pending is not None:
         return _result(AdmissionCode.DEVICE_RESTORATION_PENDING)
-    # Expiry and pending restoration also invalidate an apparent contradiction.
+    # The safety read can wait on a lock past the admission deadline.
+    window_error = recheck_window()
+    if window_error is not None:
+        return window_error
     if code is not AdmissionCode.ADMITTED:
         return _lifecycle_failure(code)
     claim = _claim_approval_once(

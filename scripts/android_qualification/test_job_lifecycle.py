@@ -2483,6 +2483,52 @@ class AdmissionLifecycleTests(unittest.TestCase):
         self.assertEqual(result.code, admission.AdmissionCode.APPROVAL_INVALID)
         self.assertIsNone(result.session)
 
+    def test_contradiction_requires_current_approval_after_clear_safety_read(self):
+        authorization = _load_lifecycle_authorization(self.directory, _authorization_document())
+        approval = _load_approval(self.directory, authorization)
+        for source, artifact, mismatch in (
+            ("host", replace(_artifact(), version_code=999), admission.AdmissionCode.ARTIFACT_MISMATCH),
+            ("installed", _artifact(), admission.AdmissionCode.QUALIFICATION_APP_INCOMPATIBLE),
+        ):
+            for finish, expected in (
+                (approval.valid_until, admission.AdmissionCode.APPROVAL_INVALID),
+                (NOW + timedelta(seconds=1), admission.AdmissionCode.SESSION_EXPIRED),
+                (NOW, mismatch),
+            ):
+                with self.subTest(source=source, expected=expected):
+                    clock = mock.Mock(return_value=NOW)
+                    transport = mock.Mock(spec_set=["observe_baseline", "dispatch"])
+                    transport.observe_baseline.return_value = _baseline(version_code=999)
+
+                    def clear_safety(serial, *, path):
+                        if source == "host" or transport.observe_baseline.called:
+                            clock.return_value = finish
+                        return None
+
+                    with (
+                        mock.patch.object(admission, "pending_for_device", side_effect=clear_safety) as read,
+                        mock.patch.object(admission, "_claim_approval_once") as claim,
+                        mock.patch.object(admission, "_register_admitted_session") as register,
+                        mock.patch.object(admission, "_register_job_lifecycle_session") as bind,
+                    ):
+                        result = admission._admit_job_lifecycle_session(
+                            authorization, approval, artifact, transport, now=NOW, clock=clock
+                        )
+                    self.assertEqual(read.call_count, 1 if source == "host" else 2)
+                    self.assertEqual(
+                        transport.mock_calls, [] if source == "host" else [mock.call.observe_baseline(30)]
+                    )
+                    claim.assert_not_called()
+                    register.assert_not_called()
+                    bind.assert_not_called()
+                    self.assertIsNone(result.session)
+                    self.assertEqual(result.code, expected)
+                    status = (
+                        admission.AdmissionStatus.FAILED
+                        if expected is mismatch else admission.AdmissionStatus.BLOCKED
+                    )
+                    self.assertEqual(result.status, status)
+
     def test_host_mismatch_requires_clear_local_restoration_state(self):
         wrong = replace(_artifact(), apk_sha256="9" * 64)
         cases = (

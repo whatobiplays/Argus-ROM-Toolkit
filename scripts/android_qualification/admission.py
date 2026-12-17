@@ -5038,7 +5038,16 @@ def _execute_closed_admitted_session(
                 assert issue27_executor_module is not None
                 dispatch = issue27_executor_module._dispatch_library_interaction_operation
             for operation in operations:
-                dispatch(executor, operation)
+                if issue26_executor or executor._inactive_observer is None:
+                    dispatch(executor, operation)
+                    continue
+                # Only the claimed, closed plan can open an inactive read window.
+                executor._live_operation = operation
+                try:
+                    dispatch(executor, operation)
+                finally:
+                    executor._live_operation = None
+                    executor._operation_window = None
             if issue26_executor:
                 executor._workflow_completed = (
                     executor._admission == "admitted"

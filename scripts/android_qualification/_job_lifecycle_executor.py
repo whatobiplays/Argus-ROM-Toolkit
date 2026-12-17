@@ -19,6 +19,7 @@ from typing import Protocol
 
 from . import admission as _admission
 from . import evidence
+from . import _job_lifecycle_trace as inactive_trace
 from ._job_lifecycle_contract import (
     ACTIVE_STATES,
     TERMINAL_STATES,
@@ -251,6 +252,87 @@ def _valid_ref(value: object) -> bool:
     return type(value) is str and 1 <= len(value) <= 256
 
 
+def _baseline_observation_complete(
+    observed: JobLifecycleBaselineObservation,
+) -> bool:
+    """Require coherent identities, counts, and history before comparing pins."""
+    if type(observed) is not JobLifecycleBaselineObservation:
+        return False
+    if (
+        type(observed.connected_serials) is not tuple
+        or not observed.connected_serials
+        or any(type(serial) is not str or not serial for serial in observed.connected_serials)
+        or type(observed.android_api_level) is not int
+        or observed.android_api_level <= 0
+        or not _valid_ref(observed.abi)
+        or type(observed.capabilities) is not frozenset
+        or any(not _valid_ref(value) for value in observed.capabilities)
+        or not _valid_ref(observed.package_name)
+        or type(observed.version_code) is not int
+        or observed.version_code <= 0
+        or type(observed.certificate_sha256) is not str
+        or _admission._SHA256_RE.fullmatch(observed.certificate_sha256) is None
+        or type(observed.artifact_sha256) is not str
+        or _admission._SHA256_RE.fullmatch(observed.artifact_sha256) is None
+        or not _valid_ref(observed.foreground_package)
+        or type(observed.interference_free) is not bool
+        or type(observed.available_storage_bytes) is not int
+        or observed.available_storage_bytes < 0
+        or type(observed.library_membership_count) is not int
+        or observed.library_membership_count < 0
+        or not _valid_ref(observed.selected_root_ref)
+        or type(observed.last_scan_state) is not str
+        or observed.last_scan_state not in _admission._JOB_LIFECYCLE_SCAN_STATES
+        or type(observed.visible_refresh_row_count) is not int
+        or observed.visible_refresh_row_count < 0
+        or type(observed.active_refresh_row_count) is not int
+        or observed.active_refresh_row_count < 0
+        or type(observed.pending_cleanup_refs) is not tuple
+        or type(observed.pending_restoration_refs) is not tuple
+        or any(not _valid_ref(value) for value in observed.pending_cleanup_refs)
+        or any(not _valid_ref(value) for value in observed.pending_restoration_refs)
+        or type(observed.refresh_control_present) is not bool
+        or type(observed.jobs_navigation_present) is not bool
+        or not _valid_ref(observed.task_continuity_ref)
+        or not _valid_ref(observed.observer_ref)
+        or type(observed.observer_receipt_sha256) is not str
+        or _admission._SHA256_RE.fullmatch(observed.observer_receipt_sha256) is None
+        or type(observed.library_membership_ids) is not tuple
+        or any(not _valid_ref(value) for value in observed.library_membership_ids)
+        or not _valid_ref(observed.selected_root_id)
+        or type(observed.job_states) is not tuple
+        or any(
+            type(value) is not tuple
+            or len(value) != 2
+            or not _valid_ref(value[0])
+            or not _valid_ref(value[1])
+            for value in observed.job_states
+        )
+        or type(observed.jobs_history_complete) is not bool
+        or type(observed.terminal_refresh_run_refs) is not tuple
+        or any(not _valid_ref(value) for value in observed.terminal_refresh_run_refs)
+        or observed.jobs_history_complete is not True
+    ):
+        return False
+    return (
+        len(set(observed.connected_serials)) == len(observed.connected_serials)
+        and observed.library_membership_count == len(observed.library_membership_ids)
+        and len(set(observed.library_membership_ids))
+        == len(observed.library_membership_ids)
+        and observed.visible_refresh_row_count
+        == observed.active_refresh_row_count
+        + len(observed.terminal_refresh_run_refs)
+        and len(set(observed.terminal_refresh_run_refs))
+        == len(observed.terminal_refresh_run_refs)
+        and len({job_id for job_id, _state in observed.job_states})
+        == len(observed.job_states)
+        and len(set(observed.pending_cleanup_refs))
+        == len(observed.pending_cleanup_refs)
+        and len(set(observed.pending_restoration_refs))
+        == len(observed.pending_restoration_refs)
+    )
+
+
 def _relation_for_root(
     relations: tuple[ScanRunRelation, ...], root_ref: str | None
 ) -> ScanRunRelation | None:
@@ -285,6 +367,7 @@ class _JobLifecycleOperationExecutor:
         observer: JobLifecycleObserver,
         writer: evidence.ExecutionWriter,
         evidence_spec: evidence.SessionSpec,
+        inactive_trace_capture: inactive_trace.InactiveQualificationTrace | None = None,
         monotonic=time.monotonic,
         sleeper=time.sleep,
     ) -> None:
@@ -293,6 +376,7 @@ class _JobLifecycleOperationExecutor:
         self._observer = observer
         self._writer = writer
         self._spec = evidence_spec
+        self._inactive_trace = inactive_trace_capture
         self._monotonic = monotonic
         self._sleeper = sleeper
         self._started = 0.0
@@ -599,6 +683,40 @@ class _JobLifecycleOperationExecutor:
         *,
         measurements: tuple[evidence.Measurement, ...] = (),
     ) -> None:
+        source_stop: _JobLifecycleStop | None = None
+        if (
+            self._inactive_trace is not None
+            and self._attempted_operation is not None
+            and key == self._step_key(self._attempted_operation) + ":result"
+            and not self._inactive_trace.post_effect_source_pending(
+                self._attempted_operation
+            )
+            and not (
+                self._inactive_trace._g3_checked
+                and self._inactive_trace._g3_gate_result is not None
+                and self._inactive_trace._g3_gate_result.outcome
+                is evidence.AssertionOutcome.FAILED
+                and self._attempted_index == 6
+            )
+        ):
+            source_result = self._inactive_trace.operation_source_prerequisite(
+                self._attempted_operation
+            )
+            if source_result.outcome is not evidence.AssertionOutcome.PASSED:
+                outcome = (
+                    source_result.outcome
+                    if source_result.outcome in {
+                        evidence.AssertionOutcome.BLOCKED,
+                        evidence.AssertionOutcome.FAILED,
+                    }
+                    else evidence.AssertionOutcome.BLOCKED
+                )
+                source_stop = _JobLifecycleStop(
+                    source_result.code,
+                    failed=outcome is evidence.AssertionOutcome.FAILED,
+                )
+        if outcome is evidence.AssertionOutcome.FAILED:
+            self._assertion_failed = True
         attempted_categorical = (
             self._attempted_operation is not None
             and outcome
@@ -611,24 +729,24 @@ class _JobLifecycleOperationExecutor:
         if attempted_categorical:
             self._attempted_outcome.begin_append()
         try:
-            self._writer.append_assertion(
-                self._spec.session_id,
-                evidence.AssertionObservation(
-                    assertion_ref=_add_scan_alias(
-                        "assertion", f"{self._spec.session_id}:{key}"
-                    ),
-                    rules_ref=self._spec.rules.rules_ref,
-                    rules_version=self._spec.rules.rules_version,
-                    rules_sha256=self._spec.rules.rules_sha256,
-                    observed_at=_add_scan_timestamp(self._logical_now()),
-                    expected_outcome=evidence.AssertionOutcome.PASSED,
-                    actual_outcome=outcome,
-                    evidence_refs=self._evidence_refs,
-                    measurements=measurements,
+            observation = evidence.AssertionObservation(
+                assertion_ref=_add_scan_alias(
+                    "assertion", f"{self._spec.session_id}:{key}"
                 ),
-                self._request(key),
+                rules_ref=self._spec.rules.rules_ref,
+                rules_version=self._spec.rules.rules_version,
+                rules_sha256=self._spec.rules.rules_sha256,
+                observed_at=_add_scan_timestamp(self._logical_now()),
+                expected_outcome=evidence.AssertionOutcome.PASSED,
+                actual_outcome=outcome,
+                evidence_refs=self._evidence_refs,
+                measurements=measurements,
             )
+            request = self._request(key)
+            self._writer.append_assertion(self._spec.session_id, observation, request)
         except Exception:
+            if self._inactive_trace is not None:
+                self._inactive_trace.record_append_failure()
             if attempted_categorical:
                 self._blocker = (
                     "The attempted operation outcome could not be durably appended; "
@@ -637,6 +755,22 @@ class _JobLifecycleOperationExecutor:
             raise
         if attempted_categorical:
             self._attempted_outcome.append_succeeded(outcome)
+        if self._inactive_trace is not None:
+            try:
+                self._inactive_trace.record_assertion(
+                    self._attempted_operation,
+                    key,
+                    outcome,
+                    request,
+                )
+            except Exception:
+                self._inactive_trace.record_append_failure()
+                if self._attempted_operation is not None:
+                    raise _JobLifecycleStop(
+                        "The assertion was written but its trace receipt is unavailable."
+                    ) from None
+        if source_stop is not None:
+            raise source_stop
 
     def _step_key(self, operation: OperationAuthorization) -> str:
         return operation.operation_id
@@ -650,8 +784,7 @@ class _JobLifecycleOperationExecutor:
     def _record_result(
         self, operation: OperationAuthorization, passed: bool
     ) -> None:
-        if not passed:
-            self._assertion_failed = True
+        """Record a result after the source gate chooses its final classification."""
         self._append_assertion(
             self._step_key(operation) + ":result",
             evidence.AssertionOutcome.PASSED
@@ -716,6 +849,15 @@ class _JobLifecycleOperationExecutor:
 
     def execute(self, *, now: datetime | None = None) -> JobLifecycleExecutionResult:
         return _admission._execute_closed_admitted_session(self, now=now)
+
+    @property
+    def inactive_qualification_result(
+        self,
+    ) -> inactive_trace.InactiveQualificationResult | None:
+        """Return the in-memory successor reduction when that path is enabled."""
+        if self._inactive_trace is None:
+            return None
+        return self._inactive_trace.reduce()
 
     def _validate_inputs(self) -> None:
         binding = _admission._job_lifecycle_admission_binding(self._session)
@@ -804,6 +946,24 @@ class _JobLifecycleOperationExecutor:
         self._baseline = binding.baseline
         self._baseline_binding_sha256 = binding.baseline_sha256
         self._task_ref = binding.task_continuity_ref
+        if self._inactive_trace is not None:
+            self._inactive_trace.bind_session(
+                baseline=self._baseline,
+                scenario_id=self._scenario_id,
+                session_id=self._spec.session_id,
+                authorization_sha256=authorization.canonical_sha256,
+                artifact_sha256=authorization.apk_sha256,
+                plan_sha256=authorization.plan_sha256,
+                operation_ids=tuple(
+                    operation.operation_id for operation in authorization.operations
+                ),
+                host_authorization=authorization,
+                observer_authorization=(
+                    self._inactive_trace._observer_authorization
+                ),
+            )
+            if self._inactive_trace._binding_error:
+                self._inactive_trace = None
 
     def _plan_operations(self) -> tuple[OperationAuthorization, ...]:
         authorization = self._session.authorization
@@ -836,6 +996,11 @@ class _JobLifecycleOperationExecutor:
         if handler is None:
             raise _JobLifecycleStop("The plan contains an unsupported lifecycle step.")
         self._current_operation(operation)
+        if self._inactive_trace is not None:
+            self._inactive_trace.begin_operation(
+                operation,
+                timeout_seconds=self._operation_timeout,
+            )
         handler(operation, spec)
 
     def _dispatch_all(self, operations: tuple[OperationAuthorization, ...]) -> None:
@@ -901,6 +1066,8 @@ class _JobLifecycleOperationExecutor:
             type(value) is ProcessAndForegroundObservation,
             "The independent process observation is unavailable.",
         )
+        if self._inactive_trace is not None:
+            self._inactive_trace.capture_os_process(operation, value)
         return value
 
     def _observe_library(self, operation: OperationAuthorization) -> LibrarySurfaceObservation:
@@ -909,11 +1076,16 @@ class _JobLifecycleOperationExecutor:
             type(value) is LibrarySurfaceObservation,
             "The Library surface observation is unavailable.",
         )
+        if self._inactive_trace is not None:
+            self._inactive_trace.capture_ui(operation, value)
         return value
 
     def _observe_library_value(self, operation: OperationAuthorization):
         """Return a raw Library observation so the oracle can record BLOCKED."""
-        return self._call(lambda timeout: self._transport.observe_library(timeout))
+        value = self._call(lambda timeout: self._transport.observe_library(timeout))
+        if self._inactive_trace is not None:
+            self._inactive_trace.capture_ui(operation, value)
+        return value
 
     def _observe_jobs(self, operation: OperationAuthorization) -> JobsSurfaceObservation:
         value = self._call(lambda timeout: self._transport.observe_jobs(timeout))
@@ -921,6 +1093,23 @@ class _JobLifecycleOperationExecutor:
             type(value) is JobsSurfaceObservation,
             "The Jobs surface observation is unavailable.",
         )
+        if self._inactive_trace is not None:
+            self._inactive_trace.capture_ui(operation, value)
+        return value
+
+    def _observe_identity(
+        self,
+        operation: OperationAuthorization,
+        parent_ref: str | None,
+        *,
+        failure: str = "A typed lifecycle call failed or returned an uncertain outcome.",
+    ) -> object:
+        value = self._call(
+            lambda timeout: self._observer.observe_identity(parent_ref, timeout),
+            failure=failure,
+        )
+        if self._inactive_trace is not None:
+            self._inactive_trace.capture_product_identity(operation, value)
         return value
 
     def _observe_detail(
@@ -935,6 +1124,8 @@ class _JobLifecycleOperationExecutor:
             type(value) is RefreshDetailObservation,
             "The Library Refresh detail observation is unavailable.",
         )
+        if self._inactive_trace is not None:
+            self._inactive_trace.capture_ui(operation, value)
         return value
 
     def _observe_progress(
@@ -950,11 +1141,41 @@ class _JobLifecycleOperationExecutor:
             type(value) is RefreshProgressFacts,
             "Committed parent refresh progress is unavailable.",
         )
+        if self._inactive_trace is not None:
+            self._inactive_trace.capture_ui(operation, value)
+        return value
+
+    def _observe_scan_root(
+        self, operation: OperationAuthorization, root_ref: str
+    ) -> ScanRootObservation:
+        value = self._call(
+            lambda timeout: self._transport.observe_scan_root(root_ref, timeout)
+        )
+        if self._inactive_trace is not None:
+            self._inactive_trace.capture_ui(operation, value)
+        return value
+
+    def _observe_scan_run(
+        self,
+        operation: OperationAuthorization,
+        parent_ref: str,
+        scan_run_ref: str,
+        root_ref: str,
+    ) -> ScanRunObservation:
+        value = self._call(
+            lambda timeout: self._transport.observe_scan_run(
+                parent_ref, scan_run_ref, root_ref, timeout
+            )
+        )
+        if self._inactive_trace is not None:
+            self._inactive_trace.capture_ui(operation, value)
         return value
 
     def _record_oracle(
         self, operation: OperationAuthorization, result: OracleResult
     ) -> None:
+        if self._inactive_trace is not None:
+            self._inactive_trace.record_oracle_result(operation, result)
         if result.outcome is evidence.AssertionOutcome.PASSED:
             self._append_assertion(
                 self._step_key(operation) + ":result",
@@ -968,7 +1189,8 @@ class _JobLifecycleOperationExecutor:
             )
             raise _JobLifecycleStop(result.code)
         if result.outcome is evidence.AssertionOutcome.FAILED:
-            self._assertion_failed = True
+            if self._inactive_trace is None:
+                self._assertion_failed = True
             self._append_assertion(
                 self._step_key(operation) + ":result",
                 evidence.AssertionOutcome.FAILED,
@@ -1012,6 +1234,12 @@ class _JobLifecycleOperationExecutor:
             self._uncertain_effect(operation, f"{action} navigation")
         if ok is not True:
             self._uncertain_effect(operation, f"{action} navigation")
+        if self._inactive_trace is not None:
+            self._inactive_trace.capture_ui_action(
+                operation,
+                action=action,
+                target_ref=expected_run_ref or expected_root_ref,
+            )
         try:
             self._record_result(operation, True)
         except Exception:
@@ -1088,6 +1316,11 @@ class _JobLifecycleOperationExecutor:
 
     def _step_baseline(self, operation, spec) -> None:
         observed = self._observe_baseline(operation)
+        if self._inactive_trace is not None and not _baseline_observation_complete(observed):
+            self._record_blocked(operation, "baseline_observation_incomplete")
+            raise _JobLifecycleStop(
+                "The independent no-reset baseline is incomplete."
+            )
         if (
             observed.digest() != self._baseline_binding_sha256
             or observed.connected_serials != (self._session.authorization.target_serial,)
@@ -1174,6 +1407,15 @@ class _JobLifecycleOperationExecutor:
             expected_process=ProcessState.PRESENT,
             require_foreground=True,
         )
+        if self._inactive_trace is not None:
+            g3 = self._inactive_trace.g3_prerequisite()
+            self._inactive_trace.record_g3_result(operation, g3)
+            if g3.outcome is evidence.AssertionOutcome.FAILED:
+                self._record_result(operation, False)
+                raise _JobLifecycleStop(g3.code, failed=True)
+            if g3.outcome is not evidence.AssertionOutcome.PASSED:
+                self._record_blocked(operation, g3.code)
+                raise _JobLifecycleStop(g3.code)
         self._record_intent(operation)
         self._refresh_attempted = True
         try:
@@ -1181,12 +1423,14 @@ class _JobLifecycleOperationExecutor:
         except _JobLifecycleStop:
             self._uncertain_effect(operation, "Library Refresh start")
         self._refresh_started = True
+        if self._inactive_trace is not None:
+            self._inactive_trace.capture_ui_action(
+                operation, action="start_library_refresh", target_ref=None
+            )
         self._record_result(operation, True)
 
     def _step_refresh_arrival(self, operation, spec) -> None:
-        identity = self._call(
-            lambda timeout: self._observer.observe_identity(None, timeout)
-        )
+        identity = self._observe_identity(operation, None)
         if not (
             type(identity) is JobIdentityObservation
             and identity.parent_identity_complete()
@@ -1216,6 +1460,23 @@ class _JobLifecycleOperationExecutor:
                 "The newly observed parent JobRunId appears in the admitted terminal history; "
                 "the new refresh identity is ambiguous."
             )
+        if self._inactive_trace is not None:
+            jobs = self._observe_jobs(operation)
+            if not jobs.established():
+                self._record_blocked(operation, "refresh_arrival_ui_unavailable")
+                raise _JobLifecycleStop(
+                    "The Jobs surface does not independently show the admitted refresh."
+                )
+            if (
+                jobs.parent_run_ref != identity.parent_run_ref
+                or jobs.state is not identity.parent_state
+                or jobs.active_refresh_row_count != 1
+            ):
+                self._record_result(operation, False)
+                raise _JobLifecycleStop(
+                    "The Jobs surface contradicts the observed refresh identity.",
+                    failed=True,
+                )
         self._parent_ref = identity.parent_run_ref
         self._scope_ref = identity.frozen_scope_ref
         self._requested_root_refs = identity.requested_root_refs
@@ -1228,6 +1489,13 @@ class _JobLifecycleOperationExecutor:
         self._require(_valid_ref(self._parent_ref), "The parent refresh identity is unavailable.")
         progress = self._observe_progress(operation, self._parent_ref)
         result = validate_refresh_progress(progress)
+        if (
+            self._inactive_trace is not None
+            and result.outcome is evidence.AssertionOutcome.PASSED
+            and _valid_ref(progress.parent_run_ref)
+            and progress.parent_run_ref != self._parent_ref
+        ):
+            result = OracleResult(evidence.AssertionOutcome.FAILED, "progress_parent_mismatch")
         self._record_oracle(operation, result)
         self._first_progress = progress
 
@@ -1310,9 +1578,7 @@ class _JobLifecycleOperationExecutor:
 
     def _step_parent_child_identity(self, operation, spec) -> None:
         self._require(_valid_ref(self._parent_ref), "The parent refresh identity is unavailable.")
-        identity = self._call(
-            lambda timeout: self._observer.observe_identity(self._parent_ref, timeout)
-        )
+        identity = self._observe_identity(operation, self._parent_ref)
         self._require(
             type(identity) is JobIdentityObservation,
             "The parent JobRun and ScanRun relation observation is unavailable.",
@@ -1345,6 +1611,19 @@ class _JobLifecycleOperationExecutor:
             expected_scope_ref=self._scope_ref,
         )
         if result.outcome is evidence.AssertionOutcome.PASSED:
+            if self._inactive_trace is not None:
+                detail = self._observe_detail(operation, self._parent_ref)
+                if not detail.established():
+                    self._record_blocked(operation, "parent_detail_link_unavailable")
+                    raise _JobLifecycleStop(
+                        "The UI parent detail reference is unavailable."
+                    )
+                if detail.parent_run_ref != identity.parent_run_ref:
+                    self._record_result(operation, False)
+                    raise _JobLifecycleStop(
+                        "The linked UI detail names a different parent JobRun.",
+                        failed=True,
+                    )
             self._source_identity = identity
             self._scan_run_relations = identity.scan_run_relations or ()
             root_ref = self._scan_root_ref or (
@@ -1448,6 +1727,13 @@ class _JobLifecycleOperationExecutor:
             )
         except _JobLifecycleStop:
             self._uncertain_effect(operation, "foreground return")
+        if self._inactive_trace is not None:
+            surface = self._observe_library_value(operation)
+            if type(surface) is not LibrarySurfaceObservation or not surface.established():
+                self._record_blocked(operation, "returned_task_surface_unavailable")
+                raise _JobLifecycleStop(
+                    "The returned qualification task has no established Library surface."
+                )
         self._record_result(operation, True)
 
     def _step_foreground_restored(self, operation, spec) -> None:
@@ -1478,6 +1764,13 @@ class _JobLifecycleOperationExecutor:
                 "The original qualification task continuity was not preserved.",
                 failed=True,
             )
+        if self._inactive_trace is not None:
+            surface = self._observe_library_value(operation)
+            if type(surface) is not LibrarySurfaceObservation or not surface.established():
+                self._record_blocked(operation, "foreground_surface_unavailable")
+                raise _JobLifecycleStop(
+                    "The restored qualification task has no established Library surface."
+                )
         self._record_result(operation, True)
 
     def _step_jobs_returned(self, operation, spec) -> None:
@@ -1508,6 +1801,10 @@ class _JobLifecycleOperationExecutor:
             if not _valid_ref(observed.parent_run_ref):
                 saw_unavailable = True
             elif observed.parent_run_ref != self._parent_ref:
+                if self._inactive_trace is not None and (
+                    deadline is None or self._monotonic() < deadline
+                ):
+                    self._inactive_trace.acquire_product_observations(operation)
                 self._record_result(operation, False)
                 raise _JobLifecycleStop(
                     "The recovered refresh detail contradicts parent identity.",
@@ -1521,6 +1818,11 @@ class _JobLifecycleOperationExecutor:
                 if deadline is not None and self._monotonic() >= deadline:
                     saw_unavailable = True
                     break
+                if self._inactive_trace is not None:
+                    self._inactive_trace.acquire_product_observations(operation)
+                    if deadline is not None and self._monotonic() >= deadline:
+                        saw_unavailable = True
+                        break
                 return observed
             elif observed.state in ACTIVE_STATES:
                 saw_active = True
@@ -1604,9 +1906,7 @@ class _JobLifecycleOperationExecutor:
         )
         self._require(_valid_ref(root_ref), "The authorized Sources root is unavailable.")
         self._scan_root_ref = root_ref
-        observed = self._call(
-            lambda timeout: self._transport.observe_scan_root(root_ref, timeout)
-        )
+        observed = self._observe_scan_root(operation, root_ref)
         result = validate_scan_root_preloss(observed, expected_root_ref=root_ref)
         if result.outcome is evidence.AssertionOutcome.PASSED:
             self._preloss_root = observed
@@ -1640,11 +1940,7 @@ class _JobLifecycleOperationExecutor:
             "The pre-loss Sources root observation is unavailable.",
         )
         self._require(_valid_ref(self._scan_root_ref), "The Sources root identity is unavailable.")
-        observed = self._call(
-            lambda timeout: self._transport.observe_scan_root(
-                self._scan_root_ref, timeout
-            )
-        )
+        observed = self._observe_scan_root(operation, self._scan_root_ref)
         relation = _relation_for_root(self._scan_run_relations, self._scan_root_ref)
         relation_result = validate_scan_root_relation(
             observed,
@@ -1794,11 +2090,14 @@ class _JobLifecycleOperationExecutor:
             self._preloss_root is not None and _valid_ref(self._scan_root_ref),
             "The pre-loss Sources identity is unavailable.",
         )
+        observed_root = self._preloss_root
+        if self._inactive_trace is not None:
+            observed_root = self._observe_scan_root(operation, self._scan_root_ref)
         root_relation = _relation_for_root(
             self._scan_run_relations, self._scan_root_ref
         )
         root_result = validate_scan_root_relation(
-            self._preloss_root,
+            observed_root,
             expected_relation=root_relation,
         )
         if root_result.outcome is evidence.AssertionOutcome.FAILED:
@@ -1834,6 +2133,11 @@ class _JobLifecycleOperationExecutor:
         if type(observed.state) is not RecoveryState:
             self._record_blocked(operation, "parent_state_unavailable")
             raise _JobLifecycleStop("The pre-stop parent state is not proven.")
+        if self._inactive_trace is not None and observed.state is not self._parent_state:
+            self._record_blocked(operation, "pre_stop_parent_state_stale")
+            raise _JobLifecycleStop(
+                "The fresh pre-stop parent state differs from the captured state."
+            )
         if observed.state in TERMINAL_STATES:
             self._record_blocked(operation, "refresh_completed_before_stop")
             self._blocker = (
@@ -1863,6 +2167,14 @@ class _JobLifecycleOperationExecutor:
             expected_process=ProcessState.PRESENT,
             require_foreground=True,
         )
+        if self._inactive_trace is not None and self._attempted_index > 0:
+            pre_stop = self._planned_operations[self._attempted_index - 1]
+            prerequisite = self._inactive_trace.pre_effect_source_prerequisite(
+                pre_stop
+            )
+            if prerequisite.outcome is not evidence.AssertionOutcome.PASSED:
+                self._record_blocked(operation, prerequisite.code)
+                raise _JobLifecycleStop(prerequisite.code)
         self._record_intent(operation)
         try:
             self._call(
@@ -1915,6 +2227,13 @@ class _JobLifecycleOperationExecutor:
             )
         except _JobLifecycleStop:
             self._uncertain_effect(operation, "qualification relaunch")
+        if self._inactive_trace is not None:
+            surface = self._observe_library_value(operation)
+            if type(surface) is not LibrarySurfaceObservation or not surface.established():
+                self._record_blocked(operation, "relaunch_surface_unavailable")
+                raise _JobLifecycleStop(
+                    "The relaunched qualification package has no established Library surface."
+                )
         self._record_result(operation, True)
 
     def _step_foreground_launched(self, operation, spec) -> None:
@@ -1927,6 +2246,13 @@ class _JobLifecycleOperationExecutor:
             reason="The relaunched qualification shell is not proven in the foreground",
             foreground_blocker="foreground_launch_unproven",
         )
+        if self._inactive_trace is not None:
+            surface = self._observe_library_value(operation)
+            if type(surface) is not LibrarySurfaceObservation or not surface.established():
+                self._record_blocked(operation, "foreground_surface_unavailable")
+                raise _JobLifecycleStop(
+                    "The relaunched qualification package has no established Library surface."
+                )
         self._record_result(operation, True)
 
     def _step_jobs_recovered(self, operation, spec) -> None:
@@ -1989,6 +2315,7 @@ class _JobLifecycleOperationExecutor:
         if (
             type(observed.retry_control_count) is not int
             or observed.retry_control_count != 1
+            or (self._inactive_trace is not None and observed.retry_successor_run_ref is not None)
         ):
             self._record_blocked(operation, "retry_control_unavailable")
             raise _JobLifecycleStop("A unique retry control is unavailable.")
@@ -2011,11 +2338,8 @@ class _JobLifecycleOperationExecutor:
             "The fresh Retry relationship lookup failed; owner recovery is required."
         )
         try:
-            identity = self._call(
-                lambda timeout: self._observer.observe_identity(
-                    self._parent_ref, timeout
-                ),
-                failure=observer_failure,
+            identity = self._observe_identity(
+                operation, self._parent_ref, failure=observer_failure
             )
         except _JobLifecycleStop as stop:
             if stop.reason == observer_failure:
@@ -2043,18 +2367,51 @@ class _JobLifecycleOperationExecutor:
                 "The pre-Retry relationship proof is unavailable, ambiguous, or already "
                 "contains a retry successor."
             )
+        if self._inactive_trace is not None:
+            fresh_detail = self._observe_detail(operation, self._parent_ref)
+            if not fresh_detail.established():
+                self._record_blocked(operation, "retry_pre_dispatch_ui_unavailable")
+                raise _JobLifecycleStop(
+                    "Fresh source detail and Retry control evidence is unavailable."
+                )
+            if fresh_detail.parent_run_ref != self._parent_ref:
+                self._record_result(operation, False)
+                raise _JobLifecycleStop(
+                    "Fresh source detail names a different parent JobRun.",
+                    failed=True,
+                )
+            if (
+                fresh_detail.state is not self._parent_state
+                or fresh_detail.retry_control_count != 1
+                or fresh_detail.retry_successor_run_ref is not None
+            ):
+                self._record_blocked(operation, "retry_pre_dispatch_ui_stale")
+                raise _JobLifecycleStop(
+                    "Fresh source detail does not prove one eligible Retry control."
+                )
         self._verify_effect_target(
             operation,
             "retry_library_refresh",
             expected_process=ProcessState.PRESENT,
             require_foreground=True,
         )
+        if self._inactive_trace is not None:
+            prerequisite = self._inactive_trace.pre_effect_source_prerequisite(
+                operation
+            )
+            if prerequisite.outcome is not evidence.AssertionOutcome.PASSED:
+                self._record_blocked(operation, prerequisite.code)
+                raise _JobLifecycleStop(prerequisite.code)
         self._record_intent(operation)
         self._retry_dispatched = True
         try:
             self._call(lambda timeout: self._transport.retry_refresh(timeout))
         except _JobLifecycleStop:
             self._uncertain_effect(operation, "explicit retry")
+        if self._inactive_trace is not None:
+            self._inactive_trace.capture_ui_action(
+                operation, action="retry_library_refresh", target_ref=self._parent_ref
+            )
         self._record_result(operation, True)
 
     def _step_retry_outcome(self, operation, spec) -> None:
@@ -2062,9 +2419,39 @@ class _JobLifecycleOperationExecutor:
             not self._retry_observed,
             "A second retry would be required; that is not authorized.",
         )
-        identity = self._call(
-            lambda timeout: self._observer.observe_identity(self._parent_ref, timeout)
-        )
+        identity = self._observe_identity(operation, self._parent_ref)
+        if self._inactive_trace is not None and (
+            type(identity) is JobIdentityObservation
+            and _valid_ref(identity.successor_run_ref)
+        ):
+            successor_detail = self._observe_detail(
+                operation, identity.successor_run_ref
+            )
+            if not successor_detail.established():
+                self._record_blocked(operation, "retry_successor_detail_unavailable")
+                raise _JobLifecycleStop(
+                    "The successor detail identity is unavailable."
+                )
+            if (
+                _valid_ref(successor_detail.parent_run_ref)
+                and successor_detail.parent_run_ref != identity.successor_run_ref
+            ) or (
+                _valid_ref(successor_detail.retry_source_run_ref)
+                and _valid_ref(identity.source_run_ref)
+                and successor_detail.retry_source_run_ref != identity.source_run_ref
+            ):
+                self._record_result(operation, False)
+                raise _JobLifecycleStop(
+                    "The successor detail contradicts the independent source relation.",
+                    failed=True,
+                )
+            if (
+                not _valid_ref(successor_detail.parent_run_ref)
+                or not _valid_ref(successor_detail.retry_source_run_ref)
+                or not _valid_ref(identity.source_run_ref)
+            ):
+                self._record_blocked(operation, "retry_successor_detail_mismatch")
+                raise _JobLifecycleStop("The successor source relation is unavailable.")
         result = retry_outcome(
             source_state=self._parent_state,
             dispatched=self._retry_dispatched,
@@ -2097,7 +2484,9 @@ class _JobLifecycleOperationExecutor:
             self._successor_exclusions = identity.successor_exclusions
             self._record_result(operation, True)
             return
-        if result.outcome is evidence.AssertionOutcome.NOT_RUN:
+        if result.outcome is evidence.AssertionOutcome.NOT_RUN or (
+            self._inactive_trace is not None and result.outcome is evidence.AssertionOutcome.FAILED
+        ):
             self._record_oracle(operation, result)
         self._record_blocked(operation, result.code)
         raise _JobLifecycleStop(result.code)
@@ -2113,9 +2502,7 @@ class _JobLifecycleOperationExecutor:
             self._successor_ref != self._parent_ref,
             "The retry successor reuses the source identity.",
         )
-        identity = self._call(
-            lambda timeout: self._observer.observe_identity(self._parent_ref, timeout)
-        )
+        identity = self._observe_identity(operation, self._parent_ref)
         if type(identity) is not JobIdentityObservation:
             self._record_blocked(operation, "retry_successor_scope_mismatch")
             raise _JobLifecycleStop(
@@ -2150,6 +2537,18 @@ class _JobLifecycleOperationExecutor:
             raise _JobLifecycleStop(
                 "The retry relation lacks an independent completed lookup for the admitted source JobRunId."
             )
+        if self._inactive_trace is not None:
+            explicit_contradiction = retry_outcome(
+                source_state=self._parent_state,
+                dispatched=self._retry_dispatched,
+                already_retried=False,
+                parent_ref=self._parent_ref,
+                frozen_scope_ref=self._scope_ref,
+                expected_source_identity=self._source_identity,
+                successor_identity=identity,
+            )
+            if explicit_contradiction.outcome is evidence.AssertionOutcome.FAILED:
+                self._record_oracle(operation, explicit_contradiction)
         if (
             not identity.retry_complete()
             or identity.parent_run_ref != self._parent_ref
@@ -2252,11 +2651,7 @@ class _JobLifecycleOperationExecutor:
             _valid_ref(self._successor_ref),
             "The verified retry successor identity is unavailable.",
         )
-        observed = self._call(
-            lambda timeout: self._transport.observe_scan_root(
-                self._scan_root_ref, timeout
-            )
-        )
+        observed = self._observe_scan_root(operation, self._scan_root_ref)
         result = validate_scan_root_post_retry(
             observed,
             expected_root_ref=self._scan_root_ref,
@@ -2309,11 +2704,7 @@ class _JobLifecycleOperationExecutor:
 
     def _step_scan_root_state(self, operation, spec) -> None:
         self._require(_valid_ref(self._scan_root_ref), "The Sources root is unavailable.")
-        observed = self._call(
-            lambda timeout: self._transport.observe_scan_root(
-                self._scan_root_ref, timeout
-            )
-        )
+        observed = self._observe_scan_root(operation, self._scan_root_ref)
         relation = _relation_for_root(
             self._scan_run_relations,
             self._scan_root_ref,
@@ -2346,13 +2737,11 @@ class _JobLifecycleOperationExecutor:
             and _valid_ref(self._scan_root_ref),
             "The owner-bound per-root ScanRun identity is unavailable.",
         )
-        observed = self._call(
-            lambda timeout: self._transport.observe_scan_run(
-                self._parent_ref,
-                self._scan_run_ref,
-                self._scan_root_ref,
-                timeout,
-            )
+        observed = self._observe_scan_run(
+            operation,
+            self._parent_ref,
+            self._scan_run_ref,
+            self._scan_root_ref,
         )
         relation = _relation_for_root(
             self._scan_run_relations,
@@ -2411,9 +2800,23 @@ class _JobLifecycleOperationExecutor:
             foreground_blocker="restoration_foreground_unproven",
             task_blocker="restoration_foreground_unproven",
         )
+        if self._inactive_trace is not None:
+            surface = self._observe_library_value(operation)
+            if type(surface) is not LibrarySurfaceObservation or not surface.established():
+                self._record_blocked(operation, "restored_surface_unavailable")
+                raise _JobLifecycleStop(
+                    "The restored qualification foreground has no established Library surface."
+                )
         self._record_result(operation, True)
 
     def _step_successor_terminal(self, operation, spec) -> None:
+        if self._inactive_trace is None:
+            self._step_successor_terminal_legacy(operation, spec)
+            return
+        self._step_successor_terminal_inactive(operation, spec)
+
+    def _step_successor_terminal_legacy(self, operation, spec) -> None:
+        """Keep the pinned trace-disabled polling and journal behavior."""
         self._require(_valid_ref(self._successor_ref), "The retry successor identity is unavailable.")
         deadline = (
             None
@@ -2506,6 +2909,170 @@ class _JobLifecycleOperationExecutor:
             "the outcome is BLOCKED and recovery remains with the owner."
         )
 
+    def _step_successor_terminal_inactive(self, operation, spec) -> None:
+        self._require(_valid_ref(self._successor_ref), "The retry successor identity is unavailable.")
+        deadline = (
+            None
+            if self._operation_monotonic_deadline is None
+            else self._operation_monotonic_deadline
+        )
+        saw_active = False
+        saw_unavailable = False
+        foreground_continuity = True
+        terminal_task_ref: str | None = None
+
+        def foreground_checkpoint() -> None:
+            nonlocal foreground_continuity, terminal_task_ref
+            try:
+                process = self._observe_process(operation)
+            except _JobLifecycleStop:
+                foreground_continuity = False
+                return
+            process_result = validate_process_observation(
+                process,
+                expected_state=ProcessState.PRESENT,
+                expected_package=JOB_LIFECYCLE_QUALIFICATION_PACKAGE,
+            )
+            if (
+                process_result.outcome is not evidence.AssertionOutcome.PASSED
+                or process.foreground_package != JOB_LIFECYCLE_QUALIFICATION_PACKAGE
+                or not _valid_ref(process.task_continuity_ref)
+            ):
+                foreground_continuity = False
+                return
+            if terminal_task_ref is None:
+                terminal_task_ref = process.task_continuity_ref
+            elif process.task_continuity_ref != terminal_task_ref:
+                foreground_continuity = False
+
+        while True:
+            if deadline is not None and self._monotonic() >= deadline:
+                break
+            foreground_checkpoint()
+            observed = self._observe_detail(operation, self._successor_ref)
+            foreground_checkpoint()
+            if not _valid_ref(observed.parent_run_ref):
+                saw_unavailable = True
+            elif observed.parent_run_ref != self._successor_ref:
+                if type(observed.state) is RecoveryState:
+                    terminal_sources, retry_sources = (
+                        self._inactive_trace.successor_terminal_outcomes(
+                            operation,
+                            expected_run_id=self._successor_ref,
+                            ui_observation=observed,
+                        )
+                    )
+                    self._append_assertion(
+                        self._step_key(operation) + ":terminal",
+                        terminal_sources.outcome,
+                    )
+                    self._append_assertion(
+                        self._step_key(operation) + ":retry-success",
+                        retry_sources.outcome,
+                    )
+                    if evidence.AssertionOutcome.FAILED in {
+                        terminal_sources.outcome, retry_sources.outcome
+                    }:
+                        self._record_result(operation, False)
+                        raise _JobLifecycleStop(
+                            "Independent terminal sources establish a different successor.",
+                            failed=True,
+                        )
+                    self._record_blocked(operation, "successor_source_identity_unproven")
+                    raise _JobLifecycleStop(
+                        "The product and UI successor identities are not coherently bound."
+                    )
+                saw_unavailable = True
+            elif type(observed.state) is not RecoveryState:
+                saw_unavailable = True
+            elif observed.state in ACTIVE_STATES:
+                saw_active = True
+            elif observed.state not in TERMINAL_STATES:
+                saw_unavailable = True
+            terminal = (
+                observed.parent_run_ref == self._successor_ref
+                and _valid_ref(observed.parent_run_ref)
+                and type(observed.state) is RecoveryState
+                and observed.state in TERMINAL_STATES
+            )
+            if terminal:
+                if deadline is not None and self._monotonic() >= deadline:
+                    saw_unavailable = True
+                    break
+                terminal_result, acceptance = (
+                    self._inactive_trace.successor_terminal_outcomes(
+                        operation,
+                        expected_run_id=self._successor_ref,
+                        ui_observation=observed,
+                    )
+                )
+                if (terminal_result.outcome is evidence.AssertionOutcome.PASSED
+                        and not foreground_continuity):
+                    terminal_result = OracleResult(
+                        evidence.AssertionOutcome.BLOCKED,
+                        "successor_foreground_continuity_unproven",
+                    )
+                terminal_outcome = terminal_result.outcome
+                if terminal_result.outcome is evidence.AssertionOutcome.PASSED:
+                    self._successor_state = observed.state
+                self._append_assertion(
+                    self._step_key(operation) + ":terminal", terminal_outcome
+                )
+                self._append_assertion(
+                    self._step_key(operation) + ":retry-success", acceptance.outcome
+                )
+                if (terminal_outcome is evidence.AssertionOutcome.FAILED
+                        or acceptance.outcome is evidence.AssertionOutcome.FAILED):
+                    self._record_result(operation, False)
+                    raise _JobLifecycleStop(
+                        "The successor identity or Retry-success outcome failed.",
+                        failed=True,
+                    )
+                if (terminal_outcome is evidence.AssertionOutcome.BLOCKED
+                        or acceptance.outcome is not evidence.AssertionOutcome.PASSED):
+                    code = (
+                        terminal_result.code
+                        if terminal_outcome is evidence.AssertionOutcome.BLOCKED
+                        else acceptance.code
+                    )
+                    self._record_blocked(operation, code)
+                    raise _JobLifecycleStop(
+                        "The successor terminal or Retry-success assertion is blocked."
+                    )
+                self._record_result(operation, True)
+                return
+            if deadline is None or self._monotonic() >= deadline:
+                break
+            self._sleeper(1.0)
+        if saw_unavailable and not saw_active:
+            self._append_assertion(
+                self._step_key(operation) + ":terminal",
+                evidence.AssertionOutcome.BLOCKED,
+            )
+            self._append_assertion(
+                self._step_key(operation) + ":retry-success",
+                evidence.AssertionOutcome.BLOCKED,
+            )
+            self._record_blocked(operation, "successor_terminal_unavailable")
+            raise _JobLifecycleStop(
+                "The retry successor terminal state was unavailable at its "
+                "bounded deadline; the outcome is BLOCKED and recovery remains "
+                "with the owner."
+            )
+        self._append_assertion(
+            self._step_key(operation) + ":terminal",
+            evidence.AssertionOutcome.BLOCKED,
+        )
+        self._append_assertion(
+            self._step_key(operation) + ":retry-success",
+            evidence.AssertionOutcome.BLOCKED,
+        )
+        self._record_blocked(operation, "successor_still_active")
+        raise _JobLifecycleStop(
+            "The retry successor remained active at its bounded deadline; "
+            "the outcome is BLOCKED and recovery remains with the owner."
+        )
+
     # -- finalization ------------------------------------------------------
 
     def _append_skipped_not_run(self) -> bool:
@@ -2590,14 +3157,22 @@ class _JobLifecycleOperationExecutor:
                 self._request("terminal"),
             )
             self._terminal_written = True
-            self._execution_manifest_sha256 = self._writer.verify_execution(
-                self._spec.session_id
-            ).manifest_sha256
+            if self._inactive_trace is None or receipt.session_id == self._spec.session_id:
+                self._execution_manifest_sha256 = self._writer.verify_execution(
+                    self._spec.session_id
+                ).manifest_sha256
             if receipt.session_id != self._spec.session_id:
                 self._blocker = (
                     "The terminal evidence receipt did not match the approved session."
                 )
+            if self._inactive_trace is not None:
+                self._inactive_trace.mark_execution_manifest(
+                    self._execution_manifest_sha256
+                    if receipt.session_id == self._spec.session_id else None
+                )
         except Exception:
+            if self._inactive_trace is not None:
+                self._inactive_trace.mark_execution_manifest(None)
             self._blocker = (
                 self._blocker
                 or "Append-only terminal evidence could not be finalized; "

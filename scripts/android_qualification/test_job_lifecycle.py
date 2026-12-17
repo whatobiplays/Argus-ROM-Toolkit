@@ -2447,6 +2447,36 @@ class AdmissionLifecycleTests(unittest.TestCase):
         self.assertEqual(result.code, admission.AdmissionCode.APPROVAL_INVALID)
         self.assertIsNone(result.session)
 
+    def test_host_mismatch_requires_clear_local_restoration_state(self):
+        wrong = replace(_artifact(), apk_sha256="9" * 64)
+        cases = (
+            (mock.sentinel.pending, admission.AdmissionStatus.BLOCKED,
+             admission.AdmissionCode.DEVICE_RESTORATION_PENDING),
+            (admission.SafetyStateError(), admission.AdmissionStatus.BLOCKED,
+             admission.AdmissionCode.DEVICE_SAFETY_STATE_UNAVAILABLE),
+            (None, admission.AdmissionStatus.FAILED, admission.AdmissionCode.ARTIFACT_MISMATCH),
+        )
+        for scenario in ("AND-04", "AND-05"):
+            for safety, status, code in cases:
+                with self.subTest(scenario=scenario, code=code):
+                    transport = mock.Mock(spec_set=["observe_baseline", "dispatch"])
+                    with (
+                        mock.patch.object(admission, "pending_for_device", side_effect=[safety]) as read,
+                        mock.patch.object(admission, "_claim_approval_once") as claim,
+                        mock.patch.object(admission, "_register_admitted_session") as register,
+                        mock.patch.object(admission, "_register_job_lifecycle_session") as bind,
+                    ):
+                        result = self._result_for(
+                            scenario=scenario, artifact=wrong, transport=transport
+                        )
+                    self.assertEqual((result.status, result.code), (status, code))
+                    self.assertIsNone(result.session)
+                    read.assert_called_once_with(_SERIAL, path=admission._DEVICE_SAFETY_PATH)
+                    self.assertEqual(transport.mock_calls, [])
+                    claim.assert_not_called()
+                    register.assert_not_called()
+                    bind.assert_not_called()
+
     def test_rejection_precedes_claim_and_dispatch_for_both_scenarios(self):
         wrong = _baseline(library_membership_ids=("another-fixture",))
         ids = tuple(f"fixture-{i}" for i in range(513))

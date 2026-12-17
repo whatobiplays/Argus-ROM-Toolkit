@@ -1877,8 +1877,6 @@ def _admit_job_lifecycle_session(
         return _result(AdmissionCode.ADD_SCAN_PLAN_INVALID)
     if not _complete_lifecycle_artifact(artifact):
         return _result(AdmissionCode.ARTIFACT_OBSERVATION_UNAVAILABLE)
-    if not _validate_host_artifact(authorization, artifact) or artifact.source_dirty:
-        return _lifecycle_failure(AdmissionCode.ARTIFACT_MISMATCH)
     try:
         pending = pending_for_device(
             authorization.target_serial,
@@ -1888,6 +1886,8 @@ def _admit_job_lifecycle_session(
         return _result(AdmissionCode.DEVICE_SAFETY_STATE_UNAVAILABLE)
     if pending is not None:
         return _result(AdmissionCode.DEVICE_RESTORATION_PENDING)
+    if not _validate_host_artifact(authorization, artifact) or artifact.source_dirty:
+        return _lifecycle_failure(AdmissionCode.ARTIFACT_MISMATCH)
     timeout = min(30, int((authorization.session_deadline - instant).total_seconds()))
     if timeout < 1:
         return _result(AdmissionCode.SESSION_EXPIRED)

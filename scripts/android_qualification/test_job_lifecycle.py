@@ -2422,6 +2422,42 @@ class AdmissionLifecycleTests(unittest.TestCase):
                 self.assertEqual(replay.code, admission.AdmissionCode.SESSION_ALREADY_USED)
                 self.assertIsNone(replay.session)
 
+    def test_authorized_identifiers_preserve_internal_nonbreaking_spaces(self):
+        jobs = (("job\u00a01", "complete"),)
+        document = _authorization_document(job_states=jobs)
+        document["state"]["no_reset_baseline"].update(
+            library_fixture_ids=["fixture\u00a01"], root_id="root\u00a01"
+        )
+        authorization = _load_lifecycle_authorization(self.directory, document)
+        approval = _load_approval(self.directory, authorization)
+        baseline = _baseline(
+            library_membership_ids=("fixture\u00a01",), selected_root_id="root\u00a01", job_states=jobs
+        )
+        for observed, expected in (
+            ("fixture 1", admission.AdmissionStatus.FAILED),
+            ("\u00a0fixture", admission.AdmissionStatus.BLOCKED),
+            ("fixture\u00a0", admission.AdmissionStatus.BLOCKED),
+            ("fixture\x1f1", admission.AdmissionStatus.BLOCKED),
+            ("fixture\x7f1", admission.AdmissionStatus.BLOCKED),
+            ("x" * 257, admission.AdmissionStatus.BLOCKED),
+        ):
+            with self.subTest(observed=observed):
+                transport = mock.Mock(spec_set=["observe_baseline", "dispatch"])
+                transport.observe_baseline.return_value = replace(
+                    baseline, library_membership_ids=(observed,)
+                )
+                rejected = admission._admit_job_lifecycle_session(
+                    authorization, approval, _artifact(), transport, now=NOW
+                )
+                self.assertEqual(transport.mock_calls, [mock.call.observe_baseline(30)])
+                self.assertEqual(rejected.status, expected)
+                self.assertIsNone(rejected.session)
+        result = admission._admit_job_lifecycle_session(
+            authorization, approval, _artifact(), FakeBaselineTransport(baseline), now=NOW
+        )
+        self.assertEqual(result.status, admission.AdmissionStatus.ADMITTED)
+        self.assertIsNotNone(result.session)
+
     def test_reordered_complete_baseline_admits(self):
         jobs = (("first", "complete"), ("second", "failed"))
         document = _authorization_document(job_states=jobs)

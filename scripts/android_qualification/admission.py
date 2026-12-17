@@ -1550,19 +1550,9 @@ _JOB_LIFECYCLE_SCAN_STATES = frozenset({
 })
 
 
-def _lifecycle_text(value: object, limit: int = 512) -> bool:
-    """Apply the manifest string bounds before comparing observation values."""
-    return (
-        type(value) is str
-        and 1 <= len(value) <= limit
-        and value == value.strip()
-        and value.isprintable()
-    )
-
-
 def _job_lifecycle_ref(value: object) -> bool:
     """Return whether an opaque reference is bounded and non-empty."""
-    return _lifecycle_text(value, 256)
+    return _valid_text(value, maximum=256)
 
 
 def _complete_package_identity(
@@ -1593,7 +1583,7 @@ def _complete_lifecycle_artifact(facts: HostArtifactFacts) -> bool:
         and type(facts.source_revision) is str
         and _REVISION_RE.fullmatch(facts.source_revision) is not None
         and type(facts.declared_permissions) is frozenset
-        and all(_lifecycle_text(item) for item in facts.declared_permissions)
+        and all(_valid_text(item) for item in facts.declared_permissions)
         and type(facts.source_dirty) is bool
     )
 
@@ -1678,7 +1668,7 @@ def _check_job_lifecycle_baseline(
             type(item) is not tuple
             or len(item) != 2
             or not _job_lifecycle_ref(item[0])
-            or not _lifecycle_text(item[1])
+            or not _valid_text(item[1])
             for item in job_states
         )
         or len({job_id for job_id, _ in job_states}) != len(job_states)

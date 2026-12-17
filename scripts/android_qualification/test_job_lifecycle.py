@@ -2278,7 +2278,7 @@ class AdmissionLifecycleTests(unittest.TestCase):
         with self.assertRaises(manifest.AuthorizationError):
             _load_lifecycle_authorization(self.directory, document)
 
-    def test_artifact_and_source_identity_mismatches_block(self):
+    def test_complete_artifact_and_source_identity_mismatches_fail(self):
         cases = {
             "version": replace(_artifact(), version_code=999),
             "package": replace(_artifact(), package_name="com.example.foreign"),
@@ -2288,6 +2288,9 @@ class AdmissionLifecycleTests(unittest.TestCase):
             "signature": replace(_artifact(), signature_verified=False),
             "signers": replace(_artifact(), signer_count=2),
             "permissions": replace(_artifact(), declared_permissions=frozenset()),
+            "extra-permissions": replace(
+                _artifact(), declared_permissions=frozenset(f"example.permission.P{i}" for i in range(513))
+            ),
             "dirty": replace(_artifact(), source_dirty=True),
         }
         for name, artifact in cases.items():
@@ -2296,9 +2299,29 @@ class AdmissionLifecycleTests(unittest.TestCase):
                     artifact=artifact,
                     authorization_id=f"session-artifact-{name}",
                 )
-                self.assertEqual(result.status, admission.AdmissionStatus.BLOCKED)
+                self.assertEqual(result.status, admission.AdmissionStatus.FAILED)
+                self.assertEqual(result.code, admission.AdmissionCode.ARTIFACT_MISMATCH)
+                self.assertNotIn("blocked", result.message.lower())
+                self.assertIsNone(result.session)
 
-    def test_no_reset_baseline_matrix_blocks_until_every_fact_matches(self):
+    def test_partial_artifact_precedes_pin_comparison(self):
+        for key, value in (
+            ("apk_sha256", None), ("certificate_sha256", "bad"),
+            ("package_name", "not a package"), ("version_code", True),
+            ("signature_verified", None), ("signer_count", 0),
+            ("source_revision", "bad"), ("declared_permissions", frozenset({""})),
+            ("source_dirty", None),
+        ):
+            with self.subTest(field=key):
+                transport = FakeBaselineTransport()
+                facts = replace(_artifact(), version_code=999)
+                result = self._result_for(artifact=replace(facts, **{key: value}), transport=transport)
+                self.assertEqual(result.status, admission.AdmissionStatus.BLOCKED)
+                self.assertEqual(result.code, admission.AdmissionCode.ARTIFACT_OBSERVATION_UNAVAILABLE)
+                self.assertIsNone(result.session)
+                self.assertEqual(transport.calls, 0)
+
+    def test_no_reset_baseline_distinguishes_contradiction_from_uncertainty(self):
         cases = {
             "serial-count": _baseline(connected_serials=(_SERIAL, "other")),
             "serial-target": _baseline(connected_serials=("other",)),
@@ -2348,13 +2371,247 @@ class AdmissionLifecycleTests(unittest.TestCase):
             "observer": _baseline(observer_ref=""),
             "receipt": _baseline(observer_receipt_sha256="not-a-digest"),
         }
+        contradictions = {
+            "package", "version", "certificate", "artifact",
+            "membership-ids", "root-id", "job-states",
+        }
         for name, baseline in cases.items():
             with self.subTest(case=name):
                 result = self._result_for(
                     baseline=baseline,
                     authorization_id=f"session-baseline-{name}",
                 )
+                expected = (
+                    admission.AdmissionStatus.FAILED
+                    if name in contradictions else admission.AdmissionStatus.BLOCKED
+                )
+                self.assertEqual(result.status, expected)
+                self.assertIsNone(result.session)
+
+    def test_incomplete_or_unsafe_baseline_precedes_contradiction(self):
+        wrong = _baseline(library_membership_ids=("different",), version_code=999)
+        for key, value in (
+            ("library_membership_ids", None), ("library_membership_count", True),
+            ("library_membership_count", 2), ("jobs_history_complete", False),
+            ("terminal_refresh_run_refs", ("unaccounted",)),
+            ("observer_receipt_sha256", "bad"), ("observer_ref", " "),
+            ("selected_root_id", None), ("pending_cleanup_refs", ("cleanup",)),
+            ("pending_restoration_refs", ("restore",)), ("interference_free", False),
+            ("artifact_sha256", None), ("certificate_sha256", "bad"),
+            ("package_name", "malformed"), ("version_code", False),
+            ("job_states", (("one", "failed"), ("one", "failed"))),
+            ("job_states", (("one", " "),)),
+        ):
+            with self.subTest(field=key, value=value):
+                result = self._result_for(baseline=replace(wrong, **{key: value}))
                 self.assertEqual(result.status, admission.AdmissionStatus.BLOCKED)
+                self.assertIsNone(result.session)
+
+    def test_complete_membership_ids_without_supplemental_count_admit_once(self):
+        for scenario in ("AND-04", "AND-05"):
+            with self.subTest(scenario=scenario):
+                transport = FakeBaselineTransport(_baseline(library_membership_count=None))
+                result, authorization, approval = self._admitted(
+                    scenario, transport=transport, authorization_id=f"session-{scenario}-no-count"
+                )
+                self.assertEqual(result.status, admission.AdmissionStatus.ADMITTED)
+                self.assertIsNotNone(result.session)
+                replay = admission._admit_job_lifecycle_session(
+                    authorization, approval, _artifact(), transport, now=NOW
+                )
+                self.assertEqual(replay.code, admission.AdmissionCode.SESSION_ALREADY_USED)
+                self.assertIsNone(replay.session)
+
+    def test_authorized_identifiers_preserve_internal_nonbreaking_spaces(self):
+        jobs = (("job\u00a01", "complete"),)
+        document = _authorization_document(job_states=jobs)
+        document["state"]["no_reset_baseline"].update(
+            library_fixture_ids=["fixture\u00a01"], root_id="root\u00a01"
+        )
+        authorization = _load_lifecycle_authorization(self.directory, document)
+        approval = _load_approval(self.directory, authorization)
+        baseline = _baseline(
+            library_membership_ids=("fixture\u00a01",), selected_root_id="root\u00a01", job_states=jobs
+        )
+        for observed, expected in (
+            ("fixture 1", admission.AdmissionStatus.FAILED),
+            ("\u00a0fixture", admission.AdmissionStatus.BLOCKED),
+            ("fixture\u00a0", admission.AdmissionStatus.BLOCKED),
+            ("fixture\x1f1", admission.AdmissionStatus.BLOCKED),
+            ("fixture\x7f1", admission.AdmissionStatus.BLOCKED),
+            ("x" * 257, admission.AdmissionStatus.BLOCKED),
+        ):
+            with self.subTest(observed=observed):
+                transport = mock.Mock(spec_set=["observe_baseline", "dispatch"])
+                transport.observe_baseline.return_value = replace(
+                    baseline, library_membership_ids=(observed,)
+                )
+                rejected = admission._admit_job_lifecycle_session(
+                    authorization, approval, _artifact(), transport, now=NOW
+                )
+                self.assertEqual(transport.mock_calls, [mock.call.observe_baseline(30)])
+                self.assertEqual(rejected.status, expected)
+                self.assertIsNone(rejected.session)
+        result = admission._admit_job_lifecycle_session(
+            authorization, approval, _artifact(), FakeBaselineTransport(baseline), now=NOW
+        )
+        self.assertEqual(result.status, admission.AdmissionStatus.ADMITTED)
+        self.assertIsNotNone(result.session)
+
+    def test_reordered_complete_baseline_admits(self):
+        jobs = (("first", "complete"), ("second", "failed"))
+        document = _authorization_document(job_states=jobs)
+        document["state"]["no_reset_baseline"]["library_fixture_ids"] = ["one", "two"]
+        authorization = _load_lifecycle_authorization(self.directory, document)
+        baseline = _baseline(
+            job_states=jobs[::-1], library_membership_ids=("two", "one"), library_membership_count=2
+        )
+        result = admission._admit_job_lifecycle_session(
+            authorization, _load_approval(self.directory, authorization),
+            _artifact(), FakeBaselineTransport(baseline), now=NOW,
+        )
+        self.assertEqual(result.status, admission.AdmissionStatus.ADMITTED)
+
+    def test_expired_observation_cannot_establish_a_contradiction(self):
+        authorization = _load_lifecycle_authorization(self.directory, _authorization_document())
+        result = admission._admit_job_lifecycle_session(
+            authorization, _load_approval(self.directory, authorization), _artifact(),
+            FakeBaselineTransport(_baseline(version_code=999)), now=NOW,
+            clock=lambda: NOW + timedelta(hours=2),
+        )
+        self.assertEqual(result.status, admission.AdmissionStatus.BLOCKED)
+        self.assertEqual(result.code, admission.AdmissionCode.APPROVAL_INVALID)
+        self.assertIsNone(result.session)
+
+    def test_contradiction_requires_current_approval_after_clear_safety_read(self):
+        authorization = _load_lifecycle_authorization(self.directory, _authorization_document())
+        approval = _load_approval(self.directory, authorization)
+        for source, artifact, mismatch in (
+            ("host", replace(_artifact(), version_code=999), admission.AdmissionCode.ARTIFACT_MISMATCH),
+            ("installed", _artifact(), admission.AdmissionCode.QUALIFICATION_APP_INCOMPATIBLE),
+        ):
+            for finish, expected in (
+                (approval.valid_until, admission.AdmissionCode.APPROVAL_INVALID),
+                (NOW + timedelta(seconds=1), admission.AdmissionCode.SESSION_EXPIRED),
+                (NOW, mismatch),
+            ):
+                with self.subTest(source=source, expected=expected):
+                    clock = mock.Mock(return_value=NOW)
+                    transport = mock.Mock(spec_set=["observe_baseline", "dispatch"])
+                    transport.observe_baseline.return_value = _baseline(version_code=999)
+
+                    def clear_safety(serial, *, path):
+                        if source == "host" or transport.observe_baseline.called:
+                            clock.return_value = finish
+                        return None
+
+                    with (
+                        mock.patch.object(admission, "pending_for_device", side_effect=clear_safety) as read,
+                        mock.patch.object(admission, "_claim_approval_once") as claim,
+                        mock.patch.object(admission, "_register_admitted_session") as register,
+                        mock.patch.object(admission, "_register_job_lifecycle_session") as bind,
+                    ):
+                        result = admission._admit_job_lifecycle_session(
+                            authorization, approval, artifact, transport, now=NOW, clock=clock
+                        )
+                    self.assertEqual(read.call_count, 1 if source == "host" else 2)
+                    self.assertEqual(
+                        transport.mock_calls, [] if source == "host" else [mock.call.observe_baseline(30)]
+                    )
+                    claim.assert_not_called()
+                    register.assert_not_called()
+                    bind.assert_not_called()
+                    self.assertIsNone(result.session)
+                    self.assertEqual(result.code, expected)
+                    status = (
+                        admission.AdmissionStatus.FAILED
+                        if expected is mismatch else admission.AdmissionStatus.BLOCKED
+                    )
+                    self.assertEqual(result.status, status)
+
+    def test_host_mismatch_requires_clear_local_restoration_state(self):
+        wrong = replace(_artifact(), apk_sha256="9" * 64)
+        cases = (
+            (mock.sentinel.pending, admission.AdmissionStatus.BLOCKED,
+             admission.AdmissionCode.DEVICE_RESTORATION_PENDING),
+            (admission.SafetyStateError(), admission.AdmissionStatus.BLOCKED,
+             admission.AdmissionCode.DEVICE_SAFETY_STATE_UNAVAILABLE),
+            (None, admission.AdmissionStatus.FAILED, admission.AdmissionCode.ARTIFACT_MISMATCH),
+        )
+        for scenario in ("AND-04", "AND-05"):
+            for safety, status, code in cases:
+                with self.subTest(scenario=scenario, code=code):
+                    transport = mock.Mock(spec_set=["observe_baseline", "dispatch"])
+                    with (
+                        mock.patch.object(admission, "pending_for_device", side_effect=[safety]) as read,
+                        mock.patch.object(admission, "_claim_approval_once") as claim,
+                        mock.patch.object(admission, "_register_admitted_session") as register,
+                        mock.patch.object(admission, "_register_job_lifecycle_session") as bind,
+                    ):
+                        result = self._result_for(
+                            scenario=scenario, artifact=wrong, transport=transport
+                        )
+                    self.assertEqual((result.status, result.code), (status, code))
+                    self.assertIsNone(result.session)
+                    read.assert_called_once_with(_SERIAL, path=admission._DEVICE_SAFETY_PATH)
+                    self.assertEqual(transport.mock_calls, [])
+                    claim.assert_not_called()
+                    register.assert_not_called()
+                    bind.assert_not_called()
+
+    def test_rejection_precedes_claim_and_dispatch_for_both_scenarios(self):
+        wrong = _baseline(library_membership_ids=("another-fixture",))
+        ids = tuple(f"fixture-{i}" for i in range(513))
+        jobs = tuple((f"job-{i}", "complete") for i in range(513))
+        cases = (
+            ("wrong-no-count", _artifact(), replace(wrong, library_membership_count=None), "FAILED", 1),
+            ("missing-ids", _artifact(), _baseline(
+                library_membership_ids=None, library_membership_count=None
+            ), "BLOCKED", 1),
+            ("extra-members", _artifact(), _baseline(
+                library_membership_ids=ids, library_membership_count=len(ids)
+            ), "FAILED", 1),
+            ("extra-jobs", _artifact(), _baseline(job_states=jobs), "FAILED", 1),
+            ("wrong-host", replace(_artifact(), apk_sha256="9" * 64), _baseline(), "FAILED", 0),
+            ("partial-host", replace(_artifact(), certificate_sha256=None), _baseline(), "BLOCKED", 0),
+            ("wrong-installed", _artifact(), _baseline(version_code=999), "FAILED", 1),
+            ("wrong-baseline", _artifact(), wrong, "FAILED", 1),
+            ("partial-baseline", _artifact(), replace(wrong, jobs_history_complete=False), "BLOCKED", 1),
+        )
+        for scenario in ("AND-04", "AND-05"):
+            for name, artifact, baseline, expected, calls in cases:
+                with self.subTest(scenario=scenario, case=name):
+                    document = _authorization_document(scenario)
+                    document["authorization_id"] = f"session-{scenario}-{name}"
+                    authorization = _load_lifecycle_authorization(self.directory, document)
+                    approval = _load_approval(self.directory, authorization)
+                    transport = mock.Mock(spec_set=["observe_baseline", "dispatch"])
+                    transport.observe_baseline.return_value = baseline
+                    with (
+                        mock.patch.object(admission, "_claim_approval_once") as claim,
+                        mock.patch.object(admission, "_register_admitted_session") as register,
+                        mock.patch.object(admission, "_register_job_lifecycle_session") as bind,
+                    ):
+                        rejected = admission._admit_job_lifecycle_session(
+                            authorization, approval, artifact, transport, now=NOW
+                        )
+                    self.assertIsNone(rejected.session)
+                    claim.assert_not_called()
+                    register.assert_not_called()
+                    bind.assert_not_called()
+                    self.assertEqual(transport.mock_calls, [mock.call.observe_baseline(30)] * calls)
+                    self.assertEqual(rejected.status.value, expected)
+                    admitted = admission._admit_job_lifecycle_session(
+                        authorization, approval, _artifact(), FakeBaselineTransport(), now=NOW
+                    )
+                    self.assertEqual(admitted.status, admission.AdmissionStatus.ADMITTED)
+                    self.assertIsNotNone(admitted.session)
+                    replay = admission._admit_job_lifecycle_session(
+                        authorization, approval, _artifact(), FakeBaselineTransport(), now=NOW
+                    )
+                    self.assertEqual(replay.status, admission.AdmissionStatus.BLOCKED)
+                    self.assertEqual(replay.code, admission.AdmissionCode.SESSION_ALREADY_USED)
+                    self.assertIsNone(replay.session)
 
     def test_invalid_baseline_does_not_consume_owner_approval(self):
         document = _authorization_document()
@@ -2369,7 +2626,9 @@ class AdmissionLifecycleTests(unittest.TestCase):
             ),
             now=NOW,
         )
-        self.assertEqual(invalid.status, admission.AdmissionStatus.BLOCKED)
+        self.assertEqual(invalid.status, admission.AdmissionStatus.FAILED)
+        self.assertEqual(invalid.code, admission.AdmissionCode.NO_RESET_BASELINE_MISMATCH)
+        self.assertIsNone(invalid.session)
         admitted = admission._admit_job_lifecycle_session(
             authorization,
             approval,

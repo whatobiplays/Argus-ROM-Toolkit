@@ -51,6 +51,8 @@ from .manifest import (
     SessionAuthorization,
     SessionStateMode,
     StateMode,
+    _PACKAGE_RE,
+    _REVISION_RE,
     _is_loaded_owner_approval,
     _is_loaded_restoration_approval,
     _is_loaded_session_authorization,
@@ -696,6 +698,7 @@ def request_live_execution(_validation: HostValidationResult) -> NoReturn:
 class AdmissionStatus(str, Enum):
     ADMITTED = "ADMITTED"
     BLOCKED = "BLOCKED"
+    FAILED = "FAILED"
 
 
 class AdmissionCode(str, Enum):
@@ -709,6 +712,8 @@ class AdmissionCode(str, Enum):
     ADD_SCAN_PLAN_INVALID = "ADD_SCAN_OPERATION_PLAN_INVALID"
     NO_RESET_OBSERVATION_UNAVAILABLE = "NO_RESET_BASELINE_OBSERVER_UNAVAILABLE"
     ARTIFACT_MISMATCH = "HOST_ARTIFACT_MISMATCH"
+    NO_RESET_BASELINE_MISMATCH = "NO_RESET_BASELINE_MISMATCH"
+    ARTIFACT_OBSERVATION_UNAVAILABLE = "HOST_ARTIFACT_OBSERVATION_UNAVAILABLE"
     OBSERVATION_UNAVAILABLE = "DEVICE_OBSERVATION_UNAVAILABLE"
     NO_TARGET = "NO_CONNECTED_TARGET"
     AMBIGUOUS_TARGET = "MULTIPLE_CONNECTED_TARGETS"
@@ -1547,7 +1552,47 @@ _JOB_LIFECYCLE_SCAN_STATES = frozenset({
 
 def _job_lifecycle_ref(value: object) -> bool:
     """Return whether an opaque reference is bounded and non-empty."""
-    return type(value) is str and 1 <= len(value) <= 256
+    return _valid_text(value, maximum=256)
+
+
+def _complete_package_identity(
+    facts: HostArtifactFacts | JobLifecycleBaselineObservation,
+    digest: str | None,
+) -> bool:
+    """Require comparable package facts before testing the authorized pins."""
+    return (
+        type(facts.package_name) is str
+        and _PACKAGE_RE.fullmatch(facts.package_name) is not None
+        and type(facts.version_code) is int
+        and facts.version_code > 0
+        and type(facts.certificate_sha256) is str
+        and _SHA256_RE.fullmatch(facts.certificate_sha256) is not None
+        and type(digest) is str
+        and _SHA256_RE.fullmatch(digest) is not None
+    )
+
+
+def _complete_lifecycle_artifact(facts: HostArtifactFacts) -> bool:
+    """An unavailable inspection can contain false or zero placeholder values."""
+    return (
+        type(facts) is HostArtifactFacts
+        and _complete_package_identity(facts, facts.apk_sha256)
+        and type(facts.signature_verified) is bool
+        and type(facts.signer_count) is int
+        and facts.signer_count > 0
+        and type(facts.source_revision) is str
+        and _REVISION_RE.fullmatch(facts.source_revision) is not None
+        and type(facts.declared_permissions) is frozenset
+        and all(_valid_text(item) for item in facts.declared_permissions)
+        and type(facts.source_dirty) is bool
+    )
+
+
+def _lifecycle_failure(code: AdmissionCode) -> AdmissionResult:
+    """Report a verified contradiction without granting a session."""
+    return AdmissionResult(
+        AdmissionStatus.FAILED, code, "Observed facts contradict lifecycle admission requirements."
+    )
 
 
 def _check_job_lifecycle_baseline(
@@ -1582,15 +1627,8 @@ def _check_job_lifecycle_baseline(
         or not authorization.required_capabilities.issubset(capabilities)
     ):
         return AdmissionCode.CAPABILITY_UNAVAILABLE
-    if (
-        observation.package_name != authorization.application_package
-        or type(observation.package_name) is not str
-        or type(observation.version_code) is not int
-        or observation.version_code != authorization.version_code
-        or observation.certificate_sha256 != authorization.certificate_sha256
-        or observation.artifact_sha256 != authorization.apk_sha256
-    ):
-        return AdmissionCode.QUALIFICATION_APP_INCOMPATIBLE
+    if not _complete_package_identity(observation, observation.artifact_sha256):
+        return AdmissionCode.INSTALLATION_OBSERVATION_UNAVAILABLE
     if observation.foreground_package is None:
         return AdmissionCode.FOREGROUND_UNAVAILABLE
     if observation.foreground_package != authorization.application_package:
@@ -1614,8 +1652,6 @@ def _check_job_lifecycle_baseline(
         or len(set(membership_ids)) != len(membership_ids)
         or len(set(baseline.library_fixture_ids))
         != len(baseline.library_fixture_ids)
-        or tuple(sorted(membership_ids))
-        != tuple(sorted(baseline.library_fixture_ids))
         or (
             observation.library_membership_count is not None
             and (
@@ -1632,15 +1668,13 @@ def _check_job_lifecycle_baseline(
             type(item) is not tuple
             or len(item) != 2
             or not _job_lifecycle_ref(item[0])
-            or type(item[1]) is not str
-            or not item[1]
+            or not _valid_text(item[1])
             for item in job_states
         )
         or len({job_id for job_id, _ in job_states}) != len(job_states)
-        or tuple(sorted(job_states)) != tuple(sorted(baseline.job_states))
     ):
         return AdmissionCode.NO_RESET_OBSERVATION_UNAVAILABLE
-    if observation.selected_root_id != baseline.root_id:
+    if not _job_lifecycle_ref(observation.selected_root_id):
         return AdmissionCode.NO_RESET_OBSERVATION_UNAVAILABLE
     if not _job_lifecycle_ref(observation.selected_root_ref):
         return AdmissionCode.NO_RESET_OBSERVATION_UNAVAILABLE
@@ -1691,6 +1725,20 @@ def _check_job_lifecycle_baseline(
         or _SHA256_RE.fullmatch(observation.observer_receipt_sha256) is None
     ):
         return AdmissionCode.OBSERVATION_UNAVAILABLE
+    # Compare only after establishing complete evidence and a usable receipt.
+    if (
+        observation.package_name != authorization.application_package
+        or observation.version_code != authorization.version_code
+        or observation.certificate_sha256 != authorization.certificate_sha256
+        or observation.artifact_sha256 != authorization.apk_sha256
+    ):
+        return AdmissionCode.QUALIFICATION_APP_INCOMPATIBLE
+    if (
+        sorted(membership_ids) != sorted(baseline.library_fixture_ids)
+        or sorted(job_states) != sorted(baseline.job_states)
+        or observation.selected_root_id != baseline.root_id
+    ):
+        return AdmissionCode.NO_RESET_BASELINE_MISMATCH
     return AdmissionCode.ADMITTED
 
 
@@ -1817,8 +1865,30 @@ def _admit_job_lifecycle_session(
         or instant + timedelta(seconds=span) > approval.valid_until
     ):
         return _result(AdmissionCode.ADD_SCAN_PLAN_INVALID)
-    if not _validate_host_artifact(authorization, artifact) or artifact.source_dirty is not False:
-        return _result(AdmissionCode.ARTIFACT_MISMATCH)
+    if not _complete_lifecycle_artifact(artifact):
+        return _result(AdmissionCode.ARTIFACT_OBSERVATION_UNAVAILABLE)
+
+    def recheck_window() -> AdmissionResult | None:
+        instant = clock()
+        if (
+            not _now_is_utc(instant)
+            or instant >= authorization.session_deadline
+            or not _validate_approval(authorization, approval, instant)
+        ):
+            return _result(AdmissionCode.APPROVAL_INVALID)
+        if instant > authorization.issued_at + timedelta(
+            seconds=JOB_LIFECYCLE_LATEST_ADMISSION_SECONDS
+        ):
+            return _result(AdmissionCode.SESSION_EXPIRED)
+        if (
+            instant + timedelta(seconds=span) > authorization.session_deadline
+            or authorization.session_deadline + timedelta(seconds=closure)
+            > authorization.cleanup_deadline
+            or instant + timedelta(seconds=span) > approval.valid_until
+        ):
+            return _result(AdmissionCode.ADD_SCAN_PLAN_INVALID)
+        return None
+
     try:
         pending = pending_for_device(
             authorization.target_serial,
@@ -1828,6 +1898,11 @@ def _admit_job_lifecycle_session(
         return _result(AdmissionCode.DEVICE_SAFETY_STATE_UNAVAILABLE)
     if pending is not None:
         return _result(AdmissionCode.DEVICE_RESTORATION_PENDING)
+    if not _validate_host_artifact(authorization, artifact) or artifact.source_dirty:
+        window_error = recheck_window()
+        if window_error is not None:
+            return window_error
+        return _lifecycle_failure(AdmissionCode.ARTIFACT_MISMATCH)
     timeout = min(30, int((authorization.session_deadline - instant).total_seconds()))
     if timeout < 1:
         return _result(AdmissionCode.SESSION_EXPIRED)
@@ -1839,26 +1914,15 @@ def _admit_job_lifecycle_session(
     if monotonic() - observation_started >= timeout:
         return _result(AdmissionCode.OBSERVATION_UNAVAILABLE)
     code = _check_job_lifecycle_baseline(authorization, baseline)
-    if code is not AdmissionCode.ADMITTED:
+    if code not in (
+        AdmissionCode.ADMITTED,
+        AdmissionCode.QUALIFICATION_APP_INCOMPATIBLE,
+        AdmissionCode.NO_RESET_BASELINE_MISMATCH,
+    ):
         return _result(code)
-    instant = clock()
-    if (
-        not _now_is_utc(instant)
-        or instant >= authorization.session_deadline
-        or not _validate_approval(authorization, approval, instant)
-    ):
-        return _result(AdmissionCode.APPROVAL_INVALID)
-    if instant > authorization.issued_at + timedelta(
-        seconds=JOB_LIFECYCLE_LATEST_ADMISSION_SECONDS
-    ):
-        return _result(AdmissionCode.SESSION_EXPIRED)
-    if (
-        instant + timedelta(seconds=span) > authorization.session_deadline
-        or authorization.session_deadline + timedelta(seconds=closure)
-        > authorization.cleanup_deadline
-        or instant + timedelta(seconds=span) > approval.valid_until
-    ):
-        return _result(AdmissionCode.ADD_SCAN_PLAN_INVALID)
+    window_error = recheck_window()
+    if window_error is not None:
+        return window_error
     try:
         pending = pending_for_device(
             authorization.target_serial,
@@ -1868,6 +1932,12 @@ def _admit_job_lifecycle_session(
         return _result(AdmissionCode.DEVICE_SAFETY_STATE_UNAVAILABLE)
     if pending is not None:
         return _result(AdmissionCode.DEVICE_RESTORATION_PENDING)
+    # The safety read can wait on a lock past the admission deadline.
+    window_error = recheck_window()
+    if window_error is not None:
+        return window_error
+    if code is not AdmissionCode.ADMITTED:
+        return _lifecycle_failure(code)
     claim = _claim_approval_once(
         approval,
         authorization.authorization_id,

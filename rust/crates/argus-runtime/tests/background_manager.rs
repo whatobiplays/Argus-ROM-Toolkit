@@ -542,6 +542,10 @@ fn queued_execution_host_loss_fails_without_executing_the_handler() {
         || job_state(&executor, b_id) == JobRunState::Failed,
         Duration::from_secs(5)
     ));
+    assert!(wait_until(
+        || b_cleanup.load(Ordering::SeqCst) == 1,
+        Duration::from_secs(5)
+    ));
     assert_eq!(b_invoked.load(Ordering::SeqCst), 0);
     assert_eq!(b_cleanup.load(Ordering::SeqCst), 1);
 

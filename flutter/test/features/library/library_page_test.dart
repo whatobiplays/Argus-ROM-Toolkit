@@ -138,7 +138,17 @@ void main() {
         .getSemantics(find.bySemanticsIdentifier('library-sort-field'))
         .getSemanticsData();
     expect(sortField.hasAction(SemanticsAction.tap), isTrue);
-    expect(sortField.label, contains('Title'));
+    expect(sortField.label, 'Title');
+    final sortFieldFinder = find.bySemanticsIdentifier('library-sort-field');
+    await tester.tap(sortFieldFinder);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Platform').last);
+    await tester.pumpAndSettle();
+    expect(controller.state.sort.field, LibrarySortField.platform);
+    expect(
+      tester.getSemantics(sortFieldFinder).getSemanticsData().label,
+      'Platform',
+    );
 
     final sortDirectionFinder = find.bySemanticsIdentifier(
       'library-sort-direction',
@@ -184,27 +194,57 @@ void main() {
       Tristate.isFalse,
     );
 
-    final region = find.bySemanticsIdentifier('library-filter-region-us');
-    final regionData = tester.getSemantics(region).getSemanticsData();
-    expect(regionData.label, 'US (2)');
-    expect(regionData.hasAction(SemanticsAction.tap), isTrue);
-    expect(regionData.flagsCollection.isSelected, Tristate.isFalse);
-    await tester.tap(region);
-    await tester.pumpAndSettle();
-    expect(
-      tester.getSemantics(region).getSemanticsData().flagsCollection.isSelected,
-      Tristate.isTrue,
-    );
+    final filters = [
+      (
+        'library-filter-platform-nintendo.nes',
+        'NES (2)',
+        (LibraryFilter filters) => filters.platformIds.contains('nintendo.nes'),
+      ),
+      (
+        'library-filter-region-us',
+        'US (2)',
+        (LibraryFilter filters) => filters.regions.contains('us'),
+      ),
+      (
+        'library-filter-hydration-hydrated',
+        'Ready (2)',
+        (LibraryFilter filters) =>
+            filters.hydrationStates.contains(HydrationState.hydrated),
+      ),
+      (
+        'library-filter-availability-available',
+        'Available (2)',
+        (LibraryFilter filters) =>
+            filters.availabilityStates.contains(AvailabilityState.available),
+      ),
+    ];
+    for (final (identifier, label, isActive) in filters) {
+      final filter = find.bySemanticsIdentifier(identifier);
+      final data = tester.getSemantics(filter).getSemanticsData();
+      expect(data.label, label);
+      expect(data.hasAction(SemanticsAction.tap), isTrue);
+      expect(data.flagsCollection.isSelected, Tristate.isFalse);
+      await tester.tap(filter);
+      await tester.pumpAndSettle();
+      expect(isActive(controller.state.filters), isTrue);
+      expect(
+        tester
+            .getSemantics(filter)
+            .getSemanticsData()
+            .flagsCollection
+            .isSelected,
+        Tristate.isTrue,
+      );
+    }
 
     await tester.enterText(search, 'private search phrase');
     await tester.pumpAndSettle();
     expect(find.bySemanticsIdentifier('library-search'), findsOneWidget);
-    expect(
-      tester
-          .getSemantics(find.bySemanticsIdentifier('library-search'))
-          .identifier,
-      'library-search',
-    );
+    final updatedSearchData = tester
+        .getSemantics(find.bySemanticsIdentifier('library-search'))
+        .getSemanticsData();
+    expect(updatedSearchData.identifier, 'library-search');
+    expect(updatedSearchData.value, 'private search phrase');
     expect(
       find.bySemanticsIdentifier('library-search private search phrase'),
       findsNothing,
@@ -471,14 +511,11 @@ void main() {
         final gamesApi = FakeGamesApi();
         final controller = await _readyController(reads, gamesApi: gamesApi);
         addTearDown(controller.dispose);
-        await controller.loadMore();
         controller.setViewMode(viewMode);
 
         await tester.pumpWidget(_libraryHarness(controller: controller));
         await tester.pumpAndSettle();
 
-        final pageTwo = controller.pageBoundaryForRow(50)!;
-        final rowFifty = controller.rowCorrelationForIndex(50)!;
         final gameFifty = rows[50];
         final selectIdentifier = 'library-row-${gameFifty.gameId.value}-select';
         final refreshIdentifier =
@@ -491,14 +528,8 @@ void main() {
         final refreshSemantics = find.semantics.byPredicate(
           (node) => node.identifier == refreshIdentifier,
         );
-        expect(
-          find.bySemanticsIdentifier(pageTwo.semanticsIdentifier),
-          findsNothing,
-        );
-        expect(
-          find.bySemanticsIdentifier(rowFifty.semanticsIdentifier),
-          findsNothing,
-        );
+        expect(controller.state.games, hasLength(50));
+        expect(reads.requests, hasLength(1));
         expect(select, findsNothing);
         expect(forceRefresh, findsNothing);
         expect(selectSemantics, findsNothing);
@@ -512,6 +543,14 @@ void main() {
         await tester.drag(scrollable, const Offset(0, -20000));
         await tester.pumpAndSettle();
 
+        expect(reads.requests, hasLength(2));
+        expect(controller.state.games, hasLength(rows.length));
+        final pageTwo = controller.pageBoundaryForRow(50)!;
+        final rowFifty = controller.rowCorrelationForIndex(50)!;
+        expect(pageTwo.pageStatus, LibraryPageStatus.complete);
+        expect(pageTwo.hasNextPage, isFalse);
+        expect(pageTwo.isFinalPage, isTrue);
+        expect(pageTwo.expectedRowCount, rows.length - 50);
         expect(
           find.bySemanticsIdentifier(pageTwo.semanticsIdentifier),
           findsOneWidget,
@@ -527,6 +566,10 @@ void main() {
         final pageTwoNode = tester.getSemantics(
           find.bySemanticsIdentifier(pageTwo.semanticsIdentifier),
         );
+        expect(pageTwoNode.identifier, contains('status=complete'));
+        expect(pageTwoNode.identifier, contains('hasNext=false'));
+        expect(pageTwoNode.identifier, contains('final=true'));
+        expect(pageTwoNode.identifier, contains('expectedRows=2'));
         final rowFiftyNode = tester.getSemantics(
           find.bySemanticsIdentifier(rowFifty.semanticsIdentifier),
         );

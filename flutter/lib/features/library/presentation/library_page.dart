@@ -422,12 +422,6 @@ class _LibraryHeader extends StatelessWidget {
   Widget _sortField() => MergeSemantics(
     child: Semantics(
       identifier: 'library-sort-field',
-      label: switch (state.sort.field) {
-        LibrarySortField.displayTitle => 'Title',
-        LibrarySortField.platform => 'Platform',
-        LibrarySortField.releaseDate => 'Release date',
-        LibrarySortField.updatedAt => 'Updated',
-      },
       child: DropdownButton<LibrarySortField>(
         value: state.sort.field,
         onChanged: (field) {

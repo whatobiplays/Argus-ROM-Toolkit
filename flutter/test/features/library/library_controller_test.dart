@@ -112,6 +112,24 @@ void main() {
       expect(secondRow.observationId, firstPage.observationId);
       expect(secondRow.rowOrdinalWithinPage, 1);
       expect(secondRow.gameId, second.gameId);
+
+      final expectedIds = [first.gameId, second.gameId];
+      final actualIds = controller.state.games
+          .map((game) => game.gameId)
+          .toList();
+      expect(actualIds, expectedIds);
+      expect(actualIds.toSet(), hasLength(expectedIds.length));
+      expect(controller.state.lastFailure, isNull);
+      expect(reads.requests, hasLength(2));
+
+      await controller.loadMore();
+
+      expect(reads.requests, hasLength(2));
+      expect(
+        controller.state.games.map((game) => game.gameId).toList(),
+        expectedIds,
+      );
+      expect(controller.state.lastFailure, isNull);
       expect(reads.facetRequests, hasLength(1));
       controller.dispose();
     },

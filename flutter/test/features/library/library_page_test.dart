@@ -535,16 +535,27 @@ void main() {
         expect(selectSemantics, findsNothing);
         expect(refreshSemantics, findsNothing);
 
-        final scrollable = viewMode == LibraryViewMode.grid
+        final scrollView = viewMode == LibraryViewMode.grid
             ? find.byType(GridView)
             : find.byWidgetPredicate(
                 (widget) => widget is ListView && widget.controller != null,
               );
+        final scrollable = find.descendant(
+          of: scrollView,
+          matching: find.byType(Scrollable),
+        );
         await tester.drag(scrollable, const Offset(0, -20000));
         await tester.pumpAndSettle();
 
         expect(reads.requests, hasLength(2));
         expect(controller.state.games, hasLength(rows.length));
+        final expectedIds = rows.map((row) => row.gameId).toList();
+        final actualIds = controller.state.games
+            .map((game) => game.gameId)
+            .toList();
+        expect(actualIds, expectedIds);
+        expect(actualIds.toSet(), hasLength(rows.length));
+        expect(controller.state.lastFailure, isNull);
         final pageTwo = controller.pageBoundaryForRow(50)!;
         final rowFifty = controller.rowCorrelationForIndex(50)!;
         expect(pageTwo.pageStatus, LibraryPageStatus.complete);
@@ -615,10 +626,80 @@ void main() {
                 'library-game-',
               ),
         );
+        final scrollController = viewMode == LibraryViewMode.grid
+            ? tester.widget<GridView>(scrollView).controller!
+            : tester.widget<ListView>(scrollView).controller!;
+        scrollController.jumpTo(0);
+        await tester.pumpAndSettle();
+
+        for (var index = 0; index < rows.length; index++) {
+          final row = rows[index];
+          final card = find.byKey(
+            ValueKey<String>('library-game-${row.gameId.value}'),
+          );
+          await tester.scrollUntilVisible(
+            card,
+            250,
+            scrollable: scrollable,
+            maxScrolls: 100,
+          );
+          await tester.pumpAndSettle();
+
+          expect(card, findsOneWidget);
+          expect(
+            tester.getRect(card).overlaps(tester.getRect(scrollView)),
+            isTrue,
+            reason: '${viewMode.name} should show fixture row $index',
+          );
+          final rowCorrelation = controller.rowCorrelationForIndex(index)!;
+          expect(rowCorrelation.gameId, row.gameId);
+          final rowSemantics = find.bySemanticsIdentifier(
+            rowCorrelation.semanticsIdentifier,
+          );
+          expect(rowSemantics, findsOneWidget);
+          expect(
+            tester.getSemantics(rowSemantics).identifier,
+            rowCorrelation.semanticsIdentifier,
+          );
+
+          final selectFinder = find.bySemanticsIdentifier(
+            'library-row-${row.gameId.value}-select',
+          );
+          final refreshFinder = find.bySemanticsIdentifier(
+            'library-row-${row.gameId.value}-force-refresh',
+          );
+          expect(selectFinder, findsOneWidget);
+          expect(refreshFinder, findsOneWidget);
+          final selectData = tester
+              .getSemantics(selectFinder)
+              .getSemanticsData();
+          final refreshData = tester
+              .getSemantics(refreshFinder)
+              .getSemanticsData();
+          expect(
+            selectData.identifier,
+            'library-row-${row.gameId.value}-select',
+          );
+          expect(selectData.label, 'Select ${row.displayTitle}');
+          expect(selectData.hasAction(SemanticsAction.tap), isTrue);
+          expect(
+            refreshData.identifier,
+            'library-row-${row.gameId.value}-force-refresh',
+          );
+          expect(refreshData.label, 'Force refresh this Game');
+          expect(refreshData.hasAction(SemanticsAction.tap), isTrue);
+          expect(
+            tester.widgetList<Card>(builtRows).length,
+            lessThan(rows.length),
+          );
+        }
+
+        expect(reads.requests, hasLength(2));
         expect(
-          tester.widgetList<Card>(builtRows).length,
-          lessThan(rows.length),
+          controller.state.games.map((game) => game.gameId).toList(),
+          expectedIds,
         );
+        expect(controller.state.lastFailure, isNull);
         semantics.dispose();
       },
     );

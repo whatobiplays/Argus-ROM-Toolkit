@@ -198,27 +198,34 @@ void main() {
       (
         'library-filter-platform-nintendo.nes',
         'NES (2)',
-        (LibraryFilter filters) => filters.platformIds.contains('nintendo.nes'),
+        const LibraryFilter(platformIds: ['nintendo.nes']),
       ),
       (
         'library-filter-region-us',
         'US (2)',
-        (LibraryFilter filters) => filters.regions.contains('us'),
+        const LibraryFilter(platformIds: ['nintendo.nes'], regions: ['us']),
       ),
       (
         'library-filter-hydration-hydrated',
         'Ready (2)',
-        (LibraryFilter filters) =>
-            filters.hydrationStates.contains(HydrationState.hydrated),
+        const LibraryFilter(
+          platformIds: ['nintendo.nes'],
+          regions: ['us'],
+          hydrationStates: [HydrationState.hydrated],
+        ),
       ),
       (
         'library-filter-availability-available',
         'Available (2)',
-        (LibraryFilter filters) =>
-            filters.availabilityStates.contains(AvailabilityState.available),
+        const LibraryFilter(
+          platformIds: ['nintendo.nes'],
+          regions: ['us'],
+          hydrationStates: [HydrationState.hydrated],
+          availabilityStates: [AvailabilityState.available],
+        ),
       ),
     ];
-    for (final (identifier, label, isActive) in filters) {
+    for (final (identifier, label, expectedFilters) in filters) {
       final filter = find.bySemanticsIdentifier(identifier);
       final data = tester.getSemantics(filter).getSemanticsData();
       expect(data.label, label);
@@ -226,7 +233,16 @@ void main() {
       expect(data.flagsCollection.isSelected, Tristate.isFalse);
       await tester.tap(filter);
       await tester.pumpAndSettle();
-      expect(isActive(controller.state.filters), isTrue);
+      expect(controller.state.filters.platformIds, expectedFilters.platformIds);
+      expect(controller.state.filters.regions, expectedFilters.regions);
+      expect(
+        controller.state.filters.hydrationStates,
+        expectedFilters.hydrationStates,
+      );
+      expect(
+        controller.state.filters.availabilityStates,
+        expectedFilters.availabilityStates,
+      );
       expect(
         tester
             .getSemantics(filter)

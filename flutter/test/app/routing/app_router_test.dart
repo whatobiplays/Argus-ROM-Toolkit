@@ -69,6 +69,8 @@ void main() {
   createHost({
     FakeSourcesApi? sources,
     FakeLibraryReads? reads,
+    FakeGamesApi? games,
+    FakeArtworkApi? artwork,
     FakeLibraryOnboardingApi? onboarding,
     ApplicationPresentationReadiness readiness =
         ApplicationPresentationReadiness.ready,
@@ -96,7 +98,10 @@ void main() {
           _RouterMetadataProvidersApi(),
         ),
         libraryRefreshApiProvider.overrideWithValue(FakeLibraryRefreshApi()),
-        libraryGamesApiProvider.overrideWithValue(FakeGamesApi()),
+        libraryGamesApiProvider.overrideWithValue(games ?? FakeGamesApi()),
+        libraryArtworkApiProvider.overrideWithValue(
+          artwork ?? FakeArtworkApi(),
+        ),
         libraryReconciliationDemandProvider.overrideWithValue(
           const LibraryReconciliationDemandSource(
             Stream<LibraryReconciliationDemand>.empty(),
@@ -178,6 +183,164 @@ void main() {
 
     expect(router.routeInformationProvider.value.uri.path, '/settings');
     expect(find.bySemanticsLabel('Settings'), findsOneWidget);
+  });
+
+  testWidgets('platform Back from a ready Library game returns to Library', (
+    tester,
+  ) async {
+    const gameId = GameId('11111111111111111111111111111111');
+    final detail = gameDetail(id: gameId.value, title: 'Router Test Game');
+    final reads = FakeLibraryReads()
+      ..onListGames = (_) => GamePage(
+        items: [libraryRow(id: gameId.value, title: 'Router Test Game')],
+      );
+    final games = FakeGamesApi()..result = GetGameFound(detail);
+    final host = createHost(
+      sources: FakeSourcesApi(
+        roots: [
+          fakeRoot(
+            id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            displayName: 'Games',
+          ),
+        ],
+      ),
+      reads: reads,
+      games: games,
+    );
+    final router = host.container.read(appRouterProvider);
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: host.container,
+        child: const _RouterHost(),
+      ),
+    );
+    await loadAppearance(tester, host.api);
+    await tester.pumpAndSettle();
+
+    await tester.tap(
+      find.byKey(ValueKey<String>('library-game-${gameId.value}')),
+    );
+    await tester.pumpAndSettle();
+    expect(games.requestedGameIds, [gameId]);
+    expect(
+      find.bySemanticsIdentifier('game-detail-state-ready'),
+      findsOneWidget,
+    );
+    expect(find.text('Router Test Game'), findsWidgets);
+
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+
+    expect(router.routeInformationProvider.value.uri.path, '/library');
+    expect(find.bySemanticsLabel('Library'), findsOneWidget);
+    expect(
+      find.byKey(ValueKey<String>('library-game-${gameId.value}')),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('platform Back restores the scoped Library game view', (
+    tester,
+  ) async {
+    const gameId = GameId('22222222222222222222222222222222');
+    const scopePath = '/library/platforms/nintendo_nes';
+    final reads = FakeLibraryReads()
+      ..onListGames = (_) => GamePage(
+        items: [libraryRow(id: gameId.value, title: 'Scoped Router Game')],
+      );
+    final games = FakeGamesApi()
+      ..result = GetGameFound(
+        gameDetail(id: gameId.value, title: 'Scoped Router Game'),
+      );
+    final host = createHost(
+      sources: FakeSourcesApi(
+        roots: [fakeRoot(id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')],
+      ),
+      reads: reads,
+      games: games,
+    );
+    final router = host.container.read(appRouterProvider);
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: host.container,
+        child: const _RouterHost(),
+      ),
+    );
+    await loadAppearance(tester, host.api);
+    router.go(scopePath);
+    await tester.pumpAndSettle();
+
+    final listButton = find.bySemanticsIdentifier('library-view-list');
+    final viewMode = find.byKey(const ValueKey<String>('library-view-mode'));
+    expect(tester.widget<SegmentedButton<LibraryViewMode>>(viewMode).selected, {
+      LibraryViewMode.grid,
+    });
+    await tester.tap(listButton);
+    await tester.pumpAndSettle();
+    expect(tester.widget<SegmentedButton<LibraryViewMode>>(viewMode).selected, {
+      LibraryViewMode.list,
+    });
+    final libraryRequestsBeforeDetail = reads.requests.length;
+    expect(libraryRequestsBeforeDetail, greaterThan(0));
+
+    await tester.tap(
+      find.byKey(ValueKey<String>('library-game-${gameId.value}')),
+    );
+    await tester.pumpAndSettle();
+    expect(router.state.uri.path, '/games/${gameId.value}');
+    expect(games.requestedGameIds, [gameId]);
+    expect(
+      find.bySemanticsIdentifier('game-detail-state-ready'),
+      findsOneWidget,
+    );
+
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+
+    expect(router.routeInformationProvider.value.uri.path, scopePath);
+    expect(find.text('Library · nintendo_nes'), findsOneWidget);
+    expect(tester.widget<SegmentedButton<LibraryViewMode>>(viewMode).selected, {
+      LibraryViewMode.list,
+    });
+    expect(reads.requests, hasLength(libraryRequestsBeforeDetail));
+    expect(
+      find.byKey(ValueKey<String>('library-game-${gameId.value}')),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('canonical direct Game route resolves the exact ready Game', (
+    tester,
+  ) async {
+    const gameId = GameId('33333333333333333333333333333333');
+    final games = FakeGamesApi()
+      ..result = GetGameFound(
+        gameDetail(id: gameId.value, title: 'Direct Game'),
+      );
+    final host = createHost(games: games);
+    final router = host.container.read(appRouterProvider);
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: host.container,
+        child: const _RouterHost(),
+      ),
+    );
+    await loadAppearance(tester, host.api);
+    router.go('/games/${gameId.value}');
+    await tester.pumpAndSettle();
+
+    expect(
+      router.routeInformationProvider.value.uri.path,
+      '/games/${gameId.value}',
+    );
+    expect(games.requestedGameIds, [gameId]);
+    expect(
+      find.bySemanticsIdentifier('game-detail-state-ready'),
+      findsOneWidget,
+    );
   });
 
   testWidgets(

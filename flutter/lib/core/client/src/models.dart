@@ -1989,6 +1989,28 @@ sealed class LibraryScope {
   const factory LibraryScope.source(String sourceId) = LibraryScopeSource;
   const factory LibraryScope.libraryRoot(String libraryRootId) =
       LibraryScopeLibraryRoot;
+
+  // Route rebuilds can recreate the scope without changing its identity.
+  // Keep variants distinct even when their opaque identifiers match.
+  (Type, String?) get _identity => switch (this) {
+    LibraryScopeAll() => (LibraryScopeAll, null),
+    LibraryScopePlatform(:final platformId) => (
+      LibraryScopePlatform,
+      platformId,
+    ),
+    LibraryScopeSource(:final sourceId) => (LibraryScopeSource, sourceId),
+    LibraryScopeLibraryRoot(:final libraryRootId) => (
+      LibraryScopeLibraryRoot,
+      libraryRootId,
+    ),
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      other is LibraryScope && _identity == other._identity;
+
+  @override
+  int get hashCode => _identity.hashCode;
 }
 
 final class LibraryScopeAll extends LibraryScope {

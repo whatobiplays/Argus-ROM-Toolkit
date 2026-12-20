@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:ui' show Tristate;
+import 'dart:ui' show CheckedState, Tristate;
 
 import 'package:argus/core/client/client.dart';
 import 'package:argus/features/library/application/library_controller.dart';
@@ -267,6 +267,184 @@ void main() {
     );
     semantics.dispose();
   });
+
+  testWidgets(
+    'search filters a selected game and clearing restores the exact query',
+    (tester) async {
+      tester.view.physicalSize = const Size(1000, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      const gameAId = '11111111111111111111111111111111';
+      const gameBId = '22222222222222222222222222222222';
+      const gameCId = '33333333333333333333333333333333';
+      const scope = LibraryScope.platform('nintendo.snes');
+      final gameA = libraryRow(id: gameAId, title: 'Alpha Match');
+      final gameB = libraryRow(id: gameBId, title: 'Beta Match');
+      final gameC = libraryRow(id: gameCId, title: 'Gamma Other');
+      final reads =
+          FakeLibraryReads(
+              facets: const LibraryFacets(
+                platforms: [],
+                regions: [RegionFacetBucket(region: 'us', count: 3)],
+                hydrationStates: [],
+                availabilityStates: [],
+              ),
+            )
+            ..onListGames = (request) => GamePage(
+              items: request.searchText == 'Alpha'
+                  ? [gameA]
+                  : [gameB, gameA, gameC],
+            );
+      final controller = await _readyController(
+        reads,
+        sourcesApi: FakeSourcesApi(roots: [fakeRoot()]),
+        scope: scope,
+        searchDebounce: const Duration(milliseconds: 1),
+      );
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(_libraryHarness(controller: controller));
+      await tester.pumpAndSettle();
+      expect(controller.state.scope, scope);
+
+      await tester.tap(find.bySemanticsIdentifier('library-view-list'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsIdentifier('library-sort-field'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Platform').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsIdentifier('library-sort-direction'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsIdentifier('library-filter-region-us'));
+      await tester.pumpAndSettle();
+      expect(controller.state.filters.platformIds, isEmpty);
+      expect(controller.state.filters.regions, ['us']);
+      expect(controller.state.filters.hydrationStates, isEmpty);
+      expect(controller.state.filters.availabilityStates, isEmpty);
+      expect(controller.state.sort.field, LibrarySortField.platform);
+      expect(controller.state.sort.direction, LibrarySortDirection.descending);
+
+      expect(controller.state.games.map((game) => game.gameId), [
+        gameB.gameId,
+        gameA.gameId,
+        gameC.gameId,
+      ]);
+
+      final gameACard = find.byKey(
+        const ValueKey<String>('library-game-$gameAId'),
+      );
+      await tester.longPress(gameACard);
+      await tester.pumpAndSettle();
+      expect(controller.state.selectedGameIds, {gameA.gameId});
+
+      await tester.enterText(
+        find.byKey(const ValueKey<String>('library-search')),
+        'Alpha',
+      );
+      await tester.pump(const Duration(milliseconds: 2));
+      await tester.pumpAndSettle();
+
+      expect(gameACard, findsOneWidget);
+      expect(
+        find.byKey(const ValueKey<String>('library-game-$gameBId')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey<String>('library-game-$gameCId')),
+        findsNothing,
+      );
+      expect(
+        tester
+            .widget<TextField>(
+              find.byKey(const ValueKey<String>('library-search')),
+            )
+            .controller
+            ?.text,
+        'Alpha',
+      );
+      expect(
+        tester
+            .getSemantics(
+              find.bySemanticsIdentifier('library-row-$gameAId-select'),
+            )
+            .getSemanticsData()
+            .flagsCollection
+            .isChecked,
+        CheckedState.isTrue,
+      );
+      expect(controller.state.games.map((game) => game.gameId), [gameA.gameId]);
+      expect(controller.state.selectedGameIds, {gameA.gameId});
+      final searchRequest = reads.requests.last;
+      expect(searchRequest.scope, scope);
+      expect(searchRequest.searchText, 'Alpha');
+      expect(searchRequest.filters.platformIds, isEmpty);
+      expect(searchRequest.filters.regions, ['us']);
+      expect(searchRequest.filters.hydrationStates, isEmpty);
+      expect(searchRequest.filters.availabilityStates, isEmpty);
+      expect(searchRequest.sort.field, LibrarySortField.platform);
+      expect(searchRequest.sort.direction, LibrarySortDirection.descending);
+
+      await tester.enterText(
+        find.byKey(const ValueKey<String>('library-search')),
+        '',
+      );
+      await tester.pump(const Duration(milliseconds: 2));
+      await tester.pumpAndSettle();
+
+      expect(gameACard, findsOneWidget);
+      expect(
+        find.byKey(const ValueKey<String>('library-game-$gameBId')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey<String>('library-game-$gameCId')),
+        findsOneWidget,
+      );
+      expect(
+        tester
+            .widget<TextField>(
+              find.byKey(const ValueKey<String>('library-search')),
+            )
+            .controller
+            ?.text,
+        isEmpty,
+      );
+      expect(
+        tester
+            .getSemantics(
+              find.bySemanticsIdentifier('library-row-$gameAId-select'),
+            )
+            .getSemanticsData()
+            .flagsCollection
+            .isChecked,
+        CheckedState.isTrue,
+      );
+      expect(controller.state.games.map((game) => game.gameId), [
+        gameB.gameId,
+        gameA.gameId,
+        gameC.gameId,
+      ]);
+      expect(controller.state.selectedGameIds, {gameA.gameId});
+      expect(controller.state.scope, scope);
+      expect(controller.state.filters.platformIds, isEmpty);
+      expect(controller.state.filters.regions, ['us']);
+      expect(controller.state.filters.hydrationStates, isEmpty);
+      expect(controller.state.filters.availabilityStates, isEmpty);
+      expect(controller.state.sort.field, LibrarySortField.platform);
+      expect(controller.state.sort.direction, LibrarySortDirection.descending);
+      expect(reads.requests.last.searchText, '');
+      expect(reads.requests.last.scope, scope);
+      expect(reads.requests.last.filters.platformIds, isEmpty);
+      expect(reads.requests.last.filters.regions, ['us']);
+      expect(reads.requests.last.filters.hydrationStates, isEmpty);
+      expect(reads.requests.last.filters.availabilityStates, isEmpty);
+      expect(reads.requests.last.sort.field, LibrarySortField.platform);
+      expect(
+        reads.requests.last.sort.direction,
+        LibrarySortDirection.descending,
+      );
+    },
+  );
 
   testWidgets(
     'reset restores the canonical query without launching a Library refresh',

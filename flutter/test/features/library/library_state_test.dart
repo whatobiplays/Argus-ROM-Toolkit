@@ -5,6 +5,31 @@ import 'package:flutter_test/flutter_test.dart';
 import 'library_test_fakes.dart';
 
 void main() {
+  test(
+    'Library scope identity uses the variant and exact opaque identifier',
+    () {
+      final platform = LibraryScope.platform('shared-ID');
+      final source = LibraryScope.source('shared-ID');
+      final root = LibraryScope.libraryRoot('shared-ID');
+      final all = LibraryScope.all();
+      final byScope = <LibraryScope, String>{
+        platform: 'platform',
+        source: 'source',
+        root: 'root',
+        all: 'all',
+      };
+
+      expect(byScope, hasLength(4));
+      expect(byScope[LibraryScope.platform('shared-ID')], 'platform');
+      expect(byScope[LibraryScope.source('shared-ID')], 'source');
+      expect(byScope[LibraryScope.libraryRoot('shared-ID')], 'root');
+      expect(byScope[LibraryScope.all()], 'all');
+      expect(byScope, isNot(contains(LibraryScope.platform('shared-id'))));
+      expect(byScope, isNot(contains(LibraryScope.source(' shared-ID'))));
+      expect(byScope, isNot(contains(LibraryScope.libraryRoot('shared-ID-2'))));
+    },
+  );
+
   test('LibraryState is value-equal and exposes unmodifiable collections', () {
     final row = libraryRow();
     final state = LibraryState.initial(

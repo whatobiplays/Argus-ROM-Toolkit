@@ -124,7 +124,8 @@ class LibraryRoute extends GoRouteData with $LibraryRoute {
   Widget build(BuildContext context, GoRouterState state) => LibraryPage(
     scope: const LibraryScopeAll(),
     onOpenAll: () => const LibraryRoute().go(context),
-    onOpenGame: (gameId) => GameDetailRoute(gameId: gameId.value).go(context),
+    onOpenGame: (gameId) =>
+        GameDetailRoute(gameId: gameId.value).push<void>(context),
     onOpenSources: () => const SourcesRoute().go(context),
     onOpenJob: (jobRunId) =>
         JobsDetailRoute(jobRunId: jobRunId.value).go(context),
@@ -184,7 +185,8 @@ class LibraryRootScopeRoute extends GoRouteData with $LibraryRootScopeRoute {
 Widget _scopedLibrary(BuildContext context, LibraryScope scope) => LibraryPage(
   scope: scope,
   onOpenAll: () => const LibraryRoute().go(context),
-  onOpenGame: (gameId) => GameDetailRoute(gameId: gameId.value).go(context),
+  onOpenGame: (gameId) =>
+      GameDetailRoute(gameId: gameId.value).push<void>(context),
   onOpenSources: () => const SourcesRoute().go(context),
   onOpenJob: (jobRunId) =>
       JobsDetailRoute(jobRunId: jobRunId.value).go(context),

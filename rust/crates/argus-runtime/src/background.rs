@@ -6,17 +6,16 @@
 //! operation-specific business logic; registered handlers own execution.
 
 use std::collections::{HashMap, VecDeque};
-#[cfg(feature = "test-support")]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use argus_application::{
-    ApplicationError, ApplicationEvent, BackgroundOperationHandler, BackgroundOperationStopReason,
-    JobProgress, JobProgressReporter, JobRunId, JobRunRepository, JobRunState, OperationContext,
-    OperationHandle, OperationName, SubsystemName, UnitOfWork, UnitOfWorkFactory,
+    ApplicationError, ApplicationEvent, ApplicationPortError, BackgroundOperationHandler,
+    BackgroundOperationStopReason, JobProgress, JobProgressReporter, JobRunId, JobRunRepository,
+    JobRunState, OperationContext, OperationHandle, OperationName, PersistenceError, SubsystemName,
+    TraceId, UnitOfWork, UnitOfWorkFactory,
 };
 
 use crate::events::EventBus;
@@ -144,11 +143,35 @@ fn cancellation_has_priority_when_both_stop_signals_are_visible() {
     }
 }
 
+/// Why a stopped worker could not confirm its queued job's terminal write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueuedStopFailure {
+    /// No write started or rollback succeeded. Startup reconciles the nonterminal job.
+    Uncommitted(ApplicationPortError),
+    /// The manager cannot establish the durable result. Never replay or infer cleanup.
+    OutcomeUnknown(ApplicationPortError),
+}
+
+/// Bounded diagnostic retained after the worker releases its registry entry.
+/// Durable job rows remain authoritative across runtime generations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnresolvedQueuedStop {
+    /// Durable job row to inspect during reconciliation.
+    pub job_run_id: JobRunId,
+    /// The worker keeps the same trace across both attempts.
+    pub trace_id: TraceId,
+    /// Number of transactions submitted, including the initial attempt.
+    pub attempts: u8,
+    /// What the worker could establish about its final attempt.
+    pub failure: QueuedStopFailure,
+}
+
 struct ManagerState {
     pending: VecDeque<JobRunId>,
     active: HashMap<JobRunId, RunningRun>,
     available: HashMap<ResourceClass, usize>,
     shutting_down: bool,
+    last_unresolved_stop: Option<UnresolvedQueuedStop>,
     idle_cleanup: Option<Box<dyn FnOnce() + Send + 'static>>,
 }
 
@@ -196,6 +219,7 @@ where
                 active: HashMap::new(),
                 available,
                 shutting_down: false,
+                last_unresolved_stop: None,
                 idle_cleanup: None,
             })),
             wake: Arc::new(Condvar::new()),
@@ -429,8 +453,8 @@ where
         self.finish_run(job_run_id, &context, &handler);
     }
 
-    /// Terminalizes a run whose handler never executed because cancellation
-    /// or shutdown arrived while it was still queued for resources.
+    /// Stops a queued run before its handler starts. Only a confirmed parent
+    /// transition authorizes child cleanup and a state change event.
     fn finish_before_execution(
         &self,
         job_run_id: JobRunId,
@@ -444,23 +468,101 @@ where
         {
             run.stage = BackgroundRunStageForTests::StoppedBeforeExecution;
         }
-        let now = crate::now_millis();
-        let committed = self.unit_of_work.execute(context, move |mut scope| {
-            let resolved = scope
-                .job_runs()
-                .finish_queued_before_execution(job_run_id, reason, now)?;
-            scope.commit()?;
-            Ok(resolved)
-        });
-        // Only the worker that committed the transition owns child cleanup.
-        // The handler opens its own transaction and needs the committed reason.
-        if let Ok(Some(resolved)) = committed {
-            let _ = handler.stopped_before_execution(context, resolved);
-            self.publish(ApplicationEvent::JobStateChanged(
-                argus_application::JobStateChanged { job_run_id },
-            ));
+        let mut attempts = 1;
+        let mut result = self.try_finish_queued(job_run_id, context, reason);
+        // One fresh transaction gives a transient lock a chance to clear.
+        // Never repeat the business operation or retry an uncertain commit.
+        if matches!(
+            result,
+            Err(QueuedStopFailure::Uncommitted(
+                ApplicationPortError::Persistence(PersistenceError::DatabaseLocked)
+            ))
+        ) && self.wait_for_queued_retry(context)
+        {
+            attempts += 1;
+            result = self.try_finish_queued(job_run_id, context, reason);
+        }
+        match result {
+            Ok(Some(resolved)) => {
+                let _ = handler.stopped_before_execution(context, resolved);
+                self.publish(ApplicationEvent::JobStateChanged(
+                    argus_application::JobStateChanged { job_run_id },
+                ));
+            }
+            Ok(None) => {} // Missing or no longer queued. This worker owns no transition.
+            Err(failure) => {
+                // Startup reconciles any row still queued. Retaining an idle
+                // worker here would prevent the generation from draining.
+                let mut state = self.state.lock().expect("manager state lock");
+                state.last_unresolved_stop = Some(UnresolvedQueuedStop {
+                    job_run_id,
+                    trace_id: context.trace_id(),
+                    attempts,
+                    failure,
+                });
+            }
         }
         self.release_and_remove(job_run_id);
+    }
+
+    /// Returns the most recent unresolved queued stop in this generation, if any.
+    pub fn last_unresolved_queued_stop(&self) -> Option<UnresolvedQueuedStop> {
+        self.state
+            .lock()
+            .expect("manager state lock")
+            .last_unresolved_stop
+    }
+
+    fn try_finish_queued(
+        &self,
+        job_run_id: JobRunId,
+        context: &OperationContext,
+        reason: BackgroundOperationStopReason,
+    ) -> Result<Option<BackgroundOperationStopReason>, QueuedStopFailure> {
+        // The port can report DatabaseLocked at transaction entry, during
+        // the update, or at commit. Only the first two can prove noncommit.
+        let entered = Arc::new(AtomicBool::new(false));
+        let callback_entered = Arc::clone(&entered);
+        let result = self.unit_of_work.execute(context, move |mut scope| {
+            callback_entered.store(true, Ordering::Release);
+            let write = scope.job_runs().finish_queued_before_execution(
+                job_run_id,
+                reason,
+                crate::now_millis(),
+            );
+            match write {
+                Ok(resolved) => {
+                    scope.commit()?;
+                    Ok(Ok(resolved))
+                }
+                Err(error) => {
+                    scope.rollback()?;
+                    Ok(Err(QueuedStopFailure::Uncommitted(error.into())))
+                }
+            }
+        });
+        match result {
+            Ok(outcome) => outcome,
+            Err(error) if !entered.load(Ordering::Acquire) => {
+                Err(QueuedStopFailure::Uncommitted(error))
+            }
+            Err(error) => Err(QueuedStopFailure::OutcomeUnknown(error)),
+        }
+    }
+
+    fn wait_for_queued_retry(&self, context: &OperationContext) -> bool {
+        // Stagger competing workers by 10–19 ms. Shutdown wakes this wait
+        // immediately and does not grant a new drain interval.
+        let jitter = u64::from(context.trace_id().as_bytes()[0] % 10);
+        let (state, _) = self
+            .wake
+            .wait_timeout_while(
+                self.state.lock().expect("manager state lock"),
+                Duration::from_millis(10 + jitter),
+                |state| !state.shutting_down,
+            )
+            .expect("queued stop retry wait");
+        !state.shutting_down
     }
 
     fn finish_run(

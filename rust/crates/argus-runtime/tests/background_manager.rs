@@ -11,13 +11,17 @@ use argus_application::{
     ApplicationError, ApplicationEvent, ApplicationPortError, BackgroundOperationHandler,
     BackgroundOperationStopReason, CancelJobResult, EventRecorder, EventRecordingError,
     JobProgressReporter, JobRunId, JobRunRepository, JobRunState, JobsQueries, JobsService,
-    NewJobRun, OperationCompletion, OperationContext, OperationHandle, OperationName,
-    SubsystemName, TraceId, UnitOfWork, UnitOfWorkFactory,
+    LibraryRootAvailability, LibraryRootId, LibraryRootLastScanStatus, LibraryRootRepository,
+    LibrarySourceRepository, NewJobRun, NewLibraryRoot, NewScanRun, OperationCompletion,
+    OperationContext, OperationHandle, OperationName, PersistenceError, RootLocator,
+    ScanRunRepository, SubsystemName, TraceId, UnitOfWork, UnitOfWorkFactory,
 };
 use argus_infrastructure::sqlite::{SqliteDatabaseExecutor, SqliteJobsQueries};
-use argus_runtime::background::{BackgroundManagerConfig, BackgroundOperationManager};
+use argus_runtime::background::{
+    BackgroundManagerConfig, BackgroundOperationManager, QueuedStopFailure, UnresolvedQueuedStop,
+};
 use argus_runtime::operations::ResourceClass;
-use argus_runtime::{EventBus, KernelUnitOfWorkFactory};
+use argus_runtime::{ApplicationHost, EventBus, KernelBootstrapOptions, KernelUnitOfWorkFactory};
 
 fn context() -> OperationContext {
     OperationContext::new(
@@ -564,13 +568,19 @@ fn queued_execution_host_loss_fails_without_executing_the_handler() {
     executor.shutdown().expect("shutdown");
 }
 
-/// Arm only after A has entered its handler. B's next manager transaction
-/// then follows its stop decision, before the executor takes a write lock.
+enum Submission {
+    Proceed,
+    Reject(PersistenceError),
+    LoseReply,
+}
+
+/// Pause each submission before it takes a write lock. The test can inspect
+/// the run and commit a cancellation between attempts.
 #[derive(Clone)]
 struct PausedWorker {
     factory: KernelUnitOfWorkFactory,
-    pause: Arc<Mutex<Option<Receiver<()>>>>,
-    reached: Sender<()>,
+    pause: Arc<Mutex<Option<Receiver<Submission>>>>,
+    reached: Sender<TraceId>,
 }
 
 impl UnitOfWorkFactory for PausedWorker {
@@ -587,10 +597,19 @@ impl UnitOfWorkFactory for PausedWorker {
     {
         let pause = self.pause.lock().unwrap().take();
         if let Some(resume) = pause {
-            self.reached.send(()).unwrap();
-            resume
+            self.reached.send(context.trace_id()).unwrap();
+            let submission = resume
                 .recv_timeout(Duration::from_secs(5))
-                .expect("resume B");
+                .expect("resume worker");
+            *self.pause.lock().unwrap() = Some(resume);
+            match submission {
+                Submission::Proceed => {}
+                Submission::Reject(error) => return Err(error.into()),
+                Submission::LoseReply => {
+                    self.factory.execute(context, operation)?;
+                    return Err(PersistenceError::DatabaseLocked.into());
+                }
+            }
         }
         self.factory.execute(context, operation)
     }
@@ -669,7 +688,7 @@ fn check_queued_stop(host: BackgroundOperationStopReason, cancel_at: CancelAt) {
     }
     // Withhold the token notification until the worker has committed and
     // finished cleanup. Only the durable flag can influence its decision.
-    resume.send(()).unwrap();
+    resume.send(Submission::Proceed).unwrap();
     assert!(wait_until(
         || manager.active_len_for_tests() == 1,
         Duration::from_secs(5)
@@ -698,6 +717,7 @@ fn check_queued_stop(host: BackgroundOperationStopReason, cancel_at: CancelAt) {
     assert_eq!(*b_handler.reason.lock().unwrap(), Some(reason));
     assert_eq!(b_invoked.load(Ordering::SeqCst), 0);
     assert_eq!(b_cleanup.load(Ordering::SeqCst), 1);
+    *pause.lock().unwrap() = None;
 
     a_release.send(()).expect("release A");
     assert!(wait_until(
@@ -739,6 +759,277 @@ fn committed_host_failure_rejects_late_cancellation() {
     ] {
         check_queued_stop(host, CancelAt::AfterTerminalCommit);
     }
+}
+
+#[test]
+fn queued_finish_retries_a_lock_and_rechecks_durable_cancellation() {
+    check_finish_failure(FinishCase::Recovered);
+}
+
+#[test]
+fn exhausted_queued_finish_leaves_the_job_for_startup() {
+    check_finish_failure(FinishCase::Exhausted);
+}
+
+#[test]
+fn shutdown_suppresses_queued_finish_retry_and_drains_the_worker() {
+    check_finish_failure(FinishCase::Shutdown);
+}
+
+#[test]
+fn permanent_and_uncertain_queued_finishes_are_never_replayed() {
+    check_finish_failure(FinishCase::Permanent);
+    check_finish_failure(FinishCase::LostReply);
+}
+
+struct StateChanges(Sender<JobRunId>);
+
+impl argus_application::JobsSubscriber for StateChanges {
+    fn job_state_changed(
+        &self,
+        event: argus_application::JobStateChanged,
+    ) -> Result<(), argus_application::EventSubscriberError> {
+        self.0.send(event.job_run_id).unwrap();
+        Ok(())
+    }
+
+    fn job_progress_changed(
+        &self,
+        _: argus_application::JobProgressChanged,
+    ) -> Result<(), argus_application::EventSubscriberError> {
+        panic!("a queued stop cannot report progress")
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FinishCase {
+    Recovered,
+    Exhausted,
+    Shutdown,
+    Permanent,
+    LostReply,
+}
+
+impl FinishCase {
+    fn first_submission(self, executor: &SqliteDatabaseExecutor) -> Submission {
+        match self {
+            Self::Permanent => {
+                // Fail inside a real transaction to exercise explicit rollback.
+                executor
+                    .execute(&context(), |mut scope| {
+                        scope.execute_batch_for_tests(
+                            "CREATE TEMP TRIGGER reject_finish BEFORE UPDATE OF state ON job_run
+                         BEGIN SELECT RAISE(ABORT, 'synthetic constraint'); END;",
+                        )?;
+                        scope.commit()
+                    })
+                    .unwrap();
+                Submission::Proceed
+            }
+            Self::LostReply => Submission::LoseReply,
+            _ => Submission::Reject(PersistenceError::DatabaseLocked),
+        }
+    }
+
+    fn expected_failure(self) -> Option<QueuedStopFailure> {
+        use PersistenceError::{ConstraintViolation, DatabaseLocked};
+        use QueuedStopFailure::{OutcomeUnknown, Uncommitted};
+        match self {
+            Self::Recovered => None,
+            Self::Exhausted | Self::Shutdown => Some(Uncommitted(DatabaseLocked.into())),
+            Self::Permanent => Some(Uncommitted(ConstraintViolation.into())),
+            Self::LostReply => Some(OutcomeUnknown(DatabaseLocked.into())),
+        }
+    }
+}
+
+fn add_running_scan(executor: &SqliteDatabaseExecutor, id: JobRunId) -> LibraryRootId {
+    executor
+        .execute(&context(), move |mut scope| {
+            let source = scope.library_source().ensure_local_filesystem_source()?;
+            let locator = RootLocator::from_provider("/library/A".to_owned());
+            let root = scope.library_roots().insert(NewLibraryRoot::new(
+                source,
+                locator.clone(),
+                "A".to_owned(),
+                "/library/A".to_owned(),
+                LibraryRootAvailability::Available,
+                1,
+            ))?;
+            scope.scan_runs().insert(NewScanRun::new(
+                id,
+                root,
+                locator,
+                "A",
+                "/library/A",
+                1,
+                1,
+                1,
+            ))?;
+            scope.commit()?;
+            Ok(root)
+        })
+        .unwrap()
+}
+
+fn has_active_scan(executor: &SqliteDatabaseExecutor, root: LibraryRootId) -> bool {
+    executor
+        .execute(&context(), move |mut scope| {
+            let active = scope.scan_runs().find_active_ownership(root)?.is_some();
+            scope.rollback()?;
+            Ok(active)
+        })
+        .unwrap()
+}
+
+fn check_finish_failure(case: FinishCase) {
+    use FinishCase::*;
+    let directory = tempfile::tempdir().unwrap();
+    let executor = open_executor(directory.path());
+    let factory = KernelUnitOfWorkFactory::new(executor.clone());
+    let queries = SqliteJobsQueries::new(executor.clone());
+    let jobs = JobsService::new(queries.clone(), factory.clone());
+    let (reached, attempts) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let (events, changes) = mpsc::channel();
+    let manager = BackgroundOperationManager::new(
+        PausedWorker {
+            factory,
+            pause: Arc::new(Mutex::new(Some(paused))),
+            reached,
+        },
+        Arc::new(EventBus::new(
+            vec![],
+            vec![],
+            vec![Box::new(StateChanges(events))],
+            vec![],
+        )),
+        // No resource can be acquired, so only the stopped worker can submit.
+        BackgroundManagerConfig {
+            capacities: Default::default(),
+            ..Default::default()
+        },
+    );
+    let id = insert_job(&executor);
+    let root = matches!(case, Exhausted | Shutdown).then(|| add_running_scan(&executor, id));
+    let (handler, invoked, cleanup) = CountingHandler::new();
+    let handler = Arc::new(handler);
+    manager
+        .register(&handle(id), handler.clone(), RESOURCES)
+        .unwrap();
+    manager.notify_execution_host_stop(id, BackgroundOperationStopReason::ExecutionHostLost);
+    let timeout = Duration::from_secs(5);
+    let trace = attempts.recv_timeout(timeout).unwrap();
+    let shutdown = matches!(case, Shutdown).then(|| {
+        let draining = manager.clone();
+        let thread = std::thread::spawn(move || draining.shutdown());
+        assert!(wait_until(
+            || manager
+                .execution_stage_for_tests(id)
+                .contains("CancellationRequested"),
+            timeout
+        ));
+        thread
+    });
+    let retried = matches!(case, Recovered | Exhausted);
+    let recovered = matches!(case, Recovered);
+    resume.send(case.first_submission(&executor)).unwrap();
+    if retried {
+        assert_eq!(
+            attempts.recv_timeout(timeout).expect("retry submission"),
+            trace
+        );
+        assert_eq!(manager.active_len_for_tests(), 1);
+        assert_eq!(job_state(&executor, id), JobRunState::Queued);
+        assert_eq!(cleanup.load(Ordering::SeqCst), 0);
+        assert!(changes.try_recv().is_err());
+        // Commit without notifying the worker. The second write must read intent afresh.
+        assert_eq!(
+            jobs.cancel_job(id, context(), IgnoreEvents).unwrap(),
+            CancelJobResult::CancellationRequested
+        );
+        resume
+            .send(if recovered {
+                Submission::Proceed
+            } else {
+                Submission::Reject(PersistenceError::DatabaseLocked)
+            })
+            .unwrap();
+    }
+    assert!(wait_until(
+        || manager.active_len_for_tests() == 0 || attempts.try_recv().is_ok(),
+        timeout
+    ));
+    assert_eq!(manager.active_len_for_tests(), 0, "unexpected replay");
+    if let Some(thread) = shutdown {
+        assert!(thread.join().unwrap(), "worker did not drain");
+    }
+    assert_eq!(
+        manager.last_unresolved_queued_stop(),
+        case.expected_failure().map(|failure| UnresolvedQueuedStop {
+            job_run_id: id,
+            trace_id: trace,
+            attempts: if retried { 2 } else { 1 },
+            failure,
+        })
+    );
+    assert_eq!(invoked.load(Ordering::SeqCst), 0);
+    assert_eq!(cleanup.load(Ordering::SeqCst), usize::from(recovered));
+    assert_eq!(
+        *handler.reason.lock().unwrap(),
+        recovered.then_some(BackgroundOperationStopReason::CancellationRequested)
+    );
+    assert_eq!(changes.try_recv().ok(), recovered.then_some(id));
+    assert!(changes.try_recv().is_err());
+    let expected = match case {
+        Recovered => JobRunState::Cancelled,
+        LostReply => JobRunState::Failed,
+        _ => JobRunState::Queued,
+    };
+    let detail = queries.get_job(&context(), id).unwrap().unwrap();
+    assert_eq!(detail.job().state(), expected);
+    assert_eq!(detail.job().started_at_ms(), None);
+    assert_eq!(
+        detail.job().terminal_at_ms().is_some(),
+        expected.is_terminal()
+    );
+    assert_eq!(detail.job().cancellation_requested(), retried);
+    assert!(manager.shutdown());
+    if let Some(root) = root {
+        assert!(has_active_scan(&executor, root));
+    }
+    executor.shutdown().unwrap();
+    if let Some(root) = root {
+        check_restart(directory.path(), id, root, matches!(case, Exhausted));
+    }
+}
+
+fn check_restart(directory: &std::path::Path, id: JobRunId, root: LibraryRootId, cancelled: bool) {
+    // Only the exhausted run had a durable cancellation request.
+    // A shutdown token alone is transient.
+    let replacement = ApplicationHost::new(KernelBootstrapOptions::with_data_directory(
+        directory.to_owned(),
+    ));
+    replacement.initialize().unwrap();
+    let (expected, scan) = if cancelled {
+        (JobRunState::Cancelled, LibraryRootLastScanStatus::Cancelled)
+    } else {
+        (JobRunState::Abandoned, LibraryRootLastScanStatus::Abandoned)
+    };
+    assert_eq!(replacement.get_job(id).unwrap().job().state(), expected);
+    assert_eq!(
+        replacement
+            .get_library_root(root)
+            .unwrap()
+            .last_scan()
+            .unwrap()
+            .status(),
+        scan
+    );
+    replacement.general_shutdown().unwrap();
+    let reopened = open_executor(directory);
+    assert!(!has_active_scan(&reopened, root));
+    reopened.shutdown().unwrap();
 }
 
 #[test]

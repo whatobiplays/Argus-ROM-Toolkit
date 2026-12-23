@@ -2063,11 +2063,15 @@ fn read_stale_operation_jobs(
         .prepare(
             "SELECT job_run_id, operation_type, state, cancellation_requested
              FROM job_run
-             WHERE operation_type IN (
-                 'library_scan', 'library_refresh', 'game_refresh',
-                 'library_resolution_refresh'
-             )
-               AND state IN ('queued', 'preparing', 'running')
+             WHERE (state IN ('queued', 'preparing', 'running')
+                    AND operation_type IN (
+                        'library_scan', 'library_refresh', 'game_refresh',
+                        'library_resolution_refresh'
+                    ))
+                OR (operation_type IN ('library_scan', 'library_refresh')
+                    AND job_run_id IN (
+                        SELECT job_run_id FROM scan_run WHERE status = 'running'
+                    ))
              ORDER BY created_at ASC, job_run_id ASC",
         )
         .map_err(map_persistence_operation_error)?;

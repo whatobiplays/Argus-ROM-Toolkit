@@ -136,12 +136,7 @@ fn make_active_operation(
         .expect("seed active job")
 }
 
-#[test]
-fn recovery_abandons_running_children_without_cancellation_and_preserves_completed_work() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    let executor =
-        SqliteDatabaseExecutor::open(directory.path().join("argus.sqlite3")).expect("database");
-    let (root, job, _running) = make_active_job(&executor, false);
+fn add_completed_child(executor: &SqliteDatabaseExecutor, job: JobRunId) -> ScanRunId {
     executor
         .execute(&context(), move |mut scope| {
             let source = scope.library_source().ensure_local_filesystem_source()?;
@@ -189,9 +184,18 @@ fn recovery_abandons_running_children_without_cancellation_and_preserves_complet
                     None,
                 ))?;
             scope.commit()?;
-            Ok::<_, argus_application::ApplicationPortError>(())
+            Ok::<_, argus_application::ApplicationPortError>(completed)
         })
-        .expect("seed completed child");
+        .expect("seed completed child")
+}
+
+#[test]
+fn recovery_abandons_running_children_without_cancellation_and_preserves_completed_work() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let executor =
+        SqliteDatabaseExecutor::open(directory.path().join("argus.sqlite3")).expect("database");
+    let (root, job, _running) = make_active_job(&executor, false);
+    add_completed_child(&executor, job);
 
     LibraryScanRecoveryHandler::new(SqliteJobsQueries::new(executor.clone()), executor.clone())
         .handle(&context())
@@ -280,6 +284,136 @@ fn startup_reconciles_stale_scan_all_before_ready_without_provider_work() {
     replacement
         .general_shutdown()
         .expect("replacement shutdown");
+}
+
+#[test]
+fn startup_repairs_only_running_children_of_a_terminal_scan_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("argus.sqlite3");
+    let executor = SqliteDatabaseExecutor::open(&path).unwrap();
+    let (root, job, running) = make_active_job(&executor, true);
+    let completed = add_completed_child(&executor, job);
+    executor
+        .execute(&context(), move |mut scope| {
+            scope
+                .job_runs()
+                .set_state(job, JobRunState::Cancelled, 1_004)?;
+            scope.commit()
+        })
+        .unwrap();
+    executor.shutdown().unwrap();
+
+    let restart = || {
+        let host = open_host(directory.path());
+        assert_eq!(
+            host.initialize().unwrap().lifecycle(),
+            RuntimeLifecycle::Ready
+        );
+        let detail = host.get_job(job).unwrap();
+        let summary = host
+            .get_library_root(root)
+            .unwrap()
+            .last_scan()
+            .unwrap()
+            .clone();
+        host.general_shutdown().unwrap();
+        (detail, summary)
+    };
+    let (detail, summary) = restart();
+    assert_eq!(detail.job().state(), JobRunState::Cancelled);
+    assert_eq!(detail.job().terminal_at_ms(), Some(1_004));
+    assert!(detail.job().cancellation_requested());
+    let OperationDetail::LibraryScan(operation) = detail.operation_detail() else {
+        panic!("expected library scan");
+    };
+    let child = |id| {
+        operation
+            .scan_runs()
+            .iter()
+            .find(|run| run.scan_run_id() == id)
+            .unwrap()
+    };
+    assert_eq!(child(completed).status(), ScanRunStatus::Complete);
+    assert_eq!(child(completed).completed_at_ms(), Some(1_003));
+    assert_eq!(child(running).status(), ScanRunStatus::Cancelled);
+    assert_eq!(summary.status(), LibraryRootLastScanStatus::Cancelled);
+    assert_eq!(restart(), (detail, summary));
+
+    let reopened = SqliteDatabaseExecutor::open(&path).unwrap();
+    assert!(
+        SqliteJobsQueries::new(reopened.clone())
+            .list_stale_operation_jobs(&context())
+            .unwrap()
+            .is_empty()
+    );
+    reopened.shutdown().unwrap();
+}
+
+#[test]
+fn failed_terminal_refresh_summary_rolls_back_child_and_prevents_ready() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("argus.sqlite3");
+    let executor = SqliteDatabaseExecutor::open(&path).unwrap();
+    let (root, job, scan) = make_active_operation(&executor, OPERATION_TYPE_LIBRARY_REFRESH, false);
+    executor
+        .execute(&context(), move |mut scope| {
+            // Shutdown can cancel a parent without a durable user request.
+            scope
+                .job_runs()
+                .set_state(job, JobRunState::Cancelled, 1_002)?;
+            scope.execute_batch_for_tests(
+                "CREATE TRIGGER reject_summary BEFORE UPDATE OF last_scan_status ON library_root
+                 BEGIN SELECT RAISE(ABORT, 'synthetic summary failure'); END;",
+            )?;
+            scope.commit()
+        })
+        .unwrap();
+    executor.shutdown().unwrap();
+    let host = open_host(directory.path());
+    assert_eq!(
+        host.initialize().unwrap().lifecycle(),
+        RuntimeLifecycle::StartupFailed
+    );
+    drop(host);
+
+    let reopened = SqliteDatabaseExecutor::open(&path).unwrap();
+    reopened
+        .execute(&context(), move |mut scope| {
+            let owner = scope
+                .scan_runs()
+                .find_active_ownership(root)?
+                .expect("child update must roll back");
+            assert_eq!(owner.scan_run_id(), scan);
+            scope.execute_batch_for_tests("DROP TRIGGER reject_summary")?;
+            scope.commit()
+        })
+        .unwrap();
+    reopened.shutdown().unwrap();
+
+    let replacement = open_host(directory.path());
+    assert_eq!(
+        replacement.initialize().unwrap().lifecycle(),
+        RuntimeLifecycle::Ready
+    );
+    let detail = replacement.get_job(job).unwrap();
+    assert_eq!(detail.job().state(), JobRunState::Cancelled);
+    assert_eq!(detail.job().terminal_at_ms(), Some(1_002));
+    assert!(!detail.job().cancellation_requested());
+    let OperationDetail::LibraryRefresh(operation) = detail.operation_detail() else {
+        panic!("expected library refresh");
+    };
+    assert_eq!(operation.scan_runs()[0].scan_run_id(), scan);
+    assert_eq!(operation.scan_runs()[0].status(), ScanRunStatus::Abandoned);
+    assert_eq!(
+        replacement
+            .get_library_root(root)
+            .unwrap()
+            .last_scan()
+            .unwrap()
+            .status(),
+        LibraryRootLastScanStatus::Abandoned
+    );
+    replacement.general_shutdown().unwrap();
 }
 
 #[test]

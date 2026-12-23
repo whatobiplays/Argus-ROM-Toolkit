@@ -3480,8 +3480,8 @@ pub trait StaleLibraryScanQueries {
     ) -> Result<Vec<StaleLibraryScanJob>, PersistenceError>;
 }
 
-/// One stale active operation and the durable child facts needed for startup
-/// reconciliation.
+/// A job that still needs startup recovery. A terminal parent can have
+/// running scans if execution stopped between the parent and child commits.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StaleOperationJob {
     operation_type: String,
@@ -3493,7 +3493,7 @@ pub struct StaleOperationJob {
 }
 
 impl StaleOperationJob {
-    /// Creates one stale active operation snapshot.
+    /// Captures the durable parent and child facts used during recovery.
     pub fn new(
         operation_type: impl Into<String>,
         job_run_id: JobRunId,
@@ -3522,7 +3522,7 @@ impl StaleOperationJob {
         self.job_run_id
     }
 
-    /// Returns the durable active parent state.
+    /// Returns the committed parent state.
     pub const fn state(&self) -> JobRunState {
         self.state
     }
@@ -3546,15 +3546,15 @@ impl StaleOperationJob {
 /// Persistence-only query port for startup reconciliation of supported
 /// background operations.
 pub trait StaleOperationQueries {
-    /// Lists active operations that require startup reconciliation without
-    /// resolving providers or performing user-visible work.
+    /// Lists supported active jobs and scan or refresh jobs with running
+    /// scans, without resolving providers or performing user-visible work.
     fn list_stale_operation_jobs(
         &self,
         context: &OperationContext,
     ) -> Result<Vec<StaleOperationJob>, PersistenceError>;
 }
 
-/// Persistence-only startup recovery for every supported active operation.
+/// Persistence-only startup recovery for supported jobs and their scans.
 pub struct StaleOperationRecoveryHandler<Q, U> {
     queries: Q,
     unit_of_work: U,
@@ -3616,9 +3616,13 @@ where
                 } else {
                     JobRunState::Abandoned
                 };
-                scope
-                    .job_runs()
-                    .set_state(job.job_run_id(), parent_state, now)?;
+                // Recovery may release a scan's root after its parent has
+                // finished. Keep the original outcome and completion time.
+                if job.state().is_active() {
+                    scope
+                        .job_runs()
+                        .set_state(job.job_run_id(), parent_state, now)?;
+                }
                 scope.commit()?;
                 Ok::<_, ApplicationPortError>(())
             })

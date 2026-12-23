@@ -2,21 +2,22 @@
 
 //! Deterministic Slice 002 background-manager regression tests.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use argus_application::{
-    ApplicationError, BackgroundOperationHandler, BackgroundOperationStopReason,
-    JobProgressReporter, JobRunId, JobRunRepository, JobRunState, JobsQueries, NewJobRun,
-    OperationCompletion, OperationContext, OperationHandle, OperationName, SubsystemName, TraceId,
-    UnitOfWork, UnitOfWorkFactory,
+    ApplicationError, ApplicationEvent, ApplicationPortError, BackgroundOperationHandler,
+    BackgroundOperationStopReason, CancelJobResult, EventRecorder, EventRecordingError,
+    JobProgressReporter, JobRunId, JobRunRepository, JobRunState, JobsQueries, JobsService,
+    NewJobRun, OperationCompletion, OperationContext, OperationHandle, OperationName,
+    SubsystemName, TraceId, UnitOfWork, UnitOfWorkFactory,
 };
 use argus_infrastructure::sqlite::{SqliteDatabaseExecutor, SqliteJobsQueries};
-use argus_runtime::EventBus;
 use argus_runtime::background::{BackgroundManagerConfig, BackgroundOperationManager};
 use argus_runtime::operations::ResourceClass;
+use argus_runtime::{EventBus, KernelUnitOfWorkFactory};
 
 fn context() -> OperationContext {
     OperationContext::new(
@@ -149,6 +150,7 @@ impl BackgroundOperationHandler for BlockingHandler {
 struct CountingHandler {
     invoked: Arc<AtomicUsize>,
     cleanup: Arc<AtomicUsize>,
+    reason: Mutex<Option<BackgroundOperationStopReason>>,
 }
 
 impl CountingHandler {
@@ -159,6 +161,7 @@ impl CountingHandler {
             Self {
                 invoked: Arc::clone(&invoked),
                 cleanup: Arc::clone(&cleanup),
+                reason: Mutex::new(None),
             },
             invoked,
             cleanup,
@@ -180,8 +183,9 @@ impl BackgroundOperationHandler for CountingHandler {
     fn stopped_before_execution(
         &self,
         _context: &OperationContext,
-        _reason: BackgroundOperationStopReason,
+        reason: BackgroundOperationStopReason,
     ) -> Result<(), ApplicationError> {
+        *self.reason.lock().unwrap() = Some(reason);
         self.cleanup.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -219,7 +223,8 @@ fn queued_cancellation_never_executes_the_handler() {
     manager.notify_cancellation(b_id);
     assert!(
         wait_until(
-            || job_state(&executor, b_id) == JobRunState::Cancelled,
+            || manager.active_len_for_tests() == 1
+                && job_state(&executor, b_id) == JobRunState::Cancelled,
             Duration::from_secs(5)
         ),
         "B must reach terminal Cancelled"
@@ -297,7 +302,8 @@ fn shutdown_before_execution_never_executes_the_handler() {
     let _ = manager.shutdown();
     assert!(
         wait_until(
-            || job_state(&executor, b_id) == JobRunState::Cancelled,
+            || manager.active_len_for_tests() == 1
+                && job_state(&executor, b_id) == JobRunState::Cancelled,
             Duration::from_secs(5)
         ),
         "B reaches Cancelled without executing"
@@ -498,7 +504,7 @@ fn queued_execution_host_timeout_fails_without_executing_the_handler() {
 
     manager.notify_execution_host_stop(b_id, BackgroundOperationStopReason::ExecutionHostTimeout);
     assert!(wait_until(
-        || job_state(&executor, b_id) == JobRunState::Failed,
+        || manager.active_len_for_tests() == 1 && job_state(&executor, b_id) == JobRunState::Failed,
         Duration::from_secs(5)
     ));
     assert_eq!(b_invoked.load(Ordering::SeqCst), 0);
@@ -558,11 +564,72 @@ fn queued_execution_host_loss_fails_without_executing_the_handler() {
     executor.shutdown().expect("shutdown");
 }
 
-#[test]
-fn accepted_cancellation_wins_when_host_stop_already_exists() {
+/// Arm only after A has entered its handler. B's next manager transaction
+/// then follows its stop decision, before the executor takes a write lock.
+#[derive(Clone)]
+struct PausedWorker {
+    factory: KernelUnitOfWorkFactory,
+    pause: Arc<Mutex<Option<Receiver<()>>>>,
+    reached: Sender<()>,
+}
+
+impl UnitOfWorkFactory for PausedWorker {
+    type Scope<'a> = <KernelUnitOfWorkFactory as UnitOfWorkFactory>::Scope<'a>;
+
+    fn execute<T, F>(
+        &self,
+        context: &OperationContext,
+        operation: F,
+    ) -> Result<T, ApplicationPortError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(Self::Scope<'a>) -> Result<T, ApplicationPortError> + Send + 'static,
+    {
+        let pause = self.pause.lock().unwrap().take();
+        if let Some(resume) = pause {
+            self.reached.send(()).unwrap();
+            resume
+                .recv_timeout(Duration::from_secs(5))
+                .expect("resume B");
+        }
+        self.factory.execute(context, operation)
+    }
+}
+
+#[derive(Clone)]
+struct IgnoreEvents;
+
+impl EventRecorder for IgnoreEvents {
+    fn record(&self, _: ApplicationEvent) -> Result<(), EventRecordingError> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CancelAt {
+    BeforeHostSignal,
+    AfterHostSample,
+    AfterTerminalCommit,
+}
+
+fn check_queued_stop(host: BackgroundOperationStopReason, cancel_at: CancelAt) {
     let directory = tempfile::tempdir().expect("tempdir");
     let executor = open_executor(directory.path());
-    let manager = manager(&executor);
+    let factory = KernelUnitOfWorkFactory::new(executor.clone());
+    let queries = SqliteJobsQueries::new(executor.clone());
+    let jobs = JobsService::new(queries.clone(), factory.clone());
+    let (reached, sampled) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let pause = Arc::new(Mutex::new(None));
+    let manager = BackgroundOperationManager::new(
+        PausedWorker {
+            factory,
+            pause: pause.clone(),
+            reached,
+        },
+        Arc::new(EventBus::new(vec![], vec![], vec![], vec![])),
+        BackgroundManagerConfig::default(),
+    );
     let a_id = insert_job(&executor);
     let (a_handler, a_started, a_release) = BlockingHandler::new(JobRunState::Completed);
     manager
@@ -572,22 +639,63 @@ fn accepted_cancellation_wins_when_host_stop_already_exists() {
         .recv_timeout(Duration::from_secs(5))
         .expect("A holds resources");
 
+    *pause.lock().unwrap() = Some(paused);
     let b_id = insert_job(&executor);
     let (b_handler, b_invoked, b_cleanup) = CountingHandler::new();
+    let b_handler = Arc::new(b_handler);
     manager
-        .register(&handle(b_id), Arc::new(b_handler), RESOURCES)
+        .register(&handle(b_id), b_handler.clone(), RESOURCES)
         .expect("register B");
+    assert_eq!(job_state(&executor, b_id), JobRunState::Queued);
+    let cancel = || {
+        jobs.cancel_job(b_id, context(), IgnoreEvents)
+            .expect("cancel B")
+    };
+    if cancel_at == CancelAt::BeforeHostSignal {
+        assert_eq!(cancel(), CancelJobResult::CancellationRequested);
+    }
+    manager.notify_execution_host_stop(b_id, host);
+    sampled
+        .recv_timeout(Duration::from_secs(5))
+        .expect("B selected host stop");
+    let stage = manager.execution_stage_for_tests(b_id);
+    assert!(
+        stage.contains("StoppedBeforeExecution")
+            && stage.contains(&format!("stopReason=Some({host:?})")),
+        "{stage}"
+    );
+    if cancel_at == CancelAt::AfterHostSample {
+        assert_eq!(cancel(), CancelJobResult::CancellationRequested);
+    }
+    // Withhold the token notification until the worker has committed and
+    // finished cleanup. Only the durable flag can influence its decision.
+    resume.send(()).unwrap();
     assert!(wait_until(
-        || job_state(&executor, b_id) == JobRunState::Queued,
+        || manager.active_len_for_tests() == 1,
         Duration::from_secs(5)
     ));
-
-    manager.notify_execution_host_stop(b_id, BackgroundOperationStopReason::ExecutionHostLost);
-    manager.notify_cancellation(b_id);
-    assert!(wait_until(
-        || job_state(&executor, b_id) == JobRunState::Cancelled,
-        Duration::from_secs(5)
-    ));
+    let accepted = cancel_at != CancelAt::AfterTerminalCommit;
+    if accepted {
+        manager.notify_cancellation(b_id);
+    } else {
+        assert_eq!(cancel(), CancelJobResult::NoLongerCancellable);
+    }
+    let detail = queries.get_job(&context(), b_id).unwrap().unwrap();
+    let expected = if accepted {
+        JobRunState::Cancelled
+    } else {
+        JobRunState::Failed
+    };
+    let reason = if accepted {
+        BackgroundOperationStopReason::CancellationRequested
+    } else {
+        host
+    };
+    assert_eq!(detail.job().cancellation_requested(), accepted);
+    assert_eq!(detail.job().started_at_ms(), None);
+    assert!(detail.job().terminal_at_ms().is_some());
+    assert_eq!(detail.job().state(), expected, "{host:?} {cancel_at:?}");
+    assert_eq!(*b_handler.reason.lock().unwrap(), Some(reason));
     assert_eq!(b_invoked.load(Ordering::SeqCst), 0);
     assert_eq!(b_cleanup.load(Ordering::SeqCst), 1);
 
@@ -596,8 +704,41 @@ fn accepted_cancellation_wins_when_host_stop_already_exists() {
         || job_state(&executor, a_id) == JobRunState::Completed,
         Duration::from_secs(5)
     ));
-    manager.shutdown();
+    let c_id = insert_job(&executor);
+    let (c_handler, c_invoked, _) = CountingHandler::new();
+    manager
+        .register(&handle(c_id), Arc::new(c_handler), RESOURCES)
+        .expect("register C");
+    assert!(wait_until(
+        || manager.active_len_for_tests() == 0,
+        Duration::from_secs(5)
+    ));
+    assert_eq!(job_state(&executor, c_id), JobRunState::Completed);
+    assert_eq!(c_invoked.load(Ordering::SeqCst), 1);
+    assert_eq!(manager.pending_len_for_tests(), 0);
+    assert!(manager.shutdown());
     executor.shutdown().expect("shutdown");
+}
+
+#[test]
+fn accepted_cancellation_wins_when_host_stop_already_exists() {
+    for host in [
+        BackgroundOperationStopReason::ExecutionHostLost,
+        BackgroundOperationStopReason::ExecutionHostTimeout,
+    ] {
+        check_queued_stop(host, CancelAt::AfterHostSample);
+        check_queued_stop(host, CancelAt::BeforeHostSignal);
+    }
+}
+
+#[test]
+fn committed_host_failure_rejects_late_cancellation() {
+    for host in [
+        BackgroundOperationStopReason::ExecutionHostLost,
+        BackgroundOperationStopReason::ExecutionHostTimeout,
+    ] {
+        check_queued_stop(host, CancelAt::AfterTerminalCommit);
+    }
 }
 
 #[test]

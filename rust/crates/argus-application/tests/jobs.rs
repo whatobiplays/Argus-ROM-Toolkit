@@ -125,6 +125,7 @@ struct FakeStore {
     deleted_roots: Vec<LibraryRootId>,
     deleted_entries: Vec<LibraryRootId>,
     scan_failure_reasons: Vec<Option<String>>,
+    scan_statuses: Vec<ScanRunStatus>,
     finalized_scopes: usize,
     last_scan: Option<LibraryRootLastScanSummary>,
     availability: Option<LibraryRootAvailability>,
@@ -287,15 +288,13 @@ impl ScanRunRepository for FakeScanRunRepository<'_> {
     fn set_status(
         &mut self,
         _scan_run_id: ScanRunId,
-        _status: ScanRunStatus,
+        status: ScanRunStatus,
         _completed_at_ms: Option<i64>,
         failure_reason: Option<String>,
     ) -> Result<bool, PersistenceError> {
-        self.store
-            .lock()
-            .unwrap()
-            .scan_failure_reasons
-            .push(failure_reason);
+        let mut store = self.store.lock().unwrap();
+        store.scan_statuses.push(status);
+        store.scan_failure_reasons.push(failure_reason);
         Ok(true)
     }
 
@@ -975,6 +974,53 @@ fn cancelled_scan_retains_committed_observations_and_terminates_cancelled() {
             .iter()
             .any(|event| matches!(event, ApplicationEvent::LibraryRootChanged(_)))
     );
+}
+
+#[test]
+fn queued_scan_cleanup_records_the_resolved_stop_for_child_and_root() {
+    use BackgroundOperationStopReason::*;
+    for (reason, child, root, failure) in [
+        (
+            CancellationRequested,
+            ScanRunStatus::Cancelled,
+            LibraryRootLastScanStatus::Cancelled,
+            None,
+        ),
+        (
+            ExecutionHostLost,
+            ScanRunStatus::Failed,
+            LibraryRootLastScanStatus::Failed,
+            Some("execution_host_lost"),
+        ),
+        (
+            ExecutionHostTimeout,
+            ScanRunStatus::Failed,
+            LibraryRootLastScanStatus::Failed,
+            Some("execution_host_timeout"),
+        ),
+    ] {
+        let store = Arc::new(Mutex::new(FakeStore::default()));
+        let handler = LibraryScanOperationHandler::new(
+            plan(),
+            FakeAccess::complete(Vec::new(), Vec::new()),
+            FakeFactory {
+                store: store.clone(),
+            },
+            Sink {
+                events: Arc::default(),
+            },
+            10,
+        );
+        handler
+            .stopped_before_execution(&context(), reason)
+            .unwrap();
+        let store = store.lock().unwrap();
+        assert_eq!(store.scan_statuses, [child]);
+        assert_eq!(store.scan_failure_reasons, [failure.map(str::to_owned)]);
+        assert_eq!(store.last_scan.as_ref().unwrap().status(), root);
+        assert_eq!(store.entries, 0);
+        assert_eq!(store.finalized_scopes, 0);
+    }
 }
 
 #[test]

@@ -131,6 +131,19 @@ impl BackgroundStopToken {
     }
 }
 
+#[test]
+fn cancellation_has_priority_when_both_stop_signals_are_visible() {
+    use BackgroundOperationStopReason::{
+        CancellationRequested, ExecutionHostLost, ExecutionHostTimeout,
+    };
+    for host in [ExecutionHostLost, ExecutionHostTimeout] {
+        let token = BackgroundStopToken::new();
+        token.request(host);
+        token.request(CancellationRequested);
+        assert_eq!(token.reason(), Some(CancellationRequested));
+    }
+}
+
 struct ManagerState {
     pending: VecDeque<JobRunId>,
     active: HashMap<JobRunId, RunningRun>,
@@ -432,18 +445,21 @@ where
             run.stage = BackgroundRunStageForTests::StoppedBeforeExecution;
         }
         let now = crate::now_millis();
-        let state = match reason {
-            BackgroundOperationStopReason::CancellationRequested => JobRunState::Cancelled,
-            BackgroundOperationStopReason::ExecutionHostTimeout
-            | BackgroundOperationStopReason::ExecutionHostLost => JobRunState::Failed,
-        };
-        let _ = self.persist_terminal(job_run_id, state, None, None, now);
-        // Operation-owned child state (for example ScanRun) is reconciled
-        // through the generic cleanup seam without executing business logic.
-        let _ = handler.stopped_before_execution(context, reason);
-        self.publish(ApplicationEvent::JobStateChanged(
-            argus_application::JobStateChanged { job_run_id },
-        ));
+        let committed = self.unit_of_work.execute(context, move |mut scope| {
+            let resolved = scope
+                .job_runs()
+                .finish_queued_before_execution(job_run_id, reason, now)?;
+            scope.commit()?;
+            Ok(resolved)
+        });
+        // Only the worker that committed the transition owns child cleanup.
+        // The handler opens its own transaction and needs the committed reason.
+        if let Ok(Some(resolved)) = committed {
+            let _ = handler.stopped_before_execution(context, resolved);
+            self.publish(ApplicationEvent::JobStateChanged(
+                argus_application::JobStateChanged { job_run_id },
+            ));
+        }
         self.release_and_remove(job_run_id);
     }
 

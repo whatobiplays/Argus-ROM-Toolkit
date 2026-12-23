@@ -1996,6 +1996,19 @@ pub trait JobRunRepository {
         job_run_id: JobRunId,
     ) -> Result<Option<bool>, PersistenceError>;
 
+    /// Finishes a queued run without starting its handler. Durable cancellation
+    /// takes precedence over a host stop in the same write that ends the run.
+    /// Use the returned reason for child cleanup only after commit. A missing
+    /// run or one that has left the queue returns `None` without a write.
+    fn finish_queued_before_execution(
+        &mut self,
+        _job_run_id: JobRunId,
+        _reason: BackgroundOperationStopReason,
+        _timestamp_ms: i64,
+    ) -> Result<Option<BackgroundOperationStopReason>, PersistenceError> {
+        Err(PersistenceError::Unavailable)
+    }
+
     /// Persists one generic lifecycle transition.
     fn set_state(
         &mut self,

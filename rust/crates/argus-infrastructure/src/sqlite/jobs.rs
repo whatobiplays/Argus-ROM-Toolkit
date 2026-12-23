@@ -1,6 +1,7 @@
 //! Typed SQLite adapters for Slice 002 job, scan, admission-target, and
 //! source-entry state.
 
+use argus_application::BackgroundOperationStopReason;
 use argus_application::{
     ActiveScanOwnership, ApplicationError, ApplicationPortError, ArchitectureClass,
     DiagnosticStage, ErrorCode, FailureRole, GameId, JobControlAvailability, JobDetail,
@@ -297,6 +298,44 @@ impl JobRunRepository for SqliteJobRunRepository<'_, '_> {
             )
             .map_err(map_persistence_operation_error)?;
         Ok(Some(changed == 1))
+    }
+
+    fn finish_queued_before_execution(
+        &mut self,
+        job_run_id: JobRunId,
+        reason: BackgroundOperationStopReason,
+        timestamp_ms: i64,
+    ) -> Result<Option<BackgroundOperationStopReason>, PersistenceError> {
+        use BackgroundOperationStopReason::CancellationRequested;
+
+        // A cancellation may have committed before its notification reached
+        // the manager. Shutdown can also request a stop without setting the flag.
+        self.work
+            .transaction_mut()?
+            .query_row(
+                "UPDATE job_run
+                 SET state = CASE WHEN cancellation_requested = 1 OR ?1
+                                  THEN 'cancelled' ELSE 'failed' END,
+                     completed_at = ?2,
+                     terminal_error_code = NULL,
+                     terminal_safe_context = NULL
+                 WHERE job_run_id = ?3 AND state = 'queued'
+                 RETURNING state = 'cancelled'",
+                rusqlite::params![
+                    reason == CancellationRequested,
+                    timestamp_ms,
+                    job_run_id.to_string()
+                ],
+                |row| {
+                    Ok(if row.get::<_, bool>(0)? {
+                        CancellationRequested
+                    } else {
+                        reason
+                    })
+                },
+            )
+            .optional()
+            .map_err(map_persistence_operation_error)
     }
 
     fn set_state(

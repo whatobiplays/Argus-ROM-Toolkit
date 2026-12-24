@@ -1118,13 +1118,15 @@ void main() {
     );
     await releaseStarted.future;
 
+    final admissionStateUpdated = Completer<void>();
     final admission = coordinator.admit(() async {
       jobs.activeJobs = [
         jobs_fakes.jobItem(id: activeJobId.value),
         jobs_fakes.jobItem(id: admittedJobId.value),
       ];
+      admissionStateUpdated.complete();
     });
-    await pumpCoordinator();
+    await admissionStateUpdated.future;
     finishRelease.complete();
     await followUpReadStarted.future;
     await admission;
@@ -1132,6 +1134,7 @@ void main() {
     expect(host.leases, hasLength(2));
     expect(reported, isEmpty);
     await coordinator.dispose();
+    expect(host.leases, isEmpty);
   });
 
   test(

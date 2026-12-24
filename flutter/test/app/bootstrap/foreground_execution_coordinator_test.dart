@@ -447,6 +447,88 @@ void main() {
   );
 
   test(
+    'later admissions return while a coalesced reconciliation is pending',
+    () async {
+      final host = FakeForegroundHost();
+      final events = FakeEventsApi();
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+      );
+      final coordinator = makeCoordinator(
+        host,
+        sources_fakes.FakeSourcesApi(),
+        jobs,
+        events: events,
+      );
+      final firstReadStarted = Completer<void>();
+      final finishFirstRead = Completer<void>();
+      final followUpReadStarted = Completer<void>();
+      final finishFollowUpRead = Completer<void>();
+      final nextReadStarted = Completer<void>();
+      var readNumber = 0;
+      jobs.listGate = () async {
+        readNumber++;
+        if (readNumber == 1) {
+          firstReadStarted.complete();
+          await finishFirstRead.future;
+        } else if (readNumber == 2) {
+          followUpReadStarted.complete();
+          await finishFollowUpRead.future;
+        } else if (readNumber == 3) {
+          nextReadStarted.complete();
+        }
+      };
+
+      final firstAdmission = coordinator.admit<String>(
+        () async => 'first accepted',
+      );
+      await firstReadStarted.future;
+      events.emit(
+        RuntimeEvent(
+          runtimeInstanceId: RuntimeInstanceId(
+            '11111111111111111111111111111111',
+          ),
+          sequence: BigInt.one,
+          occurredAtMs: BigInt.one,
+          payload: const RuntimeEventPayload.jobStateChanged(
+            jobRunId: activeJobId,
+          ),
+        ),
+      );
+      await pumpCoordinator();
+      finishFirstRead.complete();
+      await followUpReadStarted.future;
+
+      expect(await firstAdmission, 'first accepted');
+      final secondAdmission = coordinator.admit<String>(() async {
+        jobs.activeJobs = [
+          jobs_fakes.jobItem(id: activeJobId.value),
+          jobs_fakes.jobItem(id: secondActiveJobId.value),
+        ];
+        return 'second accepted';
+      });
+      expect(await secondAdmission, 'second accepted');
+      final thirdAdmission = coordinator.admit<String>(() async {
+        jobs.activeJobs = [
+          jobs_fakes.jobItem(id: activeJobId.value),
+          jobs_fakes.jobItem(id: secondActiveJobId.value),
+          jobs_fakes.jobItem(id: admittedJobId.value),
+        ];
+        return 'third accepted';
+      });
+      expect(await thirdAdmission, 'third accepted');
+      expect(jobs.activeCalls, 2);
+      expect(host.leases, hasLength(3));
+      finishFollowUpRead.complete();
+      await nextReadStarted.future;
+      await pumpCoordinator();
+      expect(jobs.activeCalls, 3);
+      expect(host.leases, hasLength(3));
+      await coordinator.dispose();
+    },
+  );
+
+  test(
     'Flutter cancellation performs a bounded authoritative follow-up',
     () async {
       final host = FakeForegroundHost();
@@ -614,6 +696,35 @@ void main() {
     },
   );
 
+  test('pending lease acquisition is released after disposal', () async {
+    final host = FakeForegroundHost();
+    final coordinator = makeCoordinator(
+      host,
+      sources_fakes.FakeSourcesApi(),
+      jobs_fakes.FakeJobsApi(),
+    );
+    final acquireStarted = Completer<void>();
+    final finishAcquire = Completer<void>();
+    host.onAcquireLease = () async {
+      acquireStarted.complete();
+      await finishAcquire.future;
+    };
+    var operationCalls = 0;
+
+    final admission = coordinator.admit(() async {
+      operationCalls++;
+    });
+    await acquireStarted.future;
+    await coordinator.dispose();
+    finishAcquire.complete();
+    await expectLater(admission, throwsA(isA<StateError>()));
+
+    expect(host.acquireCalls, 1);
+    expect(host.releaseCalls, 1);
+    expect(host.leases, isEmpty);
+    expect(operationCalls, 0);
+  });
+
   test('accepted cancellation survives exhausted Jobs read retries', () async {
     final host = FakeForegroundHost();
     final jobs = jobs_fakes.FakeJobsApi(
@@ -638,8 +749,78 @@ void main() {
     await coordinator.dispose();
   });
 
+  test('failed handoff gets one bounded recovery pass', () async {
+    final host = FakeForegroundHost();
+    final events = FakeEventsApi();
+    final jobs = jobs_fakes.FakeJobsApi(
+      activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+    );
+    final coordinator = makeCoordinator(
+      host,
+      sources_fakes.FakeSourcesApi(),
+      jobs,
+      events: events,
+    );
+    await coordinator.admit(() async {});
+    jobs.activeJobResponses.addAll([
+      [jobs_fakes.jobItem(id: activeJobId.value)],
+      [],
+    ]);
+    final firstReadStarted = Completer<void>();
+    final finishFirstRead = Completer<void>();
+    final handoffReadStarted = Completer<void>();
+    final handoffRetryStarted = Completer<void>();
+    final recoveryReadStarted = Completer<void>();
+    var readNumber = 0;
+    jobs.listGate = () async {
+      readNumber++;
+      switch (readNumber) {
+        case 1:
+          firstReadStarted.complete();
+          await finishFirstRead.future;
+          break;
+        case 2:
+        case 3:
+          if (readNumber == 2) handoffReadStarted.complete();
+          if (readNumber == 3) handoffRetryStarted.complete();
+          throw StateError('synthetic handoff read failure');
+        case 4:
+          recoveryReadStarted.complete();
+      }
+    };
+    void emitStateChange(BigInt sequence) {
+      events.emit(
+        RuntimeEvent(
+          runtimeInstanceId: RuntimeInstanceId(
+            '11111111111111111111111111111111',
+          ),
+          sequence: sequence,
+          occurredAtMs: sequence,
+          payload: const RuntimeEventPayload.jobStateChanged(
+            jobRunId: activeJobId,
+          ),
+        ),
+      );
+    }
+
+    emitStateChange(BigInt.one);
+    await firstReadStarted.future;
+    emitStateChange(BigInt.two);
+    await pumpCoordinator();
+    jobs.activeJobs = [];
+    finishFirstRead.complete();
+    await handoffReadStarted.future;
+    await handoffRetryStarted.future;
+    await recoveryReadStarted.future;
+    await pumpCoordinator();
+
+    expect(jobs.activeCalls, 5);
+    expect(host.leases, isEmpty);
+    await coordinator.dispose();
+  });
+
   test(
-    'failed trailing read gets one bounded reconciliation handoff',
+    'failed recovery pass does not retry again without new demand',
     () async {
       final host = FakeForegroundHost();
       final events = FakeEventsApi();
@@ -656,12 +837,13 @@ void main() {
       jobs.activeJobResponses.addAll([
         [jobs_fakes.jobItem(id: activeJobId.value)],
         [],
-        [],
       ]);
       final firstReadStarted = Completer<void>();
       final finishFirstRead = Completer<void>();
       final handoffReadStarted = Completer<void>();
       final handoffRetryStarted = Completer<void>();
+      final recoveryReadStarted = Completer<void>();
+      final recoveryRetryStarted = Completer<void>();
       var readNumber = 0;
       jobs.listGate = () async {
         readNumber++;
@@ -672,13 +854,14 @@ void main() {
             break;
           case 2:
           case 3:
-            throw StateError('synthetic trailing read failure');
-          case 4:
-            handoffReadStarted.complete();
+            if (readNumber == 2) handoffReadStarted.complete();
+            if (readNumber == 3) handoffRetryStarted.complete();
             throw StateError('synthetic handoff read failure');
+          case 4:
           case 5:
-            handoffRetryStarted.complete();
-            throw StateError('synthetic handoff retry failure');
+            if (readNumber == 4) recoveryReadStarted.complete();
+            if (readNumber == 5) recoveryRetryStarted.complete();
+            throw StateError('synthetic recovery read failure');
         }
       };
       void emitStateChange(BigInt sequence) {
@@ -704,6 +887,8 @@ void main() {
       finishFirstRead.complete();
       await handoffReadStarted.future;
       await handoffRetryStarted.future;
+      await recoveryReadStarted.future;
+      await recoveryRetryStarted.future;
       await pumpCoordinator();
 
       expect(jobs.activeCalls, 6);
@@ -995,8 +1180,10 @@ final class FakeForegroundHost implements ForegroundExecutionHostApi {
   final leases = <ForegroundExecutionLease>[];
   final projections = <ForegroundExecutionProjection>[];
   Object? acquireFailure;
+  Future<void> Function()? onAcquireLease;
   Future<void> Function(ForegroundExecutionLease lease)? onReleaseLease;
   int acquireCalls = 0;
+  int releaseCalls = 0;
   int _nextLease = 1;
 
   @override
@@ -1007,6 +1194,7 @@ final class FakeForegroundHost implements ForegroundExecutionHostApi {
     acquireCalls++;
     final failure = acquireFailure;
     if (failure != null) throw failure;
+    await onAcquireLease?.call();
     final lease = ForegroundExecutionLease('lease-${_nextLease++}');
     leases.add(lease);
     return lease;
@@ -1014,6 +1202,7 @@ final class FakeForegroundHost implements ForegroundExecutionHostApi {
 
   @override
   Future<void> releaseLease(ForegroundExecutionLease lease) async {
+    releaseCalls++;
     await onReleaseLease?.call(lease);
     leases.remove(lease);
   }

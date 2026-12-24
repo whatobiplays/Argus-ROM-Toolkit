@@ -81,7 +81,12 @@ final class ForegroundExecutionCoordinator {
   int _admissionsInFlight = 0;
   int _admissionGeneration = 0;
   Future<void>? _reconciliation;
+  // A trigger during a read requests another authoritative job list afterward.
   bool _reconciliationPending = false;
+  // If a queued read fails, allow one final pass to check durable state.
+  bool _reconciliationPendingFailureFallback = false;
+  // Admissions do not wait for a queued background read to finish.
+  bool _reconciliationIsBackgroundHandoff = false;
   StreamSubscription<ForegroundExecutionHostEvent>? _hostEventsSubscription;
   StreamSubscription<RuntimeEvent>? _runtimeEventsSubscription;
   bool _disposed = false;
@@ -115,11 +120,19 @@ final class ForegroundExecutionCoordinator {
     _admissionTail = turn.future;
     await previous;
     try {
+      if (_disposed) {
+        throw StateError('Foreground coordinator disposed before admission.');
+      }
       final host = _host;
       if (host == null) return operation();
 
       // The native acknowledgement is awaited before the durable call begins.
       final lease = await host.acquireLibraryScanLease();
+      if (_disposed) {
+        // dispose() could not release a lease that had not entered _leases.
+        await host.releaseLease(lease);
+        throw StateError('Foreground coordinator disposed during admission.');
+      }
       _leases.add(lease);
       _admissionsInFlight++;
       _admissionGeneration++;
@@ -129,7 +142,7 @@ final class ForegroundExecutionCoordinator {
         // A successful result is returned unchanged even if a secondary
         // notification projection update fails.
         try {
-          await _reconcileSerialized();
+          await _reconcileSerialized(waitForBackgroundHandoff: false);
         } catch (_) {
           // The next runtime event or direct admission retries authority reads.
         }
@@ -137,7 +150,7 @@ final class ForegroundExecutionCoordinator {
       } catch (error, stackTrace) {
         _admissionsInFlight--;
         try {
-          await _reconcileSerialized();
+          await _reconcileSerialized(waitForBackgroundHandoff: false);
         } catch (_) {
           // Preserve the original typed product failure exactly.
         }
@@ -219,45 +232,64 @@ final class ForegroundExecutionCoordinator {
     }
   }
 
-  Future<void> _reconcileSerialized() async {
+  /// Coalesces active-job reads and schedules follow-up reads after each pass.
+  ///
+  /// Admissions can continue while a background follow-up runs. A failed
+  /// follow-up gets one recovery pass; another trigger is needed if it fails.
+  Future<void> _reconcileSerialized({
+    bool waitForBackgroundHandoff = true,
+    bool isBackgroundHandoff = false,
+    bool retryOnceAfterFailure = false,
+  }) async {
     if (_host == null || _disposed) return;
     final existing = _reconciliation;
     if (existing != null) {
       _reconciliationPending = true;
+      _reconciliationPendingFailureFallback = true;
+      if (_reconciliationIsBackgroundHandoff && !waitForBackgroundHandoff) {
+        return;
+      }
       return existing;
     }
-    final operation = _reconcileWithPendingDemand();
+    final pendingFailureFallback = _reconciliationPendingFailureFallback;
+    _reconciliationPending = false;
+    _reconciliationPendingFailureFallback = false;
+    final allowFailureFallback =
+        retryOnceAfterFailure || pendingFailureFallback;
+    _reconciliationIsBackgroundHandoff = isBackgroundHandoff;
+    final operation = _reconcileWithOneQueryRetry();
     _reconciliation = operation;
     try {
       await operation;
+    } catch (error, stackTrace) {
+      if (allowFailureFallback && !_disposed && _leases.isNotEmpty) {
+        _reconciliationPending = true;
+      }
+      Error.throwWithStackTrace(error, stackTrace);
     } finally {
       if (identical(_reconciliation, operation)) {
         _reconciliation = null;
+        _reconciliationIsBackgroundHandoff = false;
         final handoffPendingDemand =
             _reconciliationPending &&
             !_disposed &&
             _leases.isNotEmpty &&
             _admissionsInFlight == 0;
+        final retryHandoffAfterFailure = _reconciliationPendingFailureFallback;
         if (handoffPendingDemand || _disposed || _leases.isEmpty) {
           _reconciliationPending = false;
+          _reconciliationPendingFailureFallback = false;
         }
         if (handoffPendingDemand) {
-          unawaited(_reconcileSerialized().catchError((_) {}));
+          unawaited(
+            _reconcileSerialized(
+              waitForBackgroundHandoff: false,
+              isBackgroundHandoff: true,
+              retryOnceAfterFailure: retryHandoffAfterFailure,
+            ).catchError((_) {}),
+          );
         }
       }
-    }
-  }
-
-  Future<void> _reconcileWithPendingDemand() async {
-    await _reconcileWithOneQueryRetry();
-    if (!_reconciliationPending || _leases.isEmpty || _disposed) return;
-    _reconciliationPending = false;
-    try {
-      await _reconcileWithOneQueryRetry();
-    } catch (_) {
-      // Preserve one handoff attempt without retrying in a loop.
-      _reconciliationPending = true;
-      rethrow;
     }
   }
 

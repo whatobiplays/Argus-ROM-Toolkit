@@ -221,6 +221,7 @@ final class ForegroundExecutionCoordinator {
   }
 
   Future<void> _reportHostStop(ExecutionHostStopReason reason) async {
+    final leasesAtHostStop = List<ForegroundExecutionLease>.of(_leases);
     try {
       final active = await _readActiveWithOneQueryRetry();
       final ids = [for (final item in active) item.jobRunId];
@@ -228,7 +229,7 @@ final class ForegroundExecutionCoordinator {
         await _reportExecutionHostStopForIds(ids, reason);
       }
     } finally {
-      await _invalidateLeasesAfterHostStop();
+      await _invalidateLeasesAfterHostStop(leasesAtHostStop);
     }
   }
 
@@ -330,12 +331,13 @@ final class ForegroundExecutionCoordinator {
     final host = _host;
     if (host == null) return;
     if (active.length > _leases.length) {
+      final leasesAtHostStop = List<ForegroundExecutionLease>.of(_leases);
       try {
         await _reportExecutionHostStopForIds([
           for (final item in active) item.jobRunId,
         ], ExecutionHostStopReason.hostLost);
       } finally {
-        await _invalidateLeasesAfterHostStop();
+        await _invalidateLeasesAfterHostStop(leasesAtHostStop);
       }
       return;
     }
@@ -443,11 +445,21 @@ final class ForegroundExecutionCoordinator {
     }
   }
 
-  Future<void> _invalidateLeasesAfterHostStop() async {
+  /// Releases the lease snapshot tied to a host-stop report.
+  ///
+  /// Admissions that finish while the report is pending keep their leases.
+  Future<void> _invalidateLeasesAfterHostStop(
+    List<ForegroundExecutionLease> leasesAtHostStop,
+  ) async {
     final host = _host;
     if (host == null) return;
-    final leases = List<ForegroundExecutionLease>.of(_leases);
-    _leases.clear();
+    final leases = <ForegroundExecutionLease>[];
+    for (final lease in leasesAtHostStop) {
+      final index = _leases.indexWhere((current) => identical(current, lease));
+      if (index < 0) continue;
+      _leases.removeAt(index);
+      leases.add(lease);
+    }
     for (final lease in leases) {
       try {
         await host.releaseLease(lease);
@@ -456,12 +468,14 @@ final class ForegroundExecutionCoordinator {
         // releases are best-effort and never become durable Jobs state.
       }
     }
-    try {
-      await host.updateProjection(
-        const ForegroundExecutionProjection(activeJobCount: 0),
-      );
-    } catch (_) {
-      // Projection cleanup is secondary to the host-stop control report.
+    if (_leases.isEmpty) {
+      try {
+        await host.updateProjection(
+          const ForegroundExecutionProjection(activeJobCount: 0),
+        );
+      } catch (_) {
+        // Projection cleanup is secondary to the host-stop control report.
+      }
     }
   }
 }

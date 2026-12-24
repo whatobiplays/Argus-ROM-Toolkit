@@ -621,6 +621,93 @@ void main() {
   );
 
   test(
+    'host-loss reconciliation preserves a lease admitted during reporting',
+    () async {
+      final host = FakeForegroundHost();
+      final events = FakeEventsApi();
+      final sources = sources_fakes.FakeSourcesApi();
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+      );
+      final stopStarted = Completer<void>();
+      final finishStop = Completer<void>();
+      final followUpReadStarted = Completer<void>();
+      final scanStarted = Completer<void>();
+      final reported = <JobRunId>[];
+      var hostStopCalls = 0;
+      jobs.listGate = () async {
+        if (jobs.activeCalls == 3) followUpReadStarted.complete();
+      };
+      sources.onStartScan = (_) {
+        scanStarted.complete();
+        return const StartLibraryScanResult.admitted(
+          OperationHandle(
+            jobRunId: admittedJobId,
+            operationType: 'library_scan',
+          ),
+        );
+      };
+      final coordinator = makeCoordinator(
+        host,
+        sources,
+        jobs,
+        events: events,
+        onHostStop: ({required jobRunIds, required reason}) async {
+          hostStopCalls++;
+          reported.addAll(jobRunIds);
+          expect(reason, ExecutionHostStopReason.hostLost);
+          if (hostStopCalls == 1) {
+            stopStarted.complete();
+            await finishStop.future;
+          }
+        },
+      );
+      await coordinator.admit(() async {});
+      expect(host.leases, hasLength(1));
+
+      // The second active scan has no lease, as with the raw Scan All path.
+      jobs.activeJobs = [
+        jobs_fakes.jobItem(id: activeJobId.value),
+        jobs_fakes.jobItem(id: secondActiveJobId.value),
+      ];
+      events.emit(
+        RuntimeEvent(
+          runtimeInstanceId: RuntimeInstanceId(
+            '11111111111111111111111111111111',
+          ),
+          sequence: BigInt.one,
+          occurredAtMs: BigInt.one,
+          payload: const RuntimeEventPayload.jobStateChanged(
+            jobRunId: secondActiveJobId,
+          ),
+        ),
+      );
+      await stopStarted.future;
+
+      final admittedScan = coordinator.sourcesApi.startLibraryScan(
+        const LibraryRootId('cccccccccccccccccccccccccccccccc'),
+      );
+      await scanStarted.future;
+      expect(host.leases, hasLength(2));
+      final admittedLease = host.leases.last;
+      jobs.activeJobs = [jobs_fakes.jobItem(id: admittedJobId.value)];
+      finishStop.complete();
+      expect(await admittedScan, isA<StartLibraryScanResultAdmitted>());
+      await followUpReadStarted.future;
+      await pumpCoordinator();
+
+      expect(hostStopCalls, 1);
+      expect(reported, [activeJobId, secondActiveJobId]);
+      expect(host.releaseCalls, 1);
+      expect(host.leases, [same(admittedLease)]);
+      expect(host.projections.last.activeJobCount, 1);
+      await coordinator.dispose();
+      expect(host.releaseCalls, 2);
+      expect(host.leases, isEmpty);
+    },
+  );
+
+  test(
     'cancellation read failure retains the lease until authoritative retry',
     () async {
       final host = FakeForegroundHost();

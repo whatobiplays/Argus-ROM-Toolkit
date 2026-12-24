@@ -483,9 +483,24 @@ void main() {
       );
       expect(host.leases, hasLength(1));
       jobs.activeJobResponses.addAll([jobs.activeJobs, []]);
-      final result = await coordinator.jobsApi.cancelJob(admittedJobId);
+      final readStarted = Completer<void>();
+      final finishRead = Completer<void>();
+      var gateFirstRead = true;
+      jobs.listGate = () async {
+        if (!gateFirstRead) return;
+        gateFirstRead = false;
+        readStarted.complete();
+        await finishRead.future;
+      };
+      final cancellation = coordinator.jobsApi.cancelJob(admittedJobId);
+      await readStarted.future;
+      final result = await cancellation;
       expect(result, CancelJobResult.cancellationRequested);
       expect(jobs.cancelCalls, 1);
+      expect(host.leases, hasLength(1));
+      jobs.activeJobs = [];
+      finishRead.complete();
+      await pumpCoordinator();
       expect(jobs.activeCalls, 3);
       expect(host.leases, isEmpty);
       expect(reported, isEmpty);
@@ -614,6 +629,7 @@ void main() {
     jobs.listGate = () async => throw StateError('synthetic read failure');
 
     final result = await coordinator.jobsApi.cancelJob(activeJobId);
+    await pumpCoordinator();
 
     expect(result, CancelJobResult.cancellationRequested);
     expect(jobs.cancelCalls, 1);
@@ -621,6 +637,80 @@ void main() {
     expect(host.leases, hasLength(1));
     await coordinator.dispose();
   });
+
+  test(
+    'failed trailing read gets one bounded reconciliation handoff',
+    () async {
+      final host = FakeForegroundHost();
+      final events = FakeEventsApi();
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+      );
+      final coordinator = makeCoordinator(
+        host,
+        sources_fakes.FakeSourcesApi(),
+        jobs,
+        events: events,
+      );
+      await coordinator.admit(() async {});
+      jobs.activeJobResponses.addAll([
+        [jobs_fakes.jobItem(id: activeJobId.value)],
+        [],
+        [],
+      ]);
+      final firstReadStarted = Completer<void>();
+      final finishFirstRead = Completer<void>();
+      final handoffReadStarted = Completer<void>();
+      final handoffRetryStarted = Completer<void>();
+      var readNumber = 0;
+      jobs.listGate = () async {
+        readNumber++;
+        switch (readNumber) {
+          case 1:
+            firstReadStarted.complete();
+            await finishFirstRead.future;
+            break;
+          case 2:
+          case 3:
+            throw StateError('synthetic trailing read failure');
+          case 4:
+            handoffReadStarted.complete();
+            throw StateError('synthetic handoff read failure');
+          case 5:
+            handoffRetryStarted.complete();
+            throw StateError('synthetic handoff retry failure');
+        }
+      };
+      void emitStateChange(BigInt sequence) {
+        events.emit(
+          RuntimeEvent(
+            runtimeInstanceId: RuntimeInstanceId(
+              '11111111111111111111111111111111',
+            ),
+            sequence: sequence,
+            occurredAtMs: sequence,
+            payload: const RuntimeEventPayload.jobStateChanged(
+              jobRunId: activeJobId,
+            ),
+          ),
+        );
+      }
+
+      emitStateChange(BigInt.one);
+      await firstReadStarted.future;
+      emitStateChange(BigInt.two);
+      await pumpCoordinator();
+      jobs.activeJobs = [];
+      finishFirstRead.complete();
+      await handoffReadStarted.future;
+      await handoffRetryStarted.future;
+      await pumpCoordinator();
+
+      expect(jobs.activeCalls, 6);
+      expect(host.leases, hasLength(1));
+      await coordinator.dispose();
+    },
+  );
 
   test('cancellation keeps the other active job lease', () async {
     final host = FakeForegroundHost();
@@ -642,6 +732,7 @@ void main() {
 
     jobs.activeJobs = [jobs_fakes.jobItem(id: secondActiveJobId.value)];
     await coordinator.jobsApi.cancelJob(activeJobId);
+    await pumpCoordinator();
 
     expect(jobs.cancelCalls, 1);
     expect(host.leases, hasLength(1));
@@ -770,6 +861,64 @@ void main() {
     expect(reported, isEmpty);
     await coordinator.dispose();
   });
+
+  test(
+    'disposal overlaps reconciliation release without a teardown error',
+    () async {
+      final host = FakeForegroundHost();
+      final events = FakeEventsApi();
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+      );
+      final coordinator = makeCoordinator(
+        host,
+        sources_fakes.FakeSourcesApi(),
+        jobs,
+        events: events,
+      );
+      await coordinator.admit(() async {});
+      jobs.activeJobs = [];
+
+      final firstReleaseStarted = Completer<void>();
+      final finishFirstRelease = Completer<void>();
+      final secondReleaseStarted = Completer<void>();
+      final finishSecondRelease = Completer<void>();
+      var releaseCalls = 0;
+      host.onReleaseLease = (_) async {
+        releaseCalls++;
+        if (releaseCalls == 1) {
+          firstReleaseStarted.complete();
+          await finishFirstRelease.future;
+        } else if (releaseCalls == 2) {
+          secondReleaseStarted.complete();
+          await finishSecondRelease.future;
+        }
+      };
+      events.emit(
+        RuntimeEvent(
+          runtimeInstanceId: RuntimeInstanceId(
+            '11111111111111111111111111111111',
+          ),
+          sequence: BigInt.one,
+          occurredAtMs: BigInt.one,
+          payload: const RuntimeEventPayload.jobStateChanged(
+            jobRunId: activeJobId,
+          ),
+        ),
+      );
+      await firstReleaseStarted.future;
+
+      final disposal = coordinator.dispose();
+      await secondReleaseStarted.future;
+      finishFirstRelease.complete();
+      finishSecondRelease.complete();
+      await disposal;
+      await pumpCoordinator();
+
+      expect(releaseCalls, 2);
+      expect(host.leases, isEmpty);
+    },
+  );
 
   test('terminal authoritative state releases the final lease', () async {
     final host = FakeForegroundHost();

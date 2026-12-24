@@ -252,7 +252,13 @@ final class ForegroundExecutionCoordinator {
     await _reconcileWithOneQueryRetry();
     if (!_reconciliationPending || _leases.isEmpty || _disposed) return;
     _reconciliationPending = false;
-    await _reconcileWithOneQueryRetry();
+    try {
+      await _reconcileWithOneQueryRetry();
+    } catch (_) {
+      // Preserve one handoff attempt without retrying in a loop.
+      _reconciliationPending = true;
+      rethrow;
+    }
   }
 
   Future<void> _reconcileWithOneQueryRetry() async {
@@ -397,10 +403,11 @@ final class ForegroundExecutionCoordinator {
   Future<void> _releaseAllLeases() async {
     final host = _host;
     if (host == null) return;
-    while (_leases.isNotEmpty) {
-      final lease = _leases.last;
+    final leasesToRelease = List<ForegroundExecutionLease>.of(_leases);
+    for (final lease in leasesToRelease) {
       await host.releaseLease(lease);
-      _leases.removeLast();
+      // Reconciliation may remove this lease while the host call is pending.
+      _leases.removeWhere((current) => identical(current, lease));
     }
   }
 
@@ -562,7 +569,7 @@ final class ForegroundHostedJobsApi implements JobsApi {
   Future<CancelJobResult> cancelJob(JobRunId jobRunId) async {
     final result = await _delegate.cancelJob(jobRunId);
     if (result == CancelJobResult.cancellationRequested) {
-      await _coordinator._reconcileAcceptedCancellation();
+      unawaited(_coordinator._reconcileAcceptedCancellation());
     }
     return result;
   }

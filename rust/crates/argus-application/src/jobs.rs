@@ -3604,11 +3604,15 @@ where
             .clone()
             .execute(context, move |mut scope| {
                 let parent_state = if reconciles_scan_children {
+                    // Shutdown can commit a cancelled parent without a user
+                    // request. Its unfinished scans share that outcome.
+                    let cancel_children =
+                        cancellation_requested || job.state() == JobRunState::Cancelled;
                     reconcile_stale_scan_children(
                         &mut scope,
                         job.scan_runs(),
                         exclusions_count,
-                        cancellation_requested,
+                        cancel_children,
                         now,
                     )?
                 } else if cancellation_requested {

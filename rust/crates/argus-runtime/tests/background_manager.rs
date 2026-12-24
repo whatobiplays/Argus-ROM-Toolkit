@@ -788,6 +788,11 @@ fn startup_recovers_a_running_scan_after_losing_the_cancellation_reply() {
     check_finish_failure(FinishCase::LostCancellationReply);
 }
 
+#[test]
+fn startup_preserves_shutdown_cancellation_after_a_lost_terminal_reply() {
+    check_finish_failure(FinishCase::LostShutdownReply);
+}
+
 struct StateChanges(Sender<JobRunId>);
 
 impl argus_application::JobsSubscriber for StateChanges {
@@ -815,6 +820,7 @@ enum FinishCase {
     Permanent,
     LostReply,
     LostCancellationReply,
+    LostShutdownReply,
 }
 
 impl FinishCase {
@@ -833,7 +839,9 @@ impl FinishCase {
                     .unwrap();
                 Submission::Proceed
             }
-            Self::LostReply | Self::LostCancellationReply => Submission::LoseReply,
+            Self::LostReply | Self::LostCancellationReply | Self::LostShutdownReply => {
+                Submission::LoseReply
+            }
             _ => Submission::Reject(PersistenceError::DatabaseLocked),
         }
     }
@@ -845,7 +853,7 @@ impl FinishCase {
             Self::Recovered => None,
             Self::Exhausted | Self::Shutdown => Some(Uncommitted(DatabaseLocked.into())),
             Self::Permanent => Some(Uncommitted(ConstraintViolation.into())),
-            Self::LostReply | Self::LostCancellationReply => {
+            Self::LostReply | Self::LostCancellationReply | Self::LostShutdownReply => {
                 Some(OutcomeUnknown(DatabaseLocked.into()))
             }
         }
@@ -922,7 +930,7 @@ fn check_finish_failure(case: FinishCase) {
     let id = insert_job(&executor);
     let root = matches!(
         case,
-        Exhausted | Shutdown | LostReply | LostCancellationReply
+        Exhausted | Shutdown | LostReply | LostCancellationReply | LostShutdownReply
     )
     .then(|| add_running_scan(&executor, id));
     let (handler, invoked, cleanup) = CountingHandler::new();
@@ -930,24 +938,32 @@ fn check_finish_failure(case: FinishCase) {
     manager
         .register(&handle(id), handler.clone(), RESOURCES)
         .unwrap();
-    manager.notify_execution_host_stop(id, BackgroundOperationStopReason::ExecutionHostLost);
     let timeout = Duration::from_secs(5);
-    let trace = attempts.recv_timeout(timeout).unwrap();
-    let shutdown = matches!(case, Shutdown).then(|| {
+    let start_shutdown = || {
         let draining = manager.clone();
-        let thread = std::thread::spawn(move || draining.shutdown());
+        std::thread::spawn(move || draining.shutdown())
+    };
+    let mut shutdown = None;
+    if matches!(case, LostShutdownReply) {
+        // Shutdown alone stops the queued worker. No user cancellation was requested.
+        shutdown = Some(start_shutdown());
+    } else {
+        manager.notify_execution_host_stop(id, BackgroundOperationStopReason::ExecutionHostLost);
+    }
+    let trace = attempts.recv_timeout(timeout).unwrap();
+    if matches!(case, Shutdown) {
+        shutdown = Some(start_shutdown());
         assert!(wait_until(
             || manager
                 .execution_stage_for_tests(id)
                 .contains("CancellationRequested"),
             timeout
         ));
-        thread
-    });
+    }
     let retried = matches!(case, Recovered | Exhausted);
     let recovered = matches!(case, Recovered);
-    // The worker has already sampled host loss. Withhold notification so
-    // the terminal write must resolve cancellation from the durable flag.
+    // For user cancellation, withhold notification so only the durable flag
+    // can override the host stop the worker already sampled.
     let cancel = || {
         assert_eq!(
             jobs.cancel_job(id, context(), IgnoreEvents).unwrap(),
@@ -1002,7 +1018,7 @@ fn check_finish_failure(case: FinishCase) {
     assert_eq!(changes.try_recv().ok(), recovered.then_some(id));
     assert!(changes.try_recv().is_err());
     let expected = match case {
-        Recovered | LostCancellationReply => JobRunState::Cancelled,
+        Recovered | LostCancellationReply | LostShutdownReply => JobRunState::Cancelled,
         LostReply => JobRunState::Failed,
         _ => JobRunState::Queued,
     };
@@ -1023,35 +1039,45 @@ fn check_finish_failure(case: FinishCase) {
     }
     executor.shutdown().unwrap();
     if let Some(root) = root {
-        check_restart(directory.path(), detail.job(), root);
+        check_restart(directory.path(), detail.job(), root, case);
     }
 }
 
-fn check_restart(directory: &std::path::Path, before: &JobRunProjection, root: LibraryRootId) {
+fn check_restart(
+    directory: &std::path::Path,
+    before: &JobRunProjection,
+    root: LibraryRootId,
+    case: FinishCase,
+) {
     let id = before.job_run_id();
     let replacement = ApplicationHost::new(KernelBootstrapOptions::with_data_directory(
         directory.to_owned(),
     ));
     replacement.initialize().unwrap();
-    let (expected, child, scan) = if before.cancellation_requested() {
-        (
+    use FinishCase::*;
+    let (parent, child, scan) = match case {
+        Exhausted | LostCancellationReply | LostShutdownReply => (
             JobRunState::Cancelled,
             ScanRunStatus::Cancelled,
             LibraryRootLastScanStatus::Cancelled,
-        )
-    } else {
-        (
+        ),
+        Shutdown => (
             JobRunState::Abandoned,
             ScanRunStatus::Abandoned,
             LibraryRootLastScanStatus::Abandoned,
-        )
+        ),
+        LostReply => (
+            JobRunState::Failed,
+            ScanRunStatus::Abandoned,
+            LibraryRootLastScanStatus::Abandoned,
+        ),
+        Recovered | Permanent => unreachable!("no scan fixture"),
     };
     let detail = replacement.get_job(id).unwrap();
+    assert_eq!(detail.job().state(), parent);
     if before.state().is_terminal() {
         assert_eq!(detail.job().state(), before.state());
         assert_eq!(detail.job().terminal_at_ms(), before.terminal_at_ms());
-    } else {
-        assert_eq!(detail.job().state(), expected);
     }
     assert_eq!(
         detail.job().cancellation_requested(),

@@ -403,7 +403,7 @@ fn failed_terminal_refresh_summary_rolls_back_child_and_prevents_ready() {
         panic!("expected library refresh");
     };
     assert_eq!(operation.scan_runs()[0].scan_run_id(), scan);
-    assert_eq!(operation.scan_runs()[0].status(), ScanRunStatus::Abandoned);
+    assert_eq!(operation.scan_runs()[0].status(), ScanRunStatus::Cancelled);
     assert_eq!(
         replacement
             .get_library_root(root)
@@ -411,7 +411,7 @@ fn failed_terminal_refresh_summary_rolls_back_child_and_prevents_ready() {
             .last_scan()
             .unwrap()
             .status(),
-        LibraryRootLastScanStatus::Abandoned
+        LibraryRootLastScanStatus::Cancelled
     );
     replacement.general_shutdown().unwrap();
 }

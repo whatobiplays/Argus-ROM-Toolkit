@@ -299,6 +299,201 @@ void main() {
   });
 
   test(
+    'native cancellation rereads after a queued snapshot and overlapping demand',
+    () async {
+      final host = FakeForegroundHost();
+      final events = FakeEventsApi();
+      final sources = sources_fakes.FakeSourcesApi();
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [
+          jobs_fakes.jobItem(
+            id: admittedJobId.value,
+            state: JobLifecycleState.queued,
+          ),
+        ],
+      );
+      final reported = <JobRunId>[];
+      sources.onAddAndScan = (_) =>
+          AddLocalLibraryRootAndScanResult.addedAndScanAdmitted(
+            root: sources_fakes.fakeRoot(
+              id: 'cccccccccccccccccccccccccccccccc',
+            ),
+            handle: const OperationHandle(
+              jobRunId: admittedJobId,
+              operationType: 'library_scan',
+            ),
+          );
+      final coordinator = makeCoordinator(
+        host,
+        sources,
+        jobs,
+        events: events,
+        onHostStop: ({required jobRunIds, required reason}) async {
+          reported.addAll(jobRunIds);
+        },
+      );
+      await coordinator.sourcesApi.addLocalLibraryRootAndScan(
+        LocalFilesystemRootSelection.path('/library/Games'),
+      );
+      expect(host.leases, hasLength(1));
+      jobs.activeJobResponses.addAll([jobs.activeJobs, []]);
+      final started = Completer<void>();
+      final release = Completer<void>();
+      var gateFirst = true;
+      jobs.listGate = () async {
+        if (!gateFirst) return;
+        gateFirst = false;
+        started.complete();
+        await release.future;
+      };
+      host.emit(const ForegroundExecutionCancelRequested(admittedJobId));
+      await started.future;
+      events.emit(
+        RuntimeEvent(
+          runtimeInstanceId: RuntimeInstanceId(
+            '11111111111111111111111111111111',
+          ),
+          sequence: BigInt.one,
+          occurredAtMs: BigInt.one,
+          payload: const RuntimeEventPayload.jobStateChanged(
+            jobRunId: admittedJobId,
+          ),
+        ),
+      );
+      jobs.activeJobs = [];
+      release.complete();
+      await pumpCoordinator();
+      expect(jobs.cancelCalls, 1);
+      expect(jobs.activeCalls, 3);
+      expect(host.leases, isEmpty);
+      expect(reported, isEmpty);
+      await coordinator.dispose();
+    },
+  );
+
+  test(
+    'reconciliation keeps demand received during its follow-up read',
+    () async {
+      final host = FakeForegroundHost();
+      final events = FakeEventsApi();
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+      );
+      final coordinator = makeCoordinator(
+        host,
+        sources_fakes.FakeSourcesApi(),
+        jobs,
+        events: events,
+      );
+      await coordinator.admit(() async {});
+      final queuedSnapshot = [jobs_fakes.jobItem(id: activeJobId.value)];
+      jobs.activeJobResponses.addAll([queuedSnapshot, queuedSnapshot]);
+      final firstReadStarted = Completer<void>();
+      final finishFirstRead = Completer<void>();
+      final followUpReadStarted = Completer<void>();
+      final finishFollowUpRead = Completer<void>();
+      final handoffReadStarted = Completer<void>();
+      var readNumber = 0;
+      jobs.listGate = () async {
+        readNumber++;
+        switch (readNumber) {
+          case 1:
+            firstReadStarted.complete();
+            await finishFirstRead.future;
+            break;
+          case 2:
+            followUpReadStarted.complete();
+            await finishFollowUpRead.future;
+            break;
+          case 3:
+            handoffReadStarted.complete();
+            break;
+        }
+      };
+      var eventSequence = BigInt.zero;
+      void emitStateChange() {
+        eventSequence += BigInt.one;
+        events.emit(
+          RuntimeEvent(
+            runtimeInstanceId: RuntimeInstanceId(
+              '11111111111111111111111111111111',
+            ),
+            sequence: eventSequence,
+            occurredAtMs: eventSequence,
+            payload: const RuntimeEventPayload.jobStateChanged(
+              jobRunId: activeJobId,
+            ),
+          ),
+        );
+      }
+
+      emitStateChange();
+      await firstReadStarted.future;
+      emitStateChange();
+      await pumpCoordinator();
+      finishFirstRead.complete();
+      await followUpReadStarted.future;
+      jobs.activeJobs = [];
+      emitStateChange();
+      await pumpCoordinator();
+      finishFollowUpRead.complete();
+      await handoffReadStarted.future;
+      await pumpCoordinator();
+
+      expect(jobs.activeCalls, 4);
+      expect(host.leases, isEmpty);
+      await coordinator.dispose();
+    },
+  );
+
+  test(
+    'Flutter cancellation performs a bounded authoritative follow-up',
+    () async {
+      final host = FakeForegroundHost();
+      final sources = sources_fakes.FakeSourcesApi();
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [
+          jobs_fakes.jobItem(
+            id: admittedJobId.value,
+            state: JobLifecycleState.queued,
+          ),
+        ],
+      );
+      final reported = <JobRunId>[];
+      sources.onAddAndScan = (_) =>
+          AddLocalLibraryRootAndScanResult.addedAndScanAdmitted(
+            root: sources_fakes.fakeRoot(
+              id: 'cccccccccccccccccccccccccccccccc',
+            ),
+            handle: const OperationHandle(
+              jobRunId: admittedJobId,
+              operationType: 'library_scan',
+            ),
+          );
+      final coordinator = makeCoordinator(
+        host,
+        sources,
+        jobs,
+        onHostStop: ({required jobRunIds, required reason}) async {
+          reported.addAll(jobRunIds);
+        },
+      );
+      await coordinator.sourcesApi.addLocalLibraryRootAndScan(
+        LocalFilesystemRootSelection.path('/library/Games'),
+      );
+      expect(host.leases, hasLength(1));
+      jobs.activeJobResponses.addAll([jobs.activeJobs, []]);
+      final result = await coordinator.jobsApi.cancelJob(admittedJobId);
+      expect(result, CancelJobResult.cancellationRequested);
+      expect(jobs.cancelCalls, 1);
+      expect(jobs.activeCalls, 3);
+      expect(host.leases, isEmpty);
+      expect(reported, isEmpty);
+      await coordinator.dispose();
+    },
+  );
+
+  test(
     'active jobs beyond retained leases report loss without acquiring',
     () async {
       final host = FakeForegroundHost();
@@ -327,6 +522,254 @@ void main() {
       await coordinator.dispose();
     },
   );
+
+  test(
+    'cancellation read failure retains the lease until authoritative retry',
+    () async {
+      final host = FakeForegroundHost();
+      final sources = sources_fakes.FakeSourcesApi();
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [jobs_fakes.jobItem(id: admittedJobId.value)],
+      );
+      sources.onAddAndScan = (_) =>
+          AddLocalLibraryRootAndScanResult.addedAndScanAdmitted(
+            root: sources_fakes.fakeRoot(
+              id: 'cccccccccccccccccccccccccccccccc',
+            ),
+            handle: const OperationHandle(
+              jobRunId: admittedJobId,
+              operationType: 'library_scan',
+            ),
+          );
+      final coordinator = makeCoordinator(host, sources, jobs);
+      await coordinator.sourcesApi.addLocalLibraryRootAndScan(
+        LocalFilesystemRootSelection.path('/library/Games'),
+      );
+      expect(host.leases, hasLength(1));
+      jobs.listFailure = StateError('synthetic read failure');
+
+      await coordinator.jobsApi.cancelJob(admittedJobId);
+
+      expect(jobs.cancelCalls, 1);
+      expect(host.leases, hasLength(1));
+      await coordinator.dispose();
+      expect(host.leases, isEmpty);
+    },
+  );
+
+  test(
+    'disposal during accepted cancellation prevents follow-up reads',
+    () async {
+      final host = FakeForegroundHost();
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+      );
+      final reported = <JobRunId>[];
+      final coordinator = makeCoordinator(
+        host,
+        sources_fakes.FakeSourcesApi(),
+        jobs,
+        onHostStop: ({required jobRunIds, required reason}) async {
+          reported.addAll(jobRunIds);
+        },
+      );
+      await coordinator.admit(() async {});
+      final readsBeforeCancellation = jobs.activeCalls;
+      jobs.activeJobResponses.add([jobs_fakes.jobItem(id: activeJobId.value)]);
+      final readStarted = Completer<void>();
+      final finishRead = Completer<void>();
+      jobs.listGate = () async {
+        readStarted.complete();
+        await finishRead.future;
+      };
+
+      final cancellation = coordinator.jobsApi.cancelJob(activeJobId);
+      await readStarted.future;
+      final disposal = coordinator.dispose();
+      jobs.activeJobs = [];
+      finishRead.complete();
+      final result = await cancellation;
+      await disposal;
+
+      expect(result, CancelJobResult.cancellationRequested);
+      expect(jobs.cancelCalls, 1);
+      expect(jobs.activeCalls, readsBeforeCancellation + 1);
+      expect(host.leases, isEmpty);
+      expect(reported, isEmpty);
+    },
+  );
+
+  test('accepted cancellation survives exhausted Jobs read retries', () async {
+    final host = FakeForegroundHost();
+    final jobs = jobs_fakes.FakeJobsApi(
+      activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+    );
+    final coordinator = makeCoordinator(
+      host,
+      sources_fakes.FakeSourcesApi(),
+      jobs,
+    );
+    await coordinator.admit(() async {});
+    final readsBeforeCancellation = jobs.activeCalls;
+    jobs.listGate = () async => throw StateError('synthetic read failure');
+
+    final result = await coordinator.jobsApi.cancelJob(activeJobId);
+
+    expect(result, CancelJobResult.cancellationRequested);
+    expect(jobs.cancelCalls, 1);
+    expect(jobs.activeCalls, readsBeforeCancellation + 2);
+    expect(host.leases, hasLength(1));
+    await coordinator.dispose();
+  });
+
+  test('cancellation keeps the other active job lease', () async {
+    final host = FakeForegroundHost();
+    final jobs = jobs_fakes.FakeJobsApi(
+      activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+    );
+    final coordinator = makeCoordinator(
+      host,
+      sources_fakes.FakeSourcesApi(),
+      jobs,
+    );
+    await coordinator.admit(() async {});
+    jobs.activeJobs = [
+      jobs_fakes.jobItem(id: activeJobId.value),
+      jobs_fakes.jobItem(id: secondActiveJobId.value),
+    ];
+    await coordinator.admit(() async {});
+    expect(host.leases, hasLength(2));
+
+    jobs.activeJobs = [jobs_fakes.jobItem(id: secondActiveJobId.value)];
+    await coordinator.jobsApi.cancelJob(activeJobId);
+
+    expect(jobs.cancelCalls, 1);
+    expect(host.leases, hasLength(1));
+    await coordinator.dispose();
+    expect(host.leases, isEmpty);
+  });
+
+  test('cancellation preserves a concurrent admission lease', () async {
+    final host = FakeForegroundHost();
+    final jobs = jobs_fakes.FakeJobsApi(
+      activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+    );
+    final reported = <JobRunId>[];
+    final coordinator = makeCoordinator(
+      host,
+      sources_fakes.FakeSourcesApi(),
+      jobs,
+      onHostStop: ({required jobRunIds, required reason}) async {
+        reported.addAll(jobRunIds);
+      },
+    );
+    await coordinator.admit(() async {});
+
+    final readStarted = Completer<void>();
+    final finishRead = Completer<void>();
+    var gateFirstRead = true;
+    jobs.listGate = () async {
+      if (!gateFirstRead) return;
+      gateFirstRead = false;
+      readStarted.complete();
+      await finishRead.future;
+    };
+    final cancellation = coordinator.jobsApi.cancelJob(activeJobId);
+    await readStarted.future;
+
+    final admissionStarted = Completer<void>();
+    final finishAdmission = Completer<void>();
+    final admission = coordinator.admit(() async {
+      admissionStarted.complete();
+      await finishAdmission.future;
+    });
+    await admissionStarted.future;
+    jobs.activeJobs = [
+      jobs_fakes.jobItem(id: activeJobId.value),
+      jobs_fakes.jobItem(id: secondActiveJobId.value),
+    ];
+    finishRead.complete();
+
+    final cancellationResult = await cancellation;
+    expect(cancellationResult, CancelJobResult.cancellationRequested);
+    finishAdmission.complete();
+    await admission;
+
+    expect(jobs.cancelCalls, 1);
+    expect(host.leases, hasLength(2));
+    expect(reported, isEmpty);
+    await coordinator.dispose();
+  });
+
+  test('reconciliation keeps a lease appended during release', () async {
+    final host = FakeForegroundHost();
+    final events = FakeEventsApi();
+    final jobs = jobs_fakes.FakeJobsApi(
+      activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+    );
+    final reported = <JobRunId>[];
+    final coordinator = makeCoordinator(
+      host,
+      sources_fakes.FakeSourcesApi(),
+      jobs,
+      events: events,
+      onHostStop: ({required jobRunIds, required reason}) async {
+        reported.addAll(jobRunIds);
+      },
+    );
+    await coordinator.admit(() async {});
+    jobs.activeJobs = [
+      jobs_fakes.jobItem(id: activeJobId.value),
+      jobs_fakes.jobItem(id: secondActiveJobId.value),
+    ];
+    await coordinator.admit(() async {});
+    jobs.activeJobs = [jobs_fakes.jobItem(id: activeJobId.value)];
+
+    final releaseStarted = Completer<void>();
+    final finishRelease = Completer<void>();
+    var gateFirstRelease = true;
+    host.onReleaseLease = (_) async {
+      if (!gateFirstRelease) return;
+      gateFirstRelease = false;
+      releaseStarted.complete();
+      await finishRelease.future;
+    };
+    final followUpReadStarted = Completer<void>();
+    var readNumber = 0;
+    jobs.listGate = () async {
+      readNumber++;
+      if (readNumber == 2) followUpReadStarted.complete();
+    };
+
+    events.emit(
+      RuntimeEvent(
+        runtimeInstanceId: RuntimeInstanceId(
+          '11111111111111111111111111111111',
+        ),
+        sequence: BigInt.one,
+        occurredAtMs: BigInt.one,
+        payload: const RuntimeEventPayload.jobStateChanged(
+          jobRunId: activeJobId,
+        ),
+      ),
+    );
+    await releaseStarted.future;
+
+    final admission = coordinator.admit(() async {
+      jobs.activeJobs = [
+        jobs_fakes.jobItem(id: activeJobId.value),
+        jobs_fakes.jobItem(id: admittedJobId.value),
+      ];
+    });
+    await pumpCoordinator();
+    finishRelease.complete();
+    await followUpReadStarted.future;
+    await admission;
+
+    expect(host.leases, hasLength(2));
+    expect(reported, isEmpty);
+    await coordinator.dispose();
+  });
 
   test('terminal authoritative state releases the final lease', () async {
     final host = FakeForegroundHost();
@@ -403,6 +846,7 @@ final class FakeForegroundHost implements ForegroundExecutionHostApi {
   final leases = <ForegroundExecutionLease>[];
   final projections = <ForegroundExecutionProjection>[];
   Object? acquireFailure;
+  Future<void> Function(ForegroundExecutionLease lease)? onReleaseLease;
   int acquireCalls = 0;
   int _nextLease = 1;
 
@@ -421,6 +865,7 @@ final class FakeForegroundHost implements ForegroundExecutionHostApi {
 
   @override
   Future<void> releaseLease(ForegroundExecutionLease lease) async {
+    await onReleaseLease?.call(lease);
     leases.remove(lease);
   }
 

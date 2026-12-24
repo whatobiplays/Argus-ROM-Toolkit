@@ -77,7 +77,11 @@ final class ForegroundExecutionCoordinator {
   final List<ForegroundExecutionLease> _leases = [];
   final Map<JobRunId, Future<void>> _cancellationInFlight = {};
   Future<void> _admissionTail = Future<void>.value();
+  // Reads that overlap a provisional lease are discarded and requested again.
+  int _admissionsInFlight = 0;
+  int _admissionGeneration = 0;
   Future<void>? _reconciliation;
+  bool _reconciliationPending = false;
   StreamSubscription<ForegroundExecutionHostEvent>? _hostEventsSubscription;
   StreamSubscription<RuntimeEvent>? _runtimeEventsSubscription;
   bool _disposed = false;
@@ -117,8 +121,11 @@ final class ForegroundExecutionCoordinator {
       // The native acknowledgement is awaited before the durable call begins.
       final lease = await host.acquireLibraryScanLease();
       _leases.add(lease);
+      _admissionsInFlight++;
+      _admissionGeneration++;
       try {
         final result = await operation();
+        _admissionsInFlight--;
         // A successful result is returned unchanged even if a secondary
         // notification projection update fails.
         try {
@@ -128,6 +135,7 @@ final class ForegroundExecutionCoordinator {
         }
         return result;
       } catch (error, stackTrace) {
+        _admissionsInFlight--;
         try {
           await _reconcileSerialized();
         } catch (_) {
@@ -152,6 +160,22 @@ final class ForegroundExecutionCoordinator {
     return admit(() => _jobs.retryJob(jobRunId));
   }
 
+  Future<void> _reconcileAcceptedCancellation() async {
+    try {
+      await _reconcileSerialized();
+    } catch (_) {
+      // A failed read cannot undo the accepted cancellation result.
+      return;
+    }
+    if (_leases.isNotEmpty && !_disposed) {
+      try {
+        await _reconcileSerialized();
+      } catch (_) {
+        // Keep the lease until an authoritative read can release it.
+      }
+    }
+  }
+
   Future<void> _handleHostEvent(ForegroundExecutionHostEvent event) async {
     if (_disposed) return;
     switch (event) {
@@ -168,8 +192,12 @@ final class ForegroundExecutionCoordinator {
     final existing = _cancellationInFlight[jobRunId];
     if (existing != null) return existing;
     final operation = () async {
-      await _jobs.cancelJob(jobRunId);
-      await _reconcileSerialized();
+      final result = await _jobs.cancelJob(jobRunId);
+      if (result == CancelJobResult.cancellationRequested) {
+        await _reconcileAcceptedCancellation();
+      } else {
+        await _reconcileSerialized();
+      }
     }();
     _cancellationInFlight[jobRunId] = operation;
     try {
@@ -194,18 +222,48 @@ final class ForegroundExecutionCoordinator {
   Future<void> _reconcileSerialized() async {
     if (_host == null || _disposed) return;
     final existing = _reconciliation;
-    if (existing != null) return existing;
-    final operation = _reconcileWithOneQueryRetry();
+    if (existing != null) {
+      _reconciliationPending = true;
+      return existing;
+    }
+    final operation = _reconcileWithPendingDemand();
     _reconciliation = operation;
     try {
       await operation;
     } finally {
-      if (identical(_reconciliation, operation)) _reconciliation = null;
+      if (identical(_reconciliation, operation)) {
+        _reconciliation = null;
+        final handoffPendingDemand =
+            _reconciliationPending &&
+            !_disposed &&
+            _leases.isNotEmpty &&
+            _admissionsInFlight == 0;
+        if (handoffPendingDemand || _disposed || _leases.isEmpty) {
+          _reconciliationPending = false;
+        }
+        if (handoffPendingDemand) {
+          unawaited(_reconcileSerialized().catchError((_) {}));
+        }
+      }
     }
   }
 
+  Future<void> _reconcileWithPendingDemand() async {
+    await _reconcileWithOneQueryRetry();
+    if (!_reconciliationPending || _leases.isEmpty || _disposed) return;
+    _reconciliationPending = false;
+    await _reconcileWithOneQueryRetry();
+  }
+
   Future<void> _reconcileWithOneQueryRetry() async {
+    final admissionGeneration = _admissionGeneration;
+    final admissionWasInFlight = _admissionsInFlight > 0;
     final active = await _readActiveWithOneQueryRetry();
+    if (_disposed) return;
+    if (admissionWasInFlight || admissionGeneration != _admissionGeneration) {
+      _reconciliationPending = true;
+      return;
+    }
     await _applyAuthoritativeActiveJobs(active);
   }
 
@@ -243,10 +301,10 @@ final class ForegroundExecutionCoordinator {
       }
       return;
     }
-    while (_leases.length > active.length) {
-      final lease = _leases.last;
+    final leasesToRelease = _leases.skip(active.length).toList();
+    for (final lease in leasesToRelease) {
       await host.releaseLease(lease);
-      _leases.removeLast();
+      _leases.removeWhere((current) => identical(current, lease));
     }
     await _updateProjection(await _projectionFor(active));
   }
@@ -501,8 +559,13 @@ final class ForegroundHostedJobsApi implements JobsApi {
   Future<JobDetail> getJob(JobRunId jobRunId) => _delegate.getJob(jobRunId);
 
   @override
-  Future<CancelJobResult> cancelJob(JobRunId jobRunId) =>
-      _delegate.cancelJob(jobRunId);
+  Future<CancelJobResult> cancelJob(JobRunId jobRunId) async {
+    final result = await _delegate.cancelJob(jobRunId);
+    if (result == CancelJobResult.cancellationRequested) {
+      await _coordinator._reconcileAcceptedCancellation();
+    }
+    return result;
+  }
 
   @override
   Future<RetryJobResult> retryJob(JobRunId jobRunId) =>

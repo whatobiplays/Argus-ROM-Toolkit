@@ -1008,6 +1008,172 @@ void main() {
   );
 
   test(
+    'retires a terminal lease captured before an unrelated admission',
+    () async {
+      final host = FakeForegroundHost();
+      final events = FakeEventsApi();
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+      );
+      final coordinator = makeCoordinator(
+        host,
+        sources_fakes.FakeSourcesApi(),
+        jobs,
+        events: events,
+      );
+      await admitTestJob(coordinator);
+      final firstLease = host.leases.single;
+
+      final admissionStarted = Completer<void>();
+      final finishAdmission = Completer<void>();
+      var admissionOperationCompleted = false;
+      final admission = coordinator.admit<void>(() async {
+        admissionStarted.complete();
+        await finishAdmission.future;
+        admissionOperationCompleted = true;
+      }, jobRunIdOf: (_) => secondActiveJobId);
+      await admissionStarted.future;
+      final provisionalLease = host.leases.singleWhere(
+        (lease) => !identical(lease, firstLease),
+      );
+
+      jobs.activeJobResponses.add(<JobListItem>[]);
+      final readStarted = Completer<void>();
+      final finishRead = Completer<void>();
+      jobs.listGate = () async {
+        if (jobs.activeCalls == 2) {
+          readStarted.complete();
+          await finishRead.future;
+        }
+      };
+      events.emit(
+        RuntimeEvent(
+          runtimeInstanceId: RuntimeInstanceId(
+            '11111111111111111111111111111111',
+          ),
+          sequence: BigInt.one,
+          occurredAtMs: BigInt.one,
+          payload: RuntimeEventPayload.jobStateChanged(jobRunId: activeJobId),
+        ),
+      );
+
+      try {
+        await readStarted.future;
+        expect(jobs.activeCalls, 2);
+        expect(jobs.activeJobResponses, isEmpty);
+
+        finishRead.complete();
+        await pumpCoordinator();
+
+        expect(admissionOperationCompleted, isFalse);
+        expect(host.releasedLeases, [same(firstLease)]);
+        expect(host.leases, [same(provisionalLease)]);
+        expect(host.projections.last.activeJobCount, 0);
+
+        jobs.activeJobs = [jobs_fakes.jobItem(id: secondActiveJobId.value)];
+        finishAdmission.complete();
+        await admission;
+        expect(host.leases, [same(provisionalLease)]);
+        expect(host.projections.last.activeJobCount, 1);
+      } finally {
+        if (!finishRead.isCompleted) finishRead.complete();
+        if (!finishAdmission.isCompleted) finishAdmission.complete();
+        await admission;
+        await coordinator.dispose();
+      }
+    },
+  );
+
+  test(
+    'does not retire a lease bound after the active snapshot was captured',
+    () async {
+      final host = FakeForegroundHost();
+      final events = FakeEventsApi();
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+      );
+      final coordinator = makeCoordinator(
+        host,
+        sources_fakes.FakeSourcesApi(),
+        jobs,
+        events: events,
+      );
+      await admitTestJob(coordinator);
+      final firstLease = host.leases.single;
+
+      jobs.activeJobResponses.add(<JobListItem>[]);
+      final staleReadStarted = Completer<void>();
+      final finishStaleRead = Completer<void>();
+      final followUpReadStarted = Completer<void>();
+      final finishFollowUpRead = Completer<void>();
+      jobs.listGate = () async {
+        if (jobs.activeCalls == 2) {
+          staleReadStarted.complete();
+          await finishStaleRead.future;
+        } else if (jobs.activeCalls == 3) {
+          followUpReadStarted.complete();
+          await finishFollowUpRead.future;
+        }
+      };
+      events.emit(
+        RuntimeEvent(
+          runtimeInstanceId: RuntimeInstanceId(
+            '11111111111111111111111111111111',
+          ),
+          sequence: BigInt.one,
+          occurredAtMs: BigInt.one,
+          payload: RuntimeEventPayload.jobStateChanged(jobRunId: activeJobId),
+        ),
+      );
+
+      var admissionCompleted = false;
+      final bindingReceiptExtracted = Completer<void>();
+      late final ForegroundExecutionLease secondLease;
+      Future<void>? admission;
+      try {
+        await staleReadStarted.future;
+        jobs.activeJobs = [jobs_fakes.jobItem(id: secondActiveJobId.value)];
+        admission = coordinator
+            .admit<void>(
+              () async {},
+              jobRunIdOf: (_) {
+                bindingReceiptExtracted.complete();
+                return secondActiveJobId;
+              },
+            )
+            .then((_) {
+              admissionCompleted = true;
+            });
+        await bindingReceiptExtracted.future;
+        expect(admissionCompleted, isFalse);
+        expect(host.leases, hasLength(2));
+        secondLease = host.leases.last;
+        final projectionCountBeforeStaleResult = host.projections.length;
+
+        finishStaleRead.complete();
+        await followUpReadStarted.future;
+
+        expect(jobs.activeCalls, 3);
+        expect(host.releasedLeases, [same(firstLease)]);
+        expect(host.leases, [same(secondLease)]);
+        expect(host.projections, hasLength(projectionCountBeforeStaleResult));
+
+        finishFollowUpRead.complete();
+        await pumpCoordinator();
+        await admission;
+        expect(host.leases, [same(secondLease)]);
+        expect(host.projections.last.activeJobCount, 1);
+      } finally {
+        if (!finishStaleRead.isCompleted) finishStaleRead.complete();
+        if (!finishFollowUpRead.isCompleted) finishFollowUpRead.complete();
+        final pendingAdmission = admission;
+        if (pendingAdmission != null) await pendingAdmission;
+        await coordinator.dispose();
+      }
+    },
+  );
+
+  test(
     'coalesced reconciliation keeps unleased rows out of lease ownership',
     () async {
       final host = FakeForegroundHost();

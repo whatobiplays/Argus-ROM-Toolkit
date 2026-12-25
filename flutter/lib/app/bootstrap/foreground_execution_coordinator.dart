@@ -77,7 +77,8 @@ final class ForegroundExecutionCoordinator {
   final List<_ForegroundLeaseRecord> _leases = [];
   final Map<JobRunId, Future<void>> _cancellationInFlight = {};
   Future<void> _admissionTail = Future<void>.value();
-  // Reads that overlap a provisional lease are discarded and requested again.
+  // Admission overlap requests a follow-up, but a complete snapshot can still
+  // retire bindings that existed before its read began.
   int _admissionsInFlight = 0;
   int _admissionGeneration = 0;
   Future<void>? _reconciliation;
@@ -392,14 +393,23 @@ final class ForegroundExecutionCoordinator {
   }) async {
     final admissionGeneration = _admissionGeneration;
     final admissionWasInFlight = _admissionsInFlight > 0;
+    final bindingsAtReadStart = <_ForegroundLeaseRecord, JobRunId>{};
+    for (final record in _leases) {
+      final jobRunId = record.jobRunId;
+      if (!record.cleanupOnly && jobRunId != null) {
+        bindingsAtReadStart[record] = jobRunId;
+      }
+    }
     final active = await _readActiveWithOneQueryRetry();
     if (_disposed) return;
     if (admissionWasInFlight || admissionGeneration != _admissionGeneration) {
       _reconciliationPending = true;
       _reconciliationPendingRetryCleanupRecords |= retryCleanupRecords;
-      return;
     }
-    await _applyAuthoritativeActiveJobs(active);
+    await _applyAuthoritativeActiveJobs(
+      active,
+      bindingsAtReadStart: bindingsAtReadStart,
+    );
   }
 
   Future<List<JobListItem>> _readActiveWithOneQueryRetry() async {
@@ -423,29 +433,46 @@ final class ForegroundExecutionCoordinator {
     ];
   }
 
-  Future<void> _applyAuthoritativeActiveJobs(List<JobListItem> active) async {
+  Future<void> _applyAuthoritativeActiveJobs(
+    List<JobListItem> active, {
+    required Map<_ForegroundLeaseRecord, JobRunId> bindingsAtReadStart,
+  }) async {
     final host = _host;
     if (host == null) return;
     final activeIds = {for (final item in active) item.jobRunId};
-    final leasesToRelease = _leases
-        .where(
-          (record) =>
-              record.jobRunId != null && !activeIds.contains(record.jobRunId),
-        )
-        .toList();
-    for (final record in leasesToRelease) {
-      _startLeaseCleanup(record);
+    for (final entry in bindingsAtReadStart.entries) {
+      final record = entry.key;
+      if (!_leases.any((current) => identical(current, record)) ||
+          record.cleanupOnly ||
+          record.jobRunId != entry.value) {
+        continue;
+      }
+      if (!activeIds.contains(entry.value)) {
+        _startLeaseCleanup(record);
+      }
     }
     final hostedActive = [
       for (final item in active)
-        if (_leases.any(
-          (record) => !record.cleanupOnly && record.jobRunId == item.jobRunId,
-        ))
+        if (bindingsAtReadStart.entries.any((entry) {
+          final record = entry.key;
+          return entry.value == item.jobRunId &&
+              _leases.any((current) => identical(current, record)) &&
+              !record.cleanupOnly &&
+              record.jobRunId == entry.value;
+        }))
           item,
     ];
     final generation = _admissionGeneration;
     final projection = await _projectionFor(hostedActive);
-    if (generation == _admissionGeneration && !_disposed) {
+    final hasUncapturedBoundLease = _leases.any((record) {
+      final jobRunId = record.jobRunId;
+      return !record.cleanupOnly &&
+          jobRunId != null &&
+          bindingsAtReadStart[record] != jobRunId;
+    });
+    if (generation == _admissionGeneration &&
+        !_disposed &&
+        !hasUncapturedBoundLease) {
       await _updateProjection(projection);
     }
   }

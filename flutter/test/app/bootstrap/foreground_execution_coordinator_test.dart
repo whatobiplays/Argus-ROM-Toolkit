@@ -1025,29 +1025,51 @@ void main() {
         LocalFilesystemRootSelection.path('/library/Games'),
       );
       expect(host.leases, hasLength(1));
+      final ownedLease = host.leases.single;
       jobs.activeJobResponses.addAll([jobs.activeJobs, []]);
-      final readStarted = Completer<void>();
-      final finishRead = Completer<void>();
-      var gateFirstRead = true;
-      jobs.listGate = () async {
-        if (!gateFirstRead) return;
-        gateFirstRead = false;
-        readStarted.complete();
-        await finishRead.future;
+      final firstReadStarted = Completer<void>();
+      final retryReadStarted = Completer<void>();
+      final finishRetryRead = Completer<void>();
+      final ownedLeaseReleased = Completer<void>();
+      host.onLeaseReleased = (lease) {
+        if (identical(lease, ownedLease) && !ownedLeaseReleased.isCompleted) {
+          ownedLeaseReleased.complete();
+        }
       };
+      var cancellationReadCount = 0;
+      jobs.listGate = () async {
+        cancellationReadCount++;
+        if (cancellationReadCount == 1) {
+          firstReadStarted.complete();
+        } else if (cancellationReadCount == 2) {
+          retryReadStarted.complete();
+          await finishRetryRead.future;
+        }
+      };
+      final readsBeforeCancellation = jobs.activeCalls;
       final cancellation = coordinator.jobsApi.cancelJob(admittedJobId);
-      await readStarted.future;
+      await firstReadStarted.future;
+      await pumpCoordinator();
+      expect(jobs.activeCalls, readsBeforeCancellation + 2);
+      await retryReadStarted.future;
+      expect(finishRetryRead.isCompleted, isFalse);
       final result = await cancellation;
       expect(result, CancelJobResult.cancellationRequested);
       expect(jobs.cancelCalls, 1);
-      expect(host.leases, hasLength(1));
-      jobs.activeJobs = [];
-      finishRead.complete();
-      await pumpCoordinator();
-      expect(jobs.activeCalls, 3);
+      expect(jobs.activeJobResponses, isEmpty);
+      expect(host.leases, [same(ownedLease)]);
+      expect(host.releaseCalls, 0);
+
+      finishRetryRead.complete();
+      await ownedLeaseReleased.future;
+      expect(cancellationReadCount, 2);
+      expect(jobs.cancelCalls, 1);
+      expect(host.releaseCalls, 1);
+      expect(host.releasedLeases, [same(ownedLease)]);
       expect(host.leases, isEmpty);
       expect(reported, isEmpty);
       await coordinator.dispose();
+      expect(host.releaseCalls, 1);
     },
   );
 

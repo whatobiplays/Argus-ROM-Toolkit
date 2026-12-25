@@ -135,7 +135,12 @@ final class ForegroundExecutionCoordinator {
       final lease = await host.acquireLibraryScanLease();
       if (_disposed) {
         // dispose() could not release a lease that had not entered _leases.
-        await host.releaseLease(lease);
+        try {
+          await host.releaseLease(lease);
+        } catch (_) {
+          // Retry the same opaque lease once after a failed release.
+          await host.releaseLease(lease);
+        }
         throw StateError('Foreground coordinator disposed during admission.');
       }
       final record = _ForegroundLeaseRecord(lease);
@@ -143,9 +148,14 @@ final class ForegroundExecutionCoordinator {
       _admissionsInFlight++;
       _admissionGeneration++;
       try {
-        final result = await operation();
-        _admissionsInFlight--;
-        final jobRunId = jobRunIdOf(result);
+        late final T result;
+        late final JobRunId? jobRunId;
+        try {
+          result = await operation();
+          jobRunId = jobRunIdOf(result);
+        } finally {
+          _admissionsInFlight--;
+        }
         if (_disposed ||
             record.invalidated ||
             record.cleanupOnly ||
@@ -173,7 +183,6 @@ final class ForegroundExecutionCoordinator {
         }
         return result;
       } catch (error, stackTrace) {
-        _admissionsInFlight--;
         _startLeaseCleanup(record);
         try {
           await _reconcileSerialized(

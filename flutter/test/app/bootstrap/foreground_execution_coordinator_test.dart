@@ -132,6 +132,119 @@ void main() {
     await coordinator.dispose();
   });
 
+  test(
+    'extractor failure decrements once and drains demand after a gated admission',
+    () async {
+      final host = FakeForegroundHost();
+      final events = FakeEventsApi();
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+      );
+      final coordinator = makeCoordinator(
+        host,
+        sources_fakes.FakeSourcesApi(),
+        jobs,
+        events: events,
+      );
+      await admitTestJob(coordinator);
+      final initialLease = host.leases.single;
+      jobs.activeJobResponses.addAll([
+        [jobs_fakes.jobItem(id: activeJobId.value)],
+        [jobs_fakes.jobItem(id: activeJobId.value)],
+        [
+          jobs_fakes.jobItem(id: activeJobId.value),
+          jobs_fakes.jobItem(id: secondActiveJobId.value),
+        ],
+      ]);
+      final firstReadStarted = Completer<void>();
+      final finishFirstRead = Completer<void>();
+      final backgroundReadStarted = Completer<void>();
+      final finishBackgroundRead = Completer<void>();
+      final finalReadStarted = Completer<void>();
+      final failedLeaseReleased = Completer<void>();
+      host.onLeaseReleased = (lease) {
+        if (!identical(lease, initialLease) &&
+            !failedLeaseReleased.isCompleted) {
+          failedLeaseReleased.complete();
+        }
+      };
+      jobs.listGate = () async {
+        switch (jobs.activeCalls) {
+          case 2:
+            firstReadStarted.complete();
+            await finishFirstRead.future;
+          case 3:
+            backgroundReadStarted.complete();
+            await finishBackgroundRead.future;
+          case 4:
+            finalReadStarted.complete();
+        }
+      };
+      void emitStateChange(BigInt sequence) {
+        events.emit(
+          RuntimeEvent(
+            runtimeInstanceId: RuntimeInstanceId(
+              '11111111111111111111111111111111',
+            ),
+            sequence: sequence,
+            occurredAtMs: sequence,
+            payload: const RuntimeEventPayload.jobStateChanged(
+              jobRunId: activeJobId,
+            ),
+          ),
+        );
+      }
+
+      emitStateChange(BigInt.one);
+      await firstReadStarted.future;
+      emitStateChange(BigInt.from(2));
+      await pumpCoordinator();
+
+      final extractorFailure = StateError(
+        'synthetic admission receipt failure',
+      );
+      var operationCalls = 0;
+      final failedAdmission = coordinator.admit<String>(() async {
+        operationCalls++;
+        return 'result without a readable receipt';
+      }, jobRunIdOf: (_) => throw extractorFailure);
+      await failedLeaseReleased.future;
+      await pumpCoordinator();
+      final secondOperationStarted = Completer<void>();
+      final finishSecondOperation = Completer<void>();
+      final secondAdmission = coordinator.admit<String>(() async {
+        secondOperationStarted.complete();
+        jobs.activeJobs = [
+          jobs_fakes.jobItem(id: activeJobId.value),
+          jobs_fakes.jobItem(id: secondActiveJobId.value),
+        ];
+        await finishSecondOperation.future;
+        return 'accepted';
+      }, jobRunIdOf: (_) => secondActiveJobId);
+
+      finishFirstRead.complete();
+      await expectLater(failedAdmission, throwsA(same(extractorFailure)));
+      await secondOperationStarted.future;
+      await pumpCoordinator();
+      expect(backgroundReadStarted.isCompleted, isTrue);
+      expect(finishSecondOperation.isCompleted, isFalse);
+
+      final secondLease = host.leases.last;
+      finishSecondOperation.complete();
+      expect(await secondAdmission, 'accepted');
+      finishBackgroundRead.complete();
+      await finalReadStarted.future;
+      await pumpCoordinator();
+
+      expect(operationCalls, 1);
+      expect(jobs.activeCalls, 4);
+      expect(jobs.activeJobResponses, isEmpty);
+      expect(host.leases, [same(initialLease), same(secondLease)]);
+      expect(host.projections.last.activeJobCount, 2);
+      await coordinator.dispose();
+    },
+  );
+
   test('Scan All remains raw pass-through', () async {
     final host = FakeForegroundHost();
     final sources = sources_fakes.FakeSourcesApi();
@@ -1407,13 +1520,50 @@ void main() {
         LocalFilesystemRootSelection.path('/library/Games'),
       );
       expect(host.leases, hasLength(1));
+      final ownedLease = host.leases.single;
+      final readsBeforeCancellation = jobs.activeCalls;
+      jobs.activeJobResponses.addAll([
+        [jobs_fakes.jobItem(id: admittedJobId.value)],
+        [],
+      ]);
       jobs.listFailure = StateError('synthetic read failure');
+      final retryReadStarted = Completer<void>();
+      final finishRetryRead = Completer<void>();
+      final ownedLeaseReleased = Completer<void>();
+      var cancellationReadCount = 0;
+      jobs.listGate = () async {
+        cancellationReadCount++;
+        if (cancellationReadCount == 2) {
+          retryReadStarted.complete();
+          await finishRetryRead.future;
+        }
+      };
+      host.onLeaseReleased = (lease) {
+        if (identical(lease, ownedLease) && !ownedLeaseReleased.isCompleted) {
+          ownedLeaseReleased.complete();
+        }
+      };
 
-      await coordinator.jobsApi.cancelJob(admittedJobId);
+      final cancellation = coordinator.jobsApi.cancelJob(admittedJobId);
+      await pumpCoordinator();
+      expect(jobs.activeCalls, readsBeforeCancellation + 2);
+      await retryReadStarted.future;
+      expect(finishRetryRead.isCompleted, isFalse);
+      expect(cancellationReadCount, 2);
+      expect(host.leases, [same(ownedLease)]);
+      expect(host.releaseCalls, 0);
+
+      await cancellation;
+      finishRetryRead.complete();
+      await ownedLeaseReleased.future;
 
       expect(jobs.cancelCalls, 1);
-      expect(host.leases, hasLength(1));
+      expect(jobs.activeJobResponses, isEmpty);
+      expect(host.releaseCalls, 1);
+      expect(host.releasedLeases, [same(ownedLease)]);
+      expect(host.leases, isEmpty);
       await coordinator.dispose();
+      expect(host.releaseCalls, 1);
       expect(host.leases, isEmpty);
     },
   );
@@ -1593,34 +1743,89 @@ void main() {
     },
   );
 
-  test('pending lease acquisition is released after disposal', () async {
-    final host = FakeForegroundHost();
-    final coordinator = makeCoordinator(
-      host,
-      sources_fakes.FakeSourcesApi(),
-      jobs_fakes.FakeJobsApi(),
-    );
-    final acquireStarted = Completer<void>();
-    final finishAcquire = Completer<void>();
-    host.onAcquireLease = () async {
-      acquireStarted.complete();
-      await finishAcquire.future;
-    };
-    var operationCalls = 0;
+  test(
+    'pending lease acquisition retries release once after disposal',
+    () async {
+      final host = FakeForegroundHost();
+      final coordinator = makeCoordinator(
+        host,
+        sources_fakes.FakeSourcesApi(),
+        jobs_fakes.FakeJobsApi(),
+      );
+      final acquireStarted = Completer<void>();
+      final finishAcquire = Completer<void>();
+      host.onAcquireLease = () async {
+        acquireStarted.complete();
+        await finishAcquire.future;
+      };
+      final releaseAttempts = <ForegroundExecutionLease>[];
+      host.onReleaseLease = (lease) async {
+        releaseAttempts.add(lease);
+        if (releaseAttempts.length == 1) {
+          throw StateError('synthetic first late-release failure');
+        }
+      };
+      var operationCalls = 0;
 
-    final admission = coordinator.admit(() async {
-      operationCalls++;
-    }, jobRunIdOf: (_) => admittedJobId);
-    await acquireStarted.future;
-    await coordinator.dispose();
-    finishAcquire.complete();
-    await expectLater(admission, throwsA(isA<StateError>()));
+      final admission = coordinator.admit(() async {
+        operationCalls++;
+      }, jobRunIdOf: (_) => admittedJobId);
+      await acquireStarted.future;
+      await coordinator.dispose();
+      finishAcquire.complete();
+      await expectLater(admission, throwsA(isA<StateError>()));
 
-    expect(host.acquireCalls, 1);
-    expect(host.releaseCalls, 1);
-    expect(host.leases, isEmpty);
-    expect(operationCalls, 0);
-  });
+      expect(host.acquireCalls, 1);
+      expect(host.releaseCalls, 2);
+      expect(releaseAttempts, hasLength(2));
+      expect(releaseAttempts[1], same(releaseAttempts[0]));
+      expect(host.releasedLeases, [same(releaseAttempts.first)]);
+      expect(host.leases, isEmpty);
+      expect(operationCalls, 0);
+    },
+  );
+
+  test(
+    'pending lease acquisition surfaces two failed releases after disposal',
+    () async {
+      final host = FakeForegroundHost();
+      final coordinator = makeCoordinator(
+        host,
+        sources_fakes.FakeSourcesApi(),
+        jobs_fakes.FakeJobsApi(),
+      );
+      final acquireStarted = Completer<void>();
+      final finishAcquire = Completer<void>();
+      host.onAcquireLease = () async {
+        acquireStarted.complete();
+        await finishAcquire.future;
+      };
+      final releaseAttempts = <ForegroundExecutionLease>[];
+      final releaseFailure = StateError(
+        'synthetic repeated late-release failure',
+      );
+      host.onReleaseLease = (lease) async {
+        releaseAttempts.add(lease);
+        throw releaseFailure;
+      };
+      var operationCalls = 0;
+
+      final admission = coordinator.admit(() async {
+        operationCalls++;
+      }, jobRunIdOf: (_) => admittedJobId);
+      await acquireStarted.future;
+      await coordinator.dispose();
+      finishAcquire.complete();
+      await expectLater(admission, throwsA(same(releaseFailure)));
+
+      expect(host.acquireCalls, 1);
+      expect(host.releaseCalls, 2);
+      expect(releaseAttempts, hasLength(2));
+      expect(releaseAttempts[1], same(releaseAttempts[0]));
+      expect(host.leases, hasLength(1));
+      expect(operationCalls, 0);
+    },
+  );
 
   test(
     'native host loss cannot bind a provisional lease to a late handle',

@@ -679,8 +679,15 @@ final class ForegroundExecutionCoordinator {
             }
           });
       record.releaseFuture = release;
-      await release;
-      return;
+      try {
+        await release;
+        return;
+      } catch (_) {
+        if (!retryCleanup || record.releaseAttemptCount >= 2) rethrow;
+        // Use the remaining cleanup attempt when this caller started the
+        // release instead of joining an existing release future.
+        continue;
+      }
     }
   }
 

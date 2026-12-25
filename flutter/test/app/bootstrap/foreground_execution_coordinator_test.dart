@@ -2522,6 +2522,146 @@ void main() {
     },
   );
 
+  test('disposal retries its own failed first lease release once', () async {
+    final host = FakeForegroundHost();
+    final jobs = jobs_fakes.FakeJobsApi(
+      activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+    );
+    final coordinator = makeCoordinator(
+      host,
+      sources_fakes.FakeSourcesApi(),
+      jobs,
+    );
+    await admitTestJob(coordinator);
+    final firstLease = host.leases.single;
+    jobs.activeJobs = [
+      jobs_fakes.jobItem(id: activeJobId.value),
+      jobs_fakes.jobItem(id: secondActiveJobId.value),
+    ];
+    await admitTestJob(coordinator, jobRunId: secondActiveJobId);
+    final secondLease = host.leases.last;
+
+    final initialReleaseStarted = Completer<void>();
+    final failInitialRelease = Completer<void>();
+    final retryStarted = Completer<void>();
+    final finishRetry = Completer<void>();
+    final releaseAttempts = <ForegroundExecutionLease>[];
+    var firstLeaseAttempts = 0;
+    host.onReleaseLease = (lease) async {
+      releaseAttempts.add(lease);
+      if (identical(lease, firstLease)) {
+        firstLeaseAttempts++;
+        if (firstLeaseAttempts == 1) {
+          initialReleaseStarted.complete();
+          await failInitialRelease.future;
+          throw StateError('synthetic first disposal release failure');
+        }
+        retryStarted.complete();
+        await finishRetry.future;
+      }
+    };
+
+    var disposalFinished = false;
+    Object? disposalFailure;
+    final disposal = coordinator.dispose().then<void>(
+      (_) => disposalFinished = true,
+      onError: (Object error, StackTrace _) {
+        disposalFailure = error;
+        disposalFinished = true;
+      },
+    );
+    try {
+      await initialReleaseStarted.future;
+      expect(host.leases, [same(firstLease), same(secondLease)]);
+
+      failInitialRelease.complete();
+      await Future.any<void>([retryStarted.future, disposal]);
+
+      expect(retryStarted.isCompleted, isTrue);
+      expect(disposalFinished, isFalse);
+      expect(releaseAttempts, [same(firstLease), same(firstLease)]);
+
+      finishRetry.complete();
+      await disposal;
+
+      expect(disposalFailure, isNull);
+      expect(releaseAttempts, [
+        same(firstLease),
+        same(firstLease),
+        same(secondLease),
+      ]);
+      expect(host.leases, isEmpty);
+    } finally {
+      if (!failInitialRelease.isCompleted) failInitialRelease.complete();
+      if (!finishRetry.isCompleted) finishRetry.complete();
+      await disposal;
+    }
+  });
+
+  test(
+    'disposal surfaces the second release failure and continues other leases',
+    () async {
+      final host = FakeForegroundHost();
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+      );
+      final coordinator = makeCoordinator(
+        host,
+        sources_fakes.FakeSourcesApi(),
+        jobs,
+      );
+      await admitTestJob(coordinator);
+      final firstLease = host.leases.single;
+      jobs.activeJobs = [
+        jobs_fakes.jobItem(id: activeJobId.value),
+        jobs_fakes.jobItem(id: secondActiveJobId.value),
+      ];
+      await admitTestJob(coordinator, jobRunId: secondActiveJobId);
+      final secondLease = host.leases.last;
+
+      final initialReleaseStarted = Completer<void>();
+      final failInitialRelease = Completer<void>();
+      final firstFailure = StateError('synthetic first disposal failure');
+      final retryFailure = StateError('synthetic disposal retry failure');
+      final releaseAttempts = <ForegroundExecutionLease>[];
+      var firstLeaseAttempts = 0;
+      host.onReleaseLease = (lease) async {
+        releaseAttempts.add(lease);
+        if (identical(lease, firstLease)) {
+          firstLeaseAttempts++;
+          if (firstLeaseAttempts == 1) {
+            initialReleaseStarted.complete();
+            await failInitialRelease.future;
+            throw firstFailure;
+          }
+          throw retryFailure;
+        }
+      };
+
+      Object? disposalFailure;
+      final disposal = coordinator.dispose().then<void>(
+        (_) {},
+        onError: (Object error, StackTrace _) => disposalFailure = error,
+      );
+      try {
+        await initialReleaseStarted.future;
+        failInitialRelease.complete();
+        await disposal;
+
+        expect(disposalFailure, same(retryFailure));
+        expect(releaseAttempts, [
+          same(firstLease),
+          same(firstLease),
+          same(secondLease),
+        ]);
+        expect(host.leases, [same(firstLease)]);
+      } finally {
+        if (!failInitialRelease.isCompleted) failInitialRelease.complete();
+        await disposal;
+      }
+    },
+  );
+
   test(
     'disposal joins one retry after an overlapping failed cleanup',
     () async {

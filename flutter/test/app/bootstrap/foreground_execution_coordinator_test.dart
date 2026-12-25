@@ -14,6 +14,11 @@ void main() {
   const activeJobId = JobRunId('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
   const secondActiveJobId = JobRunId('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
 
+  Future<void> admitTestJob(
+    ForegroundExecutionCoordinator coordinator, {
+    JobRunId jobRunId = activeJobId,
+  }) => coordinator.admit(() async {}, jobRunIdOf: (_) => jobRunId);
+
   test('acquires before Add & Scan and retains an admitted lease', () async {
     final host = FakeForegroundHost();
     final sources = sources_fakes.FakeSourcesApi();
@@ -235,8 +240,18 @@ void main() {
         kind: TransportFailureKind.communicationFailed,
       );
     };
-    final jobs = jobs_fakes.FakeJobsApi();
-    final coordinator = makeCoordinator(host, sources, jobs);
+    final jobs = jobs_fakes.FakeJobsApi(
+      activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+    );
+    final reported = <JobRunId>[];
+    final coordinator = makeCoordinator(
+      host,
+      sources,
+      jobs,
+      onHostStop: ({required jobRunIds, required reason}) async {
+        reported.addAll(jobRunIds);
+      },
+    );
 
     await expectLater(
       coordinator.sourcesApi.addLocalLibraryRootAndScan(
@@ -249,7 +264,70 @@ void main() {
     expect(jobs.activeCalls, 1);
     expect(host.acquireCalls, 1);
     expect(host.leases, isEmpty);
+    expect(reported, isEmpty);
+    expect(host.projections.last.activeJobCount, 0);
     await coordinator.dispose();
+  });
+
+  test(
+    'typed nonadmission and duplicate receipt release provisional leases',
+    () async {
+      final host = FakeForegroundHost();
+      final sources = sources_fakes.FakeSourcesApi();
+      const rootId = LibraryRootId('cccccccccccccccccccccccccccccccc');
+      sources.onStartScan = (_) => const StartLibraryScanResult.alreadyScanning(
+        libraryRootId: rootId,
+        activeJobRunId: activeJobId,
+        activeScanRunId: ScanRunId('dddddddddddddddddddddddddddddddd'),
+      );
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+      );
+      final coordinator = makeCoordinator(host, sources, jobs);
+      await admitTestJob(coordinator);
+      final priorLease = host.leases.single;
+
+      final nonadmitted = await coordinator.sourcesApi.startLibraryScan(rootId);
+      expect(nonadmitted, isA<StartLibraryScanResultAlreadyScanning>());
+      expect(host.leases, [same(priorLease)]);
+
+      final duplicate = await coordinator.admit<String>(
+        () async => 'already owned',
+        jobRunIdOf: (_) => activeJobId,
+      );
+      expect(duplicate, 'already owned');
+      expect(host.leases, [same(priorLease)]);
+      expect(host.releasedLeases, hasLength(2));
+      expect(host.projections.last.activeJobCount, 1);
+      await coordinator.dispose();
+    },
+  );
+
+  test('failed host-stop report is not replayed', () async {
+    final host = FakeForegroundHost();
+    final jobs = jobs_fakes.FakeJobsApi(
+      activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+    );
+    var reportCalls = 0;
+    final coordinator = makeCoordinator(
+      host,
+      sources_fakes.FakeSourcesApi(),
+      jobs,
+      onHostStop: ({required jobRunIds, required reason}) async {
+        reportCalls++;
+        throw StateError('synthetic report failure');
+      },
+    );
+    await admitTestJob(coordinator);
+
+    host.emit(const ForegroundExecutionTimedOut());
+    await pumpCoordinator();
+
+    expect(reportCalls, 1);
+    expect(host.releasedLeases, hasLength(1));
+    expect(host.leases, isEmpty);
+    await coordinator.dispose();
+    expect(reportCalls, 1);
   });
 
   test(
@@ -269,6 +347,8 @@ void main() {
           stopReasons.add(reason);
         },
       );
+
+      await admitTestJob(coordinator);
 
       host.emit(const ForegroundExecutionTimedOut());
       await pumpCoordinator();
@@ -379,13 +459,17 @@ void main() {
       final jobs = jobs_fakes.FakeJobsApi(
         activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
       );
+      final reported = <JobRunId>[];
       final coordinator = makeCoordinator(
         host,
         sources_fakes.FakeSourcesApi(),
         jobs,
         events: events,
+        onHostStop: ({required jobRunIds, required reason}) async {
+          reported.addAll(jobRunIds);
+        },
       );
-      await coordinator.admit(() async {});
+      await admitTestJob(coordinator);
       final queuedSnapshot = [jobs_fakes.jobItem(id: activeJobId.value)];
       jobs.activeJobResponses.addAll([queuedSnapshot, queuedSnapshot]);
       final firstReadStarted = Completer<void>();
@@ -454,11 +538,15 @@ void main() {
       final jobs = jobs_fakes.FakeJobsApi(
         activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
       );
+      final reported = <JobRunId>[];
       final coordinator = makeCoordinator(
         host,
         sources_fakes.FakeSourcesApi(),
         jobs,
         events: events,
+        onHostStop: ({required jobRunIds, required reason}) async {
+          reported.addAll(jobRunIds);
+        },
       );
       final firstReadStarted = Completer<void>();
       final finishFirstRead = Completer<void>();
@@ -481,8 +569,10 @@ void main() {
 
       final firstAdmission = coordinator.admit<String>(
         () async => 'first accepted',
+        jobRunIdOf: (_) => activeJobId,
       );
       await firstReadStarted.future;
+      final firstLease = host.leases.single;
       events.emit(
         RuntimeEvent(
           runtimeInstanceId: RuntimeInstanceId(
@@ -506,8 +596,9 @@ void main() {
           jobs_fakes.jobItem(id: secondActiveJobId.value),
         ];
         return 'second accepted';
-      });
+      }, jobRunIdOf: (_) => secondActiveJobId);
       expect(await secondAdmission, 'second accepted');
+      final secondLease = host.leases.last;
       final thirdAdmission = coordinator.admit<String>(() async {
         jobs.activeJobs = [
           jobs_fakes.jobItem(id: activeJobId.value),
@@ -515,15 +606,25 @@ void main() {
           jobs_fakes.jobItem(id: admittedJobId.value),
         ];
         return 'third accepted';
-      });
+      }, jobRunIdOf: (_) => admittedJobId);
       expect(await thirdAdmission, 'third accepted');
+      final thirdLease = host.leases.last;
       expect(jobs.activeCalls, 2);
-      expect(host.leases, hasLength(3));
+      expect(host.leases, [
+        same(firstLease),
+        same(secondLease),
+        same(thirdLease),
+      ]);
       finishFollowUpRead.complete();
       await nextReadStarted.future;
       await pumpCoordinator();
       expect(jobs.activeCalls, 3);
-      expect(host.leases, hasLength(3));
+      expect(host.leases, [
+        same(firstLease),
+        same(secondLease),
+        same(thirdLease),
+      ]);
+      expect(reported, isEmpty);
       await coordinator.dispose();
     },
   );
@@ -590,35 +691,90 @@ void main() {
     },
   );
 
-  test(
-    'active jobs beyond retained leases report loss without acquiring',
-    () async {
-      final host = FakeForegroundHost();
-      final jobs = jobs_fakes.FakeJobsApi(
-        activeJobs: [
-          jobs_fakes.jobItem(id: activeJobId.value),
-          jobs_fakes.jobItem(id: secondActiveJobId.value),
-        ],
-      );
-      final reported = <JobRunId>[];
-      final coordinator = makeCoordinator(
-        host,
-        sources_fakes.FakeSourcesApi(),
-        jobs,
-        onHostStop: ({required jobRunIds, required reason}) async {
-          reported.addAll(jobRunIds);
-          expect(reason, ExecutionHostStopReason.hostLost);
-        },
-      );
+  test('unleased active jobs do not infer execution host loss', () async {
+    final host = FakeForegroundHost();
+    final events = FakeEventsApi();
+    final sources = sources_fakes.FakeSourcesApi();
+    final jobs = jobs_fakes.FakeJobsApi(
+      activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+    );
+    sources.onStartScanAll = (_) => const StartLibraryScanAllResult.admitted(
+      handle: OperationHandle(
+        jobRunId: secondActiveJobId,
+        operationType: 'library_scan',
+      ),
+      admittedRoots: [LibraryRootId('cccccccccccccccccccccccccccccccc')],
+      exclusions: [],
+    );
+    final reported = <JobRunId>[];
+    const replacementUnleasedJobId = JobRunId(
+      'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+    );
+    final coordinator = makeCoordinator(
+      host,
+      sources,
+      jobs,
+      events: events,
+      onHostStop: ({required jobRunIds, required reason}) async {
+        reported.addAll(jobRunIds);
+        expect(reason, ExecutionHostStopReason.hostLost);
+      },
+    );
 
-      host.emit(const ForegroundExecutionHostLost());
-      await pumpCoordinator();
+    await admitTestJob(coordinator);
+    final boundLease = host.leases.single;
+    await coordinator.sourcesApi.startLibraryScanAll(
+      const ScanAllRequestIdentity('raw-scan-all'),
+    );
+    jobs.activeJobs = [
+      jobs_fakes.jobItem(id: activeJobId.value),
+      jobs_fakes.jobItem(id: secondActiveJobId.value),
+      jobs_fakes.jobItem(id: admittedJobId.value),
+    ];
+    events.emit(
+      RuntimeEvent(
+        runtimeInstanceId: RuntimeInstanceId(
+          '11111111111111111111111111111111',
+        ),
+        sequence: BigInt.one,
+        occurredAtMs: BigInt.one,
+        payload: const RuntimeEventPayload.jobStateChanged(
+          jobRunId: secondActiveJobId,
+        ),
+      ),
+    );
+    await pumpCoordinator();
+    expect(host.leases, [same(boundLease)]);
+    expect(host.projections.last.activeJobCount, 1);
 
-      expect(host.acquireCalls, 0);
-      expect(reported, [activeJobId, secondActiveJobId]);
-      await coordinator.dispose();
-    },
-  );
+    jobs.activeJobs = [
+      jobs_fakes.jobItem(id: secondActiveJobId.value),
+      jobs_fakes.jobItem(id: admittedJobId.value),
+      jobs_fakes.jobItem(id: replacementUnleasedJobId.value),
+    ];
+    events.emit(
+      RuntimeEvent(
+        runtimeInstanceId: RuntimeInstanceId(
+          '11111111111111111111111111111111',
+        ),
+        sequence: BigInt.from(2),
+        occurredAtMs: BigInt.from(2),
+        payload: const RuntimeEventPayload.jobStateChanged(
+          jobRunId: activeJobId,
+        ),
+      ),
+    );
+    await pumpCoordinator();
+
+    expect(host.acquireCalls, 1);
+    expect(sources.startScanAllCalls, 1);
+    expect(reported, isEmpty);
+    expect(host.releaseCalls, 1);
+    expect(host.releasedLeases, [same(boundLease)]);
+    expect(host.leases, isEmpty);
+    expect(host.projections.last.activeJobCount, 0);
+    await coordinator.dispose();
+  });
 
   test(
     'host-loss reconciliation preserves a lease admitted during reporting',
@@ -632,14 +788,29 @@ void main() {
       final stopStarted = Completer<void>();
       final finishStop = Completer<void>();
       final followUpReadStarted = Completer<void>();
+      final finishFollowUpRead = Completer<void>();
       final scanStarted = Completer<void>();
+      final admittedLeaseReleased = Completer<void>();
+      ForegroundExecutionLease? initialLease;
       final reported = <JobRunId>[];
       var hostStopCalls = 0;
       jobs.listGate = () async {
-        if (jobs.activeCalls == 3) followUpReadStarted.complete();
+        if (jobs.activeCalls == 4) {
+          followUpReadStarted.complete();
+          await finishFollowUpRead.future;
+        }
+      };
+      host.onLeaseReleased = (lease) {
+        if (lease == initialLease && !admittedLeaseReleased.isCompleted) {
+          admittedLeaseReleased.complete();
+        }
       };
       sources.onStartScan = (_) {
         scanStarted.complete();
+        jobs.activeJobs = [
+          jobs_fakes.jobItem(id: activeJobId.value),
+          jobs_fakes.jobItem(id: admittedJobId.value),
+        ];
         return const StartLibraryScanResult.admitted(
           OperationHandle(
             jobRunId: admittedJobId,
@@ -662,14 +833,28 @@ void main() {
           }
         },
       );
-      await coordinator.admit(() async {});
+      await admitTestJob(coordinator);
       expect(host.leases, hasLength(1));
+      initialLease = host.leases.single;
 
-      // The second active scan has no lease, as with the raw Scan All path.
-      jobs.activeJobs = [
-        jobs_fakes.jobItem(id: activeJobId.value),
-        jobs_fakes.jobItem(id: secondActiveJobId.value),
-      ];
+      jobs.activeJobs = [jobs_fakes.jobItem(id: activeJobId.value)];
+      host.emit(const ForegroundExecutionHostLost());
+      await stopStarted.future;
+
+      final admittedScan = coordinator.sourcesApi.startLibraryScan(
+        const LibraryRootId('cccccccccccccccccccccccccccccccc'),
+      );
+      await scanStarted.future;
+      expect(host.leases, hasLength(2));
+      expect(await admittedScan, isA<StartLibraryScanResultAdmitted>());
+      final admittedLease = host.leases.singleWhere(
+        (lease) => lease != initialLease,
+      );
+      finishStop.complete();
+      await admittedLeaseReleased.future;
+      expect(host.leases, [same(admittedLease)]);
+
+      // Jobs signals an authoritative read after the host loss cleanup.
       events.emit(
         RuntimeEvent(
           runtimeInstanceId: RuntimeInstanceId(
@@ -678,32 +863,142 @@ void main() {
           sequence: BigInt.one,
           occurredAtMs: BigInt.one,
           payload: const RuntimeEventPayload.jobStateChanged(
-            jobRunId: secondActiveJobId,
+            jobRunId: activeJobId,
           ),
         ),
       );
-      await stopStarted.future;
-
-      final admittedScan = coordinator.sourcesApi.startLibraryScan(
-        const LibraryRootId('cccccccccccccccccccccccccccccccc'),
-      );
-      await scanStarted.future;
-      expect(host.leases, hasLength(2));
-      final admittedLease = host.leases.last;
-      jobs.activeJobs = [jobs_fakes.jobItem(id: admittedJobId.value)];
-      finishStop.complete();
-      expect(await admittedScan, isA<StartLibraryScanResultAdmitted>());
       await followUpReadStarted.future;
+      expect(jobs.activeJobs.map((item) => item.jobRunId).toList(), [
+        activeJobId,
+        admittedJobId,
+      ]);
+      expect(host.leases, [same(admittedLease)]);
+      finishFollowUpRead.complete();
       await pumpCoordinator();
 
       expect(hostStopCalls, 1);
-      expect(reported, [activeJobId, secondActiveJobId]);
+      expect(reported, [activeJobId]);
       expect(host.releaseCalls, 1);
       expect(host.leases, [same(admittedLease)]);
       expect(host.projections.last.activeJobCount, 1);
+
+      jobs.activeJobs = [jobs_fakes.jobItem(id: activeJobId.value)];
+      final admittedLeaseReleasedAfterTerminal = Completer<void>();
+      host.onLeaseReleased = (lease) {
+        if (lease == admittedLease &&
+            !admittedLeaseReleasedAfterTerminal.isCompleted) {
+          admittedLeaseReleasedAfterTerminal.complete();
+        }
+      };
+      events.emit(
+        RuntimeEvent(
+          runtimeInstanceId: RuntimeInstanceId(
+            '11111111111111111111111111111111',
+          ),
+          sequence: BigInt.from(2),
+          occurredAtMs: BigInt.from(2),
+          payload: const RuntimeEventPayload.jobStateChanged(
+            jobRunId: admittedJobId,
+          ),
+        ),
+      );
+      await admittedLeaseReleasedAfterTerminal.future;
+      expect(host.releaseCalls, 2);
+      expect(host.leases, isEmpty);
       await coordinator.dispose();
       expect(host.releaseCalls, 2);
       expect(host.leases, isEmpty);
+    },
+  );
+
+  test(
+    'host loss clears every captured owner before waiting for release',
+    () async {
+      final host = FakeForegroundHost();
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+      );
+      final reported = <JobRunId>[];
+      final coordinator = makeCoordinator(
+        host,
+        sources_fakes.FakeSourcesApi(),
+        jobs,
+        onHostStop: ({required jobRunIds, required reason}) async {
+          reported.addAll(jobRunIds);
+        },
+      );
+      await admitTestJob(coordinator);
+      final firstLease = host.leases.single;
+      jobs.activeJobs = [
+        jobs_fakes.jobItem(id: activeJobId.value),
+        jobs_fakes.jobItem(id: secondActiveJobId.value),
+      ];
+      await admitTestJob(coordinator, jobRunId: secondActiveJobId);
+      final secondLease = host.leases.last;
+      final firstReleaseStarted = Completer<void>();
+      final finishFirstRelease = Completer<void>();
+      final secondReleaseStarted = Completer<void>();
+      final failSecondRelease = Completer<void>();
+      final secondReleaseFailed = Completer<void>();
+      var secondReleaseCalls = 0;
+      host.onReleaseLease = (lease) async {
+        if (lease == firstLease) {
+          firstReleaseStarted.complete();
+          await finishFirstRelease.future;
+        } else if (lease == secondLease) {
+          secondReleaseCalls++;
+          if (secondReleaseCalls == 1) {
+            secondReleaseStarted.complete();
+            try {
+              await failSecondRelease.future;
+              throw StateError('synthetic second lease release failure');
+            } finally {
+              secondReleaseFailed.complete();
+            }
+          }
+        }
+      };
+
+      host.emit(const ForegroundExecutionHostLost());
+      await firstReleaseStarted.future;
+      await secondReleaseStarted.future;
+      expect(reported, [activeJobId, secondActiveJobId]);
+      expect(host.leases, [same(firstLease), same(secondLease)]);
+
+      final thirdAdmission = coordinator.admit<String>(() async {
+        jobs.activeJobs = [
+          jobs_fakes.jobItem(id: activeJobId.value),
+          jobs_fakes.jobItem(id: secondActiveJobId.value),
+          jobs_fakes.jobItem(id: admittedJobId.value),
+        ];
+        return 'third accepted';
+      }, jobRunIdOf: (_) => admittedJobId);
+      expect(await thirdAdmission, 'third accepted');
+      final thirdLease = host.leases.last;
+      expect(thirdLease, isNot(same(firstLease)));
+      expect(thirdLease, isNot(same(secondLease)));
+      expect(host.leases, [
+        same(firstLease),
+        same(secondLease),
+        same(thirdLease),
+      ]);
+      expect(jobs.activeCalls, 4);
+      expect(host.projections.last.activeJobCount, 1);
+      expect(reported, [activeJobId, secondActiveJobId]);
+
+      failSecondRelease.complete();
+      await secondReleaseFailed.future;
+      final disposal = coordinator.dispose();
+      await pumpCoordinator();
+      expect(host.releaseCalls, 2);
+      finishFirstRelease.complete();
+      await disposal;
+      expect(host.leases, isEmpty);
+      expect(host.releaseCalls, 4);
+      expect(
+        host.releasedLeases,
+        containsAll([firstLease, secondLease, thirdLease]),
+      );
     },
   );
 
@@ -742,6 +1037,139 @@ void main() {
   );
 
   test(
+    'failed provisional cleanup does not block admission or lose ownership',
+    () async {
+      final host = FakeForegroundHost();
+      final events = FakeEventsApi();
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+      );
+      final coordinator = makeCoordinator(
+        host,
+        sources_fakes.FakeSourcesApi(),
+        jobs,
+        events: events,
+      );
+      await admitTestJob(coordinator);
+      final firstLease = host.leases.single;
+      final firstReleaseStarted = Completer<void>();
+      final finishFirstRelease = Completer<void>();
+      final firstReleaseFailed = Completer<void>();
+      var provisionalReleaseCalls = 0;
+      host.onReleaseLease = (lease) async {
+        if (lease == firstLease) return;
+        provisionalReleaseCalls++;
+        if (provisionalReleaseCalls == 1) {
+          firstReleaseStarted.complete();
+          try {
+            await finishFirstRelease.future;
+            throw StateError('synthetic provisional release failure');
+          } finally {
+            firstReleaseFailed.complete();
+          }
+        }
+      };
+
+      final nonAdmission = coordinator.admit<String>(
+        () async => 'not admitted',
+        jobRunIdOf: (_) => null,
+      );
+      await firstReleaseStarted.future;
+      expect(await nonAdmission, 'not admitted');
+
+      final nextAdmission = coordinator.admit<String>(() async {
+        jobs.activeJobs = [
+          jobs_fakes.jobItem(id: activeJobId.value),
+          jobs_fakes.jobItem(id: secondActiveJobId.value),
+        ];
+        return 'next accepted';
+      }, jobRunIdOf: (_) => secondActiveJobId);
+      expect(await nextAdmission, 'next accepted');
+      final admittedLease = host.leases.last;
+      expect(admittedLease, isNot(same(firstLease)));
+
+      finishFirstRelease.complete();
+      await firstReleaseFailed.future;
+      await pumpCoordinator();
+      events.emit(
+        RuntimeEvent(
+          runtimeInstanceId: RuntimeInstanceId(
+            '11111111111111111111111111111111',
+          ),
+          sequence: BigInt.one,
+          occurredAtMs: BigInt.one,
+          payload: const RuntimeEventPayload.jobStateChanged(
+            jobRunId: secondActiveJobId,
+          ),
+        ),
+      );
+      await pumpCoordinator();
+
+      expect(provisionalReleaseCalls, 2);
+      expect(host.leases, [same(firstLease), same(admittedLease)]);
+      expect(host.releasedLeases, hasLength(1));
+      expect(host.releasedLeases.single, isNot(same(firstLease)));
+      expect(host.projections.last.activeJobCount, 2);
+      await coordinator.dispose();
+    },
+  );
+
+  test('failed stale release still projects surviving bound jobs', () async {
+    final host = FakeForegroundHost();
+    final events = FakeEventsApi();
+    final jobs = jobs_fakes.FakeJobsApi(
+      activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+    );
+    final coordinator = makeCoordinator(
+      host,
+      sources_fakes.FakeSourcesApi(),
+      jobs,
+      events: events,
+    );
+    await admitTestJob(coordinator);
+    final removedLease = host.leases.single;
+    jobs.activeJobs = [
+      jobs_fakes.jobItem(id: activeJobId.value),
+      jobs_fakes.jobItem(id: secondActiveJobId.value),
+    ];
+    await admitTestJob(coordinator, jobRunId: secondActiveJobId);
+    final survivingLease = host.leases.last;
+    var failedFirstRelease = false;
+    host.onReleaseLease = (lease) async {
+      if (lease == removedLease && !failedFirstRelease) {
+        failedFirstRelease = true;
+        throw StateError('synthetic stale lease release failure');
+      }
+    };
+    jobs.activeJobs = [jobs_fakes.jobItem(id: secondActiveJobId.value)];
+
+    void emitStateChange(BigInt sequence, JobRunId jobRunId) {
+      events.emit(
+        RuntimeEvent(
+          runtimeInstanceId: RuntimeInstanceId(
+            '11111111111111111111111111111111',
+          ),
+          sequence: sequence,
+          occurredAtMs: sequence,
+          payload: RuntimeEventPayload.jobStateChanged(jobRunId: jobRunId),
+        ),
+      );
+    }
+
+    emitStateChange(BigInt.one, activeJobId);
+    await pumpCoordinator();
+    expect(host.leases, [same(removedLease), same(survivingLease)]);
+    expect(host.projections.last.activeJobCount, 1);
+
+    emitStateChange(BigInt.from(2), secondActiveJobId);
+    await pumpCoordinator();
+    expect(host.releaseCalls, 2);
+    expect(host.leases, [same(survivingLease)]);
+    expect(host.projections.last.activeJobCount, 1);
+    await coordinator.dispose();
+  });
+
+  test(
     'disposal during accepted cancellation prevents follow-up reads',
     () async {
       final host = FakeForegroundHost();
@@ -757,7 +1185,7 @@ void main() {
           reported.addAll(jobRunIds);
         },
       );
-      await coordinator.admit(() async {});
+      await admitTestJob(coordinator);
       final readsBeforeCancellation = jobs.activeCalls;
       jobs.activeJobResponses.add([jobs_fakes.jobItem(id: activeJobId.value)]);
       final readStarted = Completer<void>();
@@ -800,7 +1228,7 @@ void main() {
 
     final admission = coordinator.admit(() async {
       operationCalls++;
-    });
+    }, jobRunIdOf: (_) => admittedJobId);
     await acquireStarted.future;
     await coordinator.dispose();
     finishAcquire.complete();
@@ -812,6 +1240,92 @@ void main() {
     expect(operationCalls, 0);
   });
 
+  test(
+    'native host loss cannot bind a provisional lease to a late handle',
+    () async {
+      final host = FakeForegroundHost();
+      final refresh = FakeLibraryRefreshApi();
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [jobs_fakes.jobItem(id: admittedJobId.value)],
+      );
+      final coordinator = makeCoordinator(
+        host,
+        sources_fakes.FakeSourcesApi(),
+        jobs,
+        refresh: refresh,
+      );
+      final admissionStarted = Completer<void>();
+      final finishAdmission = Completer<void>();
+      final releaseFinished = Completer<void>();
+      host.onReleaseLease = (_) async {
+        if (!releaseFinished.isCompleted) releaseFinished.complete();
+      };
+      refresh.onRefresh = () async {
+        admissionStarted.complete();
+        await finishAdmission.future;
+        return const OperationHandle(
+          jobRunId: admittedJobId,
+          operationType: 'library_refresh',
+        );
+      };
+
+      final admission = coordinator.refreshApi.refreshLibrary();
+      await admissionStarted.future;
+      expect(host.leases, hasLength(1));
+      host.emit(const ForegroundExecutionHostLost());
+      await releaseFinished.future;
+      finishAdmission.complete();
+
+      expect(await admission, isA<OperationHandle>());
+      expect(host.releaseCalls, 1);
+      expect(host.leases, isEmpty);
+      await coordinator.dispose();
+      expect(host.releaseCalls, 1);
+    },
+  );
+
+  test(
+    'native host loss skips reporting after both active reads fail',
+    () async {
+      final host = FakeForegroundHost();
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+      );
+      var reportCalls = 0;
+      final coordinator = makeCoordinator(
+        host,
+        sources_fakes.FakeSourcesApi(),
+        jobs,
+        onHostStop: ({required jobRunIds, required reason}) async {
+          reportCalls++;
+        },
+      );
+      await admitTestJob(coordinator);
+      final bothReadsFailed = Completer<void>();
+      final releaseFinished = Completer<void>();
+      var failedReads = 0;
+      jobs.listGate = () async {
+        failedReads++;
+        if (failedReads == 2) bothReadsFailed.complete();
+        throw StateError('synthetic active read failure');
+      };
+      host.onReleaseLease = (_) async {
+        releaseFinished.complete();
+      };
+
+      host.emit(const ForegroundExecutionHostLost());
+      await bothReadsFailed.future;
+      await releaseFinished.future;
+      await pumpCoordinator();
+
+      expect(failedReads, 2);
+      expect(reportCalls, 0);
+      expect(host.releaseCalls, 1);
+      expect(host.leases, isEmpty);
+      await coordinator.dispose();
+    },
+  );
+
   test('accepted cancellation survives exhausted Jobs read retries', () async {
     final host = FakeForegroundHost();
     final jobs = jobs_fakes.FakeJobsApi(
@@ -822,7 +1336,7 @@ void main() {
       sources_fakes.FakeSourcesApi(),
       jobs,
     );
-    await coordinator.admit(() async {});
+    await admitTestJob(coordinator);
     final readsBeforeCancellation = jobs.activeCalls;
     jobs.listGate = () async => throw StateError('synthetic read failure');
 
@@ -848,7 +1362,7 @@ void main() {
       jobs,
       events: events,
     );
-    await coordinator.admit(() async {});
+    await admitTestJob(coordinator);
     jobs.activeJobResponses.addAll([
       [jobs_fakes.jobItem(id: activeJobId.value)],
       [],
@@ -920,7 +1434,7 @@ void main() {
         jobs,
         events: events,
       );
-      await coordinator.admit(() async {});
+      await admitTestJob(coordinator);
       jobs.activeJobResponses.addAll([
         [jobs_fakes.jobItem(id: activeJobId.value)],
         [],
@@ -994,12 +1508,12 @@ void main() {
       sources_fakes.FakeSourcesApi(),
       jobs,
     );
-    await coordinator.admit(() async {});
+    await admitTestJob(coordinator);
     jobs.activeJobs = [
       jobs_fakes.jobItem(id: activeJobId.value),
       jobs_fakes.jobItem(id: secondActiveJobId.value),
     ];
-    await coordinator.admit(() async {});
+    await admitTestJob(coordinator, jobRunId: secondActiveJobId);
     expect(host.leases, hasLength(2));
 
     jobs.activeJobs = [jobs_fakes.jobItem(id: secondActiveJobId.value)];
@@ -1026,7 +1540,7 @@ void main() {
         reported.addAll(jobRunIds);
       },
     );
-    await coordinator.admit(() async {});
+    await admitTestJob(coordinator);
 
     final readStarted = Completer<void>();
     final finishRead = Completer<void>();
@@ -1045,7 +1559,7 @@ void main() {
     final admission = coordinator.admit(() async {
       admissionStarted.complete();
       await finishAdmission.future;
-    });
+    }, jobRunIdOf: (_) => secondActiveJobId);
     await admissionStarted.future;
     jobs.activeJobs = [
       jobs_fakes.jobItem(id: activeJobId.value),
@@ -1080,12 +1594,12 @@ void main() {
         reported.addAll(jobRunIds);
       },
     );
-    await coordinator.admit(() async {});
+    await admitTestJob(coordinator);
     jobs.activeJobs = [
       jobs_fakes.jobItem(id: activeJobId.value),
       jobs_fakes.jobItem(id: secondActiveJobId.value),
     ];
-    await coordinator.admit(() async {});
+    await admitTestJob(coordinator, jobRunId: secondActiveJobId);
     jobs.activeJobs = [jobs_fakes.jobItem(id: activeJobId.value)];
 
     final releaseStarted = Completer<void>();
@@ -1125,7 +1639,7 @@ void main() {
         jobs_fakes.jobItem(id: admittedJobId.value),
       ];
       admissionStateUpdated.complete();
-    });
+    }, jobRunIdOf: (_) => admittedJobId);
     await admissionStateUpdated.future;
     finishRelease.complete();
     await followUpReadStarted.future;
@@ -1134,6 +1648,73 @@ void main() {
     expect(host.leases, hasLength(2));
     expect(reported, isEmpty);
     await coordinator.dispose();
+    expect(host.leases, isEmpty);
+  });
+
+  test('disposal skips a lease released while waiting on another', () async {
+    final host = FakeForegroundHost();
+    final events = FakeEventsApi();
+    final jobs = jobs_fakes.FakeJobsApi(
+      activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+    );
+    final coordinator = makeCoordinator(
+      host,
+      sources_fakes.FakeSourcesApi(),
+      jobs,
+      events: events,
+    );
+    await admitTestJob(coordinator);
+    final firstLease = host.leases.single;
+    jobs.activeJobs = [
+      jobs_fakes.jobItem(id: activeJobId.value),
+      jobs_fakes.jobItem(id: secondActiveJobId.value),
+    ];
+    await admitTestJob(coordinator, jobRunId: secondActiveJobId);
+    final secondLease = host.leases.last;
+    jobs.activeJobs = [];
+
+    final firstReleaseStarted = Completer<void>();
+    final finishFirstRelease = Completer<void>();
+    final secondReleaseStarted = Completer<void>();
+    final finishSecondRelease = Completer<void>();
+    final secondLeaseReleased = Completer<void>();
+    host.onReleaseLease = (lease) async {
+      if (lease == firstLease) {
+        firstReleaseStarted.complete();
+        await finishFirstRelease.future;
+      } else if (lease == secondLease) {
+        secondReleaseStarted.complete();
+        await finishSecondRelease.future;
+      }
+    };
+    host.onLeaseReleased = (lease) {
+      if (lease == secondLease && !secondLeaseReleased.isCompleted) {
+        secondLeaseReleased.complete();
+      }
+    };
+    events.emit(
+      RuntimeEvent(
+        runtimeInstanceId: RuntimeInstanceId(
+          '11111111111111111111111111111111',
+        ),
+        sequence: BigInt.one,
+        occurredAtMs: BigInt.one,
+        payload: const RuntimeEventPayload.jobStateChanged(
+          jobRunId: activeJobId,
+        ),
+      ),
+    );
+    await firstReleaseStarted.future;
+    await secondReleaseStarted.future;
+
+    final disposal = coordinator.dispose();
+    finishSecondRelease.complete();
+    await secondLeaseReleased.future;
+    expect(host.releaseCalls, 2);
+    finishFirstRelease.complete();
+    await disposal;
+
+    expect(host.releaseCalls, 2);
     expect(host.leases, isEmpty);
   });
 
@@ -1151,22 +1732,17 @@ void main() {
         jobs,
         events: events,
       );
-      await coordinator.admit(() async {});
+      await admitTestJob(coordinator);
       jobs.activeJobs = [];
 
       final firstReleaseStarted = Completer<void>();
       final finishFirstRelease = Completer<void>();
-      final secondReleaseStarted = Completer<void>();
-      final finishSecondRelease = Completer<void>();
       var releaseCalls = 0;
       host.onReleaseLease = (_) async {
         releaseCalls++;
         if (releaseCalls == 1) {
           firstReleaseStarted.complete();
           await finishFirstRelease.future;
-        } else if (releaseCalls == 2) {
-          secondReleaseStarted.complete();
-          await finishSecondRelease.future;
         }
       };
       events.emit(
@@ -1184,16 +1760,206 @@ void main() {
       await firstReleaseStarted.future;
 
       final disposal = coordinator.dispose();
-      await secondReleaseStarted.future;
       finishFirstRelease.complete();
-      finishSecondRelease.complete();
       await disposal;
       await pumpCoordinator();
+
+      expect(releaseCalls, 1);
+      expect(host.leases, isEmpty);
+    },
+  );
+
+  test(
+    'disposal joins one retry after an overlapping failed cleanup',
+    () async {
+      final host = FakeForegroundHost();
+      final events = FakeEventsApi();
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+      );
+      final coordinator = makeCoordinator(
+        host,
+        sources_fakes.FakeSourcesApi(),
+        jobs,
+        events: events,
+      );
+      await admitTestJob(coordinator);
+      jobs.activeJobs = [];
+      final releaseStarted = Completer<void>();
+      final failFirstRelease = Completer<void>();
+      final retryStarted = Completer<void>();
+      final finishRetry = Completer<void>();
+      final handoffReadStarted = Completer<void>();
+      jobs.listGate = () async {
+        if (jobs.activeCalls == 3 && !handoffReadStarted.isCompleted) {
+          handoffReadStarted.complete();
+        }
+      };
+      var releaseCalls = 0;
+      host.onReleaseLease = (_) async {
+        releaseCalls++;
+        if (releaseCalls == 1) {
+          releaseStarted.complete();
+          await failFirstRelease.future;
+          throw StateError('synthetic release failure');
+        }
+        if (releaseCalls == 2) {
+          retryStarted.complete();
+          await finishRetry.future;
+        }
+      };
+      events.emit(
+        RuntimeEvent(
+          runtimeInstanceId: RuntimeInstanceId(
+            '11111111111111111111111111111111',
+          ),
+          sequence: BigInt.one,
+          occurredAtMs: BigInt.one,
+          payload: const RuntimeEventPayload.jobStateChanged(
+            jobRunId: activeJobId,
+          ),
+        ),
+      );
+      await releaseStarted.future;
+
+      events.emit(
+        RuntimeEvent(
+          runtimeInstanceId: RuntimeInstanceId(
+            '11111111111111111111111111111111',
+          ),
+          sequence: BigInt.from(2),
+          occurredAtMs: BigInt.from(2),
+          payload: const RuntimeEventPayload.jobStateChanged(
+            jobRunId: activeJobId,
+          ),
+        ),
+      );
+      await pumpCoordinator();
+
+      failFirstRelease.complete();
+      await handoffReadStarted.future;
+      await pumpCoordinator();
+      events.emit(
+        RuntimeEvent(
+          runtimeInstanceId: RuntimeInstanceId(
+            '11111111111111111111111111111111',
+          ),
+          sequence: BigInt.from(3),
+          occurredAtMs: BigInt.from(3),
+          payload: const RuntimeEventPayload.jobStateChanged(
+            jobRunId: activeJobId,
+          ),
+        ),
+      );
+      await retryStarted.future;
+
+      var disposalFinished = false;
+      final disposal = coordinator.dispose().whenComplete(() {
+        disposalFinished = true;
+      });
+      await pumpCoordinator();
+      expect(releaseCalls, 2);
+      expect(disposalFinished, isFalse);
+
+      finishRetry.complete();
+      await disposal;
 
       expect(releaseCalls, 2);
       expect(host.leases, isEmpty);
     },
   );
+
+  test('disposal does not repeat a failed joined retry', () async {
+    final host = FakeForegroundHost();
+    final events = FakeEventsApi();
+    final jobs = jobs_fakes.FakeJobsApi(
+      activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+    );
+    final coordinator = makeCoordinator(
+      host,
+      sources_fakes.FakeSourcesApi(),
+      jobs,
+      events: events,
+    );
+    await admitTestJob(coordinator);
+    final lease = host.leases.single;
+    jobs.activeJobs = [];
+    final firstReleaseStarted = Completer<void>();
+    final failFirstRelease = Completer<void>();
+    final retryStarted = Completer<void>();
+    final failRetry = Completer<void>();
+    final handoffReadStarted = Completer<void>();
+    jobs.listGate = () async {
+      if (jobs.activeCalls == 3 && !handoffReadStarted.isCompleted) {
+        handoffReadStarted.complete();
+      }
+    };
+    var releaseCalls = 0;
+    host.onReleaseLease = (_) async {
+      releaseCalls++;
+      if (releaseCalls == 1) {
+        firstReleaseStarted.complete();
+        await failFirstRelease.future;
+        throw StateError('synthetic initial release failure');
+      }
+      if (releaseCalls == 2) {
+        retryStarted.complete();
+        await failRetry.future;
+        throw StateError('synthetic retry release failure');
+      }
+    };
+
+    events.emit(
+      RuntimeEvent(
+        runtimeInstanceId: RuntimeInstanceId(
+          '11111111111111111111111111111111',
+        ),
+        sequence: BigInt.one,
+        occurredAtMs: BigInt.one,
+        payload: const RuntimeEventPayload.jobStateChanged(
+          jobRunId: activeJobId,
+        ),
+      ),
+    );
+    await firstReleaseStarted.future;
+    events.emit(
+      RuntimeEvent(
+        runtimeInstanceId: RuntimeInstanceId(
+          '11111111111111111111111111111111',
+        ),
+        sequence: BigInt.from(2),
+        occurredAtMs: BigInt.from(2),
+        payload: const RuntimeEventPayload.jobStateChanged(
+          jobRunId: activeJobId,
+        ),
+      ),
+    );
+    await pumpCoordinator();
+    failFirstRelease.complete();
+    await handoffReadStarted.future;
+    await pumpCoordinator();
+    events.emit(
+      RuntimeEvent(
+        runtimeInstanceId: RuntimeInstanceId(
+          '11111111111111111111111111111111',
+        ),
+        sequence: BigInt.from(3),
+        occurredAtMs: BigInt.from(3),
+        payload: const RuntimeEventPayload.jobStateChanged(
+          jobRunId: activeJobId,
+        ),
+      ),
+    );
+    await retryStarted.future;
+
+    final disposal = coordinator.dispose();
+    await pumpCoordinator();
+    failRetry.complete();
+    await expectLater(disposal, throwsA(isA<StateError>()));
+
+    expect(releaseCalls, 2);
+    expect(host.leases, [same(lease)]);
+  });
 
   test('terminal authoritative state releases the final lease', () async {
     final host = FakeForegroundHost();
@@ -1268,10 +2034,12 @@ Future<void> pumpCoordinator() async {
 final class FakeForegroundHost implements ForegroundExecutionHostApi {
   final controller = StreamController<ForegroundExecutionHostEvent>.broadcast();
   final leases = <ForegroundExecutionLease>[];
+  final releasedLeases = <ForegroundExecutionLease>[];
   final projections = <ForegroundExecutionProjection>[];
   Object? acquireFailure;
   Future<void> Function()? onAcquireLease;
   Future<void> Function(ForegroundExecutionLease lease)? onReleaseLease;
+  void Function(ForegroundExecutionLease lease)? onLeaseReleased;
   int acquireCalls = 0;
   int releaseCalls = 0;
   int _nextLease = 1;
@@ -1295,6 +2063,8 @@ final class FakeForegroundHost implements ForegroundExecutionHostApi {
     releaseCalls++;
     await onReleaseLease?.call(lease);
     leases.remove(lease);
+    releasedLeases.add(lease);
+    onLeaseReleased?.call(lease);
   }
 
   @override

@@ -83,6 +83,8 @@ final class ForegroundExecutionCoordinator {
   Future<void>? _reconciliation;
   // A trigger during a read requests another authoritative job list afterward.
   bool _reconciliationPending = false;
+  // Pending reads retry cleanup only when one of their triggers requested it.
+  bool _reconciliationPendingRetryCleanupRecords = false;
   // If a queued read fails, allow one final pass to check durable state.
   bool _reconciliationPendingFailureFallback = false;
   // Admissions do not wait for a queued background read to finish.
@@ -277,7 +279,24 @@ final class ForegroundExecutionCoordinator {
       // An exhausted read cannot authorize a stop for any job ID.
     } finally {
       await _invalidateLeasesAfterHostStop(leasesAtHostStop);
+      _scheduleReconciliationAfterHostStop();
     }
+  }
+
+  void _scheduleReconciliationAfterHostStop() {
+    final hasBoundLease = _leases.any(
+      (record) => !record.cleanupOnly && record.jobRunId != null,
+    );
+    if (_disposed || !hasBoundLease) return;
+
+    // A failed host-stop report may leave no Jobs event to refresh surviving owners.
+    unawaited(
+      _reconcileSerialized(
+        waitForBackgroundHandoff: false,
+        isBackgroundHandoff: true,
+        retryCleanupRecords: false,
+      ).catchError((_) {}),
+    );
   }
 
   /// Coalesces active-job reads and schedules follow-up reads after each pass.
@@ -294,6 +313,7 @@ final class ForegroundExecutionCoordinator {
     final existing = _reconciliation;
     if (existing != null) {
       _reconciliationPending = true;
+      _reconciliationPendingRetryCleanupRecords |= retryCleanupRecords;
       _reconciliationPendingFailureFallback = true;
       if (_reconciliationIsBackgroundHandoff && !waitForBackgroundHandoff) {
         return;
@@ -301,16 +321,23 @@ final class ForegroundExecutionCoordinator {
       return existing;
     }
     final pendingFailureFallback = _reconciliationPendingFailureFallback;
+    final pendingRetryCleanupRecords =
+        _reconciliationPendingRetryCleanupRecords;
     _reconciliationPending = false;
+    _reconciliationPendingRetryCleanupRecords = false;
     _reconciliationPendingFailureFallback = false;
+    final retryCleanupForOperation =
+        retryCleanupRecords || pendingRetryCleanupRecords;
     final allowFailureFallback =
         retryOnceAfterFailure || pendingFailureFallback;
     _reconciliationIsBackgroundHandoff = isBackgroundHandoff;
     final operation = Future<void>.value().then((_) async {
       if (_disposed) return;
-      if (retryCleanupRecords) await _retryCleanupRecords();
+      if (retryCleanupForOperation) await _retryCleanupRecords();
       if (_disposed) return;
-      await _reconcileWithOneQueryRetry();
+      await _reconcileWithOneQueryRetry(
+        retryCleanupRecords: retryCleanupForOperation,
+      );
     });
     _reconciliation = operation;
     try {
@@ -318,6 +345,7 @@ final class ForegroundExecutionCoordinator {
     } catch (error, stackTrace) {
       if (allowFailureFallback && !_disposed && _leases.isNotEmpty) {
         _reconciliationPending = true;
+        _reconciliationPendingRetryCleanupRecords |= retryCleanupForOperation;
       }
       Error.throwWithStackTrace(error, stackTrace);
     } finally {
@@ -330,8 +358,10 @@ final class ForegroundExecutionCoordinator {
             _leases.isNotEmpty &&
             _admissionsInFlight == 0;
         final retryHandoffAfterFailure = _reconciliationPendingFailureFallback;
+        final retryCleanupOnHandoff = _reconciliationPendingRetryCleanupRecords;
         if (handoffPendingDemand || _disposed || _leases.isEmpty) {
           _reconciliationPending = false;
+          _reconciliationPendingRetryCleanupRecords = false;
           _reconciliationPendingFailureFallback = false;
         }
         if (handoffPendingDemand) {
@@ -340,6 +370,7 @@ final class ForegroundExecutionCoordinator {
               waitForBackgroundHandoff: false,
               isBackgroundHandoff: true,
               retryOnceAfterFailure: retryHandoffAfterFailure,
+              retryCleanupRecords: retryCleanupOnHandoff,
             ).catchError((_) {}),
           );
         }
@@ -347,13 +378,16 @@ final class ForegroundExecutionCoordinator {
     }
   }
 
-  Future<void> _reconcileWithOneQueryRetry() async {
+  Future<void> _reconcileWithOneQueryRetry({
+    required bool retryCleanupRecords,
+  }) async {
     final admissionGeneration = _admissionGeneration;
     final admissionWasInFlight = _admissionsInFlight > 0;
     final active = await _readActiveWithOneQueryRetry();
     if (_disposed) return;
     if (admissionWasInFlight || admissionGeneration != _admissionGeneration) {
       _reconciliationPending = true;
+      _reconciliationPendingRetryCleanupRecords |= retryCleanupRecords;
       return;
     }
     await _applyAuthoritativeActiveJobs(active);

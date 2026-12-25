@@ -330,6 +330,311 @@ void main() {
     expect(reportCalls, 1);
   });
 
+  test('failed host-stop report reconciles a surviving bound owner', () async {
+    final host = FakeForegroundHost();
+    final jobs = jobs_fakes.FakeJobsApi(
+      activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+    );
+    final sources = sources_fakes.FakeSourcesApi();
+    final stopStarted = Completer<void>();
+    final finishStop = Completer<void>();
+    final followUpReadStarted = Completer<void>();
+    final finishFollowUpRead = Completer<void>();
+    final reportedBatches = <List<JobRunId>>[];
+    var hostStopCalls = 0;
+    jobs.listGate = () async {
+      if (jobs.activeCalls == 4) {
+        followUpReadStarted.complete();
+        await finishFollowUpRead.future;
+      }
+    };
+    sources.onStartScan = (_) {
+      jobs.activeJobs = [
+        jobs_fakes.jobItem(id: activeJobId.value),
+        jobs_fakes.jobItem(id: admittedJobId.value),
+      ];
+      return const StartLibraryScanResult.admitted(
+        OperationHandle(jobRunId: admittedJobId, operationType: 'library_scan'),
+      );
+    };
+    final coordinator = makeCoordinator(
+      host,
+      sources,
+      jobs,
+      onHostStop: ({required jobRunIds, required reason}) async {
+        hostStopCalls++;
+        reportedBatches.add(List<JobRunId>.of(jobRunIds));
+        expect(reason, ExecutionHostStopReason.hostLost);
+        stopStarted.complete();
+        await finishStop.future;
+        throw StateError('synthetic report failure');
+      },
+    );
+    await admitTestJob(coordinator);
+    final invalidatedLease = host.leases.single;
+
+    host.emit(const ForegroundExecutionHostLost());
+    await stopStarted.future;
+    final admitted = await coordinator.sourcesApi.startLibraryScan(
+      const LibraryRootId('cccccccccccccccccccccccccccccccc'),
+    );
+    expect(admitted, isA<StartLibraryScanResultAdmitted>());
+    final survivingLease = host.leases.singleWhere(
+      (lease) => lease != invalidatedLease,
+    );
+    expect(host.projections.last.activeJobCount, 2);
+
+    finishStop.complete();
+    await followUpReadStarted.future;
+    expect(jobs.activeCalls, 4);
+    expect(reportedBatches, [
+      <JobRunId>[activeJobId],
+    ]);
+    expect(host.releasedLeases, [same(invalidatedLease)]);
+    expect(host.leases, [same(survivingLease)]);
+
+    // A remains active, but only B still owns a foreground lease.
+    finishFollowUpRead.complete();
+    await pumpCoordinator();
+    expect(jobs.activeCalls, 4);
+    expect(hostStopCalls, 1);
+    expect(reportedBatches, [
+      <JobRunId>[activeJobId],
+    ]);
+    expect(host.leases, [same(survivingLease)]);
+    expect(host.projections.last.activeJobCount, 1);
+    await coordinator.dispose();
+  });
+
+  test(
+    'host-stop refresh does not retry unrelated failed lease cleanup',
+    () async {
+      final host = FakeForegroundHost();
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+      );
+      final sources = sources_fakes.FakeSourcesApi();
+      final stopStarted = Completer<void>();
+      final finishStop = Completer<void>();
+      final admissionReadStarted = Completer<void>();
+      final finishAdmissionRead = Completer<void>();
+      final followUpReadStarted = Completer<void>();
+      final finishFollowUpRead = Completer<void>();
+      final firstReleaseFailed = Completer<void>();
+      var reportCalls = 0;
+      var initialReleaseAttempts = 0;
+      ForegroundExecutionLease? invalidatedLease;
+      jobs.listGate = () async {
+        if (jobs.activeCalls == 3) {
+          admissionReadStarted.complete();
+          await finishAdmissionRead.future;
+        } else if (jobs.activeCalls == 4) {
+          followUpReadStarted.complete();
+          await finishFollowUpRead.future;
+        }
+      };
+      sources.onStartScan = (_) {
+        jobs.activeJobs = [
+          jobs_fakes.jobItem(id: activeJobId.value),
+          jobs_fakes.jobItem(id: admittedJobId.value),
+        ];
+        return const StartLibraryScanResult.admitted(
+          OperationHandle(
+            jobRunId: admittedJobId,
+            operationType: 'library_scan',
+          ),
+        );
+      };
+      host.onReleaseLease = (lease) async {
+        if (lease == invalidatedLease) {
+          initialReleaseAttempts++;
+          if (initialReleaseAttempts == 1) {
+            firstReleaseFailed.complete();
+            throw StateError('synthetic first release failure');
+          }
+        }
+      };
+      final coordinator = makeCoordinator(
+        host,
+        sources,
+        jobs,
+        onHostStop: ({required jobRunIds, required reason}) async {
+          reportCalls++;
+          stopStarted.complete();
+          await finishStop.future;
+        },
+      );
+      await admitTestJob(coordinator);
+      invalidatedLease = host.leases.single;
+
+      host.emit(const ForegroundExecutionHostLost());
+      await stopStarted.future;
+      final admittedScan = coordinator.sourcesApi.startLibraryScan(
+        const LibraryRootId('cccccccccccccccccccccccccccccccc'),
+      );
+      await admissionReadStarted.future;
+      final survivingLease = host.leases.singleWhere(
+        (lease) => lease != invalidatedLease,
+      );
+
+      finishStop.complete();
+      await firstReleaseFailed.future;
+      await pumpCoordinator();
+      expect(initialReleaseAttempts, 1);
+
+      finishAdmissionRead.complete();
+      await followUpReadStarted.future;
+      expect(await admittedScan, isA<StartLibraryScanResultAdmitted>());
+      expect(jobs.activeCalls, 4);
+      expect(reportCalls, 1);
+      expect(initialReleaseAttempts, 1);
+      expect(host.leases, [same(invalidatedLease), same(survivingLease)]);
+
+      finishFollowUpRead.complete();
+      await pumpCoordinator();
+      expect(initialReleaseAttempts, 1);
+      expect(host.leases, [same(invalidatedLease), same(survivingLease)]);
+
+      await coordinator.dispose();
+      expect(initialReleaseAttempts, 2);
+      expect(host.leases, isEmpty);
+    },
+  );
+
+  test(
+    'disposal during host-stop follow-up suppresses its late projection',
+    () async {
+      final host = FakeForegroundHost();
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+      );
+      final sources = sources_fakes.FakeSourcesApi();
+      final stopStarted = Completer<void>();
+      final finishStop = Completer<void>();
+      final followUpReadStarted = Completer<void>();
+      final finishFollowUpRead = Completer<void>();
+      final reportedBatches = <List<JobRunId>>[];
+      jobs.listGate = () async {
+        if (jobs.activeCalls == 4) {
+          followUpReadStarted.complete();
+          await finishFollowUpRead.future;
+        }
+      };
+      sources.onStartScan = (_) {
+        jobs.activeJobs = [
+          jobs_fakes.jobItem(id: activeJobId.value),
+          jobs_fakes.jobItem(id: admittedJobId.value),
+        ];
+        return const StartLibraryScanResult.admitted(
+          OperationHandle(
+            jobRunId: admittedJobId,
+            operationType: 'library_scan',
+          ),
+        );
+      };
+      final coordinator = makeCoordinator(
+        host,
+        sources,
+        jobs,
+        onHostStop: ({required jobRunIds, required reason}) async {
+          reportedBatches.add(List<JobRunId>.of(jobRunIds));
+          stopStarted.complete();
+          await finishStop.future;
+        },
+      );
+      await admitTestJob(coordinator);
+
+      host.emit(const ForegroundExecutionHostLost());
+      await stopStarted.future;
+      final admitted = await coordinator.sourcesApi.startLibraryScan(
+        const LibraryRootId('cccccccccccccccccccccccccccccccc'),
+      );
+      expect(admitted, isA<StartLibraryScanResultAdmitted>());
+      final survivingLease = host.leases.last;
+      finishStop.complete();
+      await followUpReadStarted.future;
+
+      await coordinator.dispose();
+      expect(host.leases, isEmpty);
+      expect(host.releasedLeases, contains(same(survivingLease)));
+      const replacementProjection = ForegroundExecutionProjection(
+        activeJobCount: 7,
+      );
+      await host.updateProjection(replacementProjection);
+      final projectionCountAfterReplacement = host.projections.length;
+
+      finishFollowUpRead.complete();
+      await pumpCoordinator();
+      expect(host.projections, hasLength(projectionCountAfterReplacement));
+      expect(host.projections.last, same(replacementProjection));
+      expect(reportedBatches, [
+        <JobRunId>[activeJobId],
+      ]);
+      expect(host.leases, isEmpty);
+    },
+  );
+
+  test('exhausted host-stop follow-up reads retain surviving leases', () async {
+    final host = FakeForegroundHost();
+    final jobs = jobs_fakes.FakeJobsApi(
+      activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+    );
+    final sources = sources_fakes.FakeSourcesApi();
+    final stopStarted = Completer<void>();
+    final finishStop = Completer<void>();
+    final exhaustedReads = Completer<void>();
+    final reportedBatches = <List<JobRunId>>[];
+    jobs.listGate = () async {
+      if (jobs.activeCalls >= 4) {
+        if (jobs.activeCalls == 5) exhaustedReads.complete();
+        throw StateError('synthetic Jobs read failure');
+      }
+    };
+    sources.onStartScan = (_) {
+      jobs.activeJobs = [
+        jobs_fakes.jobItem(id: activeJobId.value),
+        jobs_fakes.jobItem(id: admittedJobId.value),
+      ];
+      return const StartLibraryScanResult.admitted(
+        OperationHandle(jobRunId: admittedJobId, operationType: 'library_scan'),
+      );
+    };
+    final coordinator = makeCoordinator(
+      host,
+      sources,
+      jobs,
+      onHostStop: ({required jobRunIds, required reason}) async {
+        reportedBatches.add(List<JobRunId>.of(jobRunIds));
+        stopStarted.complete();
+        await finishStop.future;
+        throw StateError('synthetic report failure');
+      },
+    );
+    await admitTestJob(coordinator);
+    final invalidatedLease = host.leases.single;
+
+    host.emit(const ForegroundExecutionHostLost());
+    await stopStarted.future;
+    final admitted = await coordinator.sourcesApi.startLibraryScan(
+      const LibraryRootId('cccccccccccccccccccccccccccccccc'),
+    );
+    expect(admitted, isA<StartLibraryScanResultAdmitted>());
+    final survivingLease = host.leases.singleWhere(
+      (lease) => lease != invalidatedLease,
+    );
+    finishStop.complete();
+    await exhaustedReads.future;
+    await pumpCoordinator();
+
+    expect(jobs.activeCalls, 5);
+    expect(reportedBatches, [
+      <JobRunId>[activeJobId],
+    ]);
+    expect(host.releasedLeases, [same(invalidatedLease)]);
+    expect(host.leases, [same(survivingLease)]);
+    await coordinator.dispose();
+  });
+
   test(
     'disposal stops host-stop batches and suppresses late projection',
     () async {

@@ -13,12 +13,13 @@ final class FakeJobsApi implements JobsApi {
        details = details ?? {};
 
   List<JobListItem> activeJobs;
+  final List<List<JobListItem>> activeJobResponses = [];
   List<JobListItem> recentJobs;
   Map<JobRunId, JobDetail> details;
   Object? listFailure;
   Future<void> Function()? listGate;
   Object? detailFailure;
-  CancelJobResult Function(JobRunId jobRunId)? onCancel;
+  FutureOr<CancelJobResult> Function(JobRunId jobRunId)? onCancel;
   RetryJobResult Function(JobRunId jobRunId)? onRetry;
   LibraryRootScanAdmission? Function(LibraryRootId libraryRootId)?
   onRootScanAdmission;
@@ -38,6 +39,9 @@ final class FakeJobsApi implements JobsApi {
   @override
   Future<JobSummaryPage> listActiveJobs() async {
     activeCalls++;
+    final snapshot = activeJobResponses.isEmpty
+        ? activeJobs
+        : activeJobResponses.removeAt(0);
     final gate = listGate;
     if (gate != null) await gate();
     final failure = listFailure;
@@ -45,7 +49,7 @@ final class FakeJobsApi implements JobsApi {
       listFailure = null;
       throw failure;
     }
-    return JobSummaryPage(items: activeJobs, totalCount: activeJobs.length);
+    return JobSummaryPage(items: snapshot, totalCount: snapshot.length);
   }
 
   @override

@@ -1,6 +1,7 @@
 //! Typed SQLite adapters for Slice 002 job, scan, admission-target, and
 //! source-entry state.
 
+use argus_application::BackgroundOperationStopReason;
 use argus_application::{
     ActiveScanOwnership, ApplicationError, ApplicationPortError, ArchitectureClass,
     DiagnosticStage, ErrorCode, FailureRole, GameId, JobControlAvailability, JobDetail,
@@ -297,6 +298,44 @@ impl JobRunRepository for SqliteJobRunRepository<'_, '_> {
             )
             .map_err(map_persistence_operation_error)?;
         Ok(Some(changed == 1))
+    }
+
+    fn finish_queued_before_execution(
+        &mut self,
+        job_run_id: JobRunId,
+        reason: BackgroundOperationStopReason,
+        timestamp_ms: i64,
+    ) -> Result<Option<BackgroundOperationStopReason>, PersistenceError> {
+        use BackgroundOperationStopReason::CancellationRequested;
+
+        // A cancellation may have committed before its notification reached
+        // the manager. Shutdown can also request a stop without setting the flag.
+        self.work
+            .transaction_mut()?
+            .query_row(
+                "UPDATE job_run
+                 SET state = CASE WHEN cancellation_requested = 1 OR ?1
+                                  THEN 'cancelled' ELSE 'failed' END,
+                     completed_at = ?2,
+                     terminal_error_code = NULL,
+                     terminal_safe_context = NULL
+                 WHERE job_run_id = ?3 AND state = 'queued'
+                 RETURNING state = 'cancelled'",
+                rusqlite::params![
+                    reason == CancellationRequested,
+                    timestamp_ms,
+                    job_run_id.to_string()
+                ],
+                |row| {
+                    Ok(if row.get::<_, bool>(0)? {
+                        CancellationRequested
+                    } else {
+                        reason
+                    })
+                },
+            )
+            .optional()
+            .map_err(map_persistence_operation_error)
     }
 
     fn set_state(
@@ -2024,11 +2063,15 @@ fn read_stale_operation_jobs(
         .prepare(
             "SELECT job_run_id, operation_type, state, cancellation_requested
              FROM job_run
-             WHERE operation_type IN (
-                 'library_scan', 'library_refresh', 'game_refresh',
-                 'library_resolution_refresh'
-             )
-               AND state IN ('queued', 'preparing', 'running')
+             WHERE (state IN ('queued', 'preparing', 'running')
+                    AND operation_type IN (
+                        'library_scan', 'library_refresh', 'game_refresh',
+                        'library_resolution_refresh'
+                    ))
+                OR (operation_type IN ('library_scan', 'library_refresh')
+                    AND job_run_id IN (
+                        SELECT job_run_id FROM scan_run WHERE status = 'running'
+                    ))
              ORDER BY created_at ASC, job_run_id ASC",
         )
         .map_err(map_persistence_operation_error)?;

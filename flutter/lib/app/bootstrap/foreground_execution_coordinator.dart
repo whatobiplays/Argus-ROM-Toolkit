@@ -74,10 +74,22 @@ final class ForegroundExecutionCoordinator {
   final EventsApi _events;
   final ForegroundExecutionHostApi? _host;
   final FrbExecutionHostControl _executionHostControl;
-  final List<ForegroundExecutionLease> _leases = [];
+  final List<_ForegroundLeaseRecord> _leases = [];
   final Map<JobRunId, Future<void>> _cancellationInFlight = {};
   Future<void> _admissionTail = Future<void>.value();
+  // Admission overlap requests a follow-up, but a complete snapshot can still
+  // retire bindings that existed before its read began.
+  int _admissionsInFlight = 0;
+  int _admissionGeneration = 0;
   Future<void>? _reconciliation;
+  // A trigger during a read requests another authoritative job list afterward.
+  bool _reconciliationPending = false;
+  // Pending reads retry cleanup only when one of their triggers requested it.
+  bool _reconciliationPendingRetryCleanupRecords = false;
+  // If a queued read fails, allow one final pass to check durable state.
+  bool _reconciliationPendingFailureFallback = false;
+  // Admissions do not wait for a queued background read to finish.
+  bool _reconciliationIsBackgroundHandoff = false;
   StreamSubscription<ForegroundExecutionHostEvent>? _hostEventsSubscription;
   StreamSubscription<RuntimeEvent>? _runtimeEventsSubscription;
   bool _disposed = false;
@@ -103,7 +115,10 @@ final class ForegroundExecutionCoordinator {
     await _releaseAllLeases();
   }
 
-  Future<T> admit<T>(Future<T> Function() operation) async {
+  Future<T> admit<T>(
+    Future<T> Function() operation, {
+    required JobRunId? Function(T result) jobRunIdOf,
+  }) async {
     // Serialize direct admissions so one response cannot release the
     // provisional lease belonging to another durable call still in flight.
     final previous = _admissionTail;
@@ -111,25 +126,70 @@ final class ForegroundExecutionCoordinator {
     _admissionTail = turn.future;
     await previous;
     try {
+      if (_disposed) {
+        throw StateError('Foreground coordinator disposed before admission.');
+      }
       final host = _host;
       if (host == null) return operation();
 
       // The native acknowledgement is awaited before the durable call begins.
       final lease = await host.acquireLibraryScanLease();
-      _leases.add(lease);
+      if (_disposed) {
+        // dispose() could not release a lease that had not entered _leases.
+        try {
+          await host.releaseLease(lease);
+        } catch (_) {
+          // Retry the same opaque lease once after a failed release.
+          await host.releaseLease(lease);
+        }
+        throw StateError('Foreground coordinator disposed during admission.');
+      }
+      final record = _ForegroundLeaseRecord(lease);
+      _leases.add(record);
+      _admissionsInFlight++;
+      _admissionGeneration++;
       try {
-        final result = await operation();
+        late final T result;
+        late final JobRunId? jobRunId;
+        try {
+          result = await operation();
+          jobRunId = jobRunIdOf(result);
+        } finally {
+          _admissionsInFlight--;
+        }
+        if (_disposed ||
+            record.invalidated ||
+            record.cleanupOnly ||
+            jobRunId == null ||
+            _leases.any(
+              (current) =>
+                  !identical(current, record) &&
+                  !current.cleanupOnly &&
+                  current.jobRunId == jobRunId,
+            )) {
+          _startLeaseCleanup(record);
+        } else {
+          record.jobRunId = jobRunId;
+          _admissionGeneration++;
+        }
         // A successful result is returned unchanged even if a secondary
         // notification projection update fails.
         try {
-          await _reconcileSerialized();
+          await _reconcileSerialized(
+            waitForBackgroundHandoff: false,
+            retryCleanupRecords: false,
+          );
         } catch (_) {
           // The next runtime event or direct admission retries authority reads.
         }
         return result;
       } catch (error, stackTrace) {
+        _startLeaseCleanup(record);
         try {
-          await _reconcileSerialized();
+          await _reconcileSerialized(
+            waitForBackgroundHandoff: false,
+            retryCleanupRecords: false,
+          );
         } catch (_) {
           // Preserve the original typed product failure exactly.
         }
@@ -149,7 +209,29 @@ final class ForegroundExecutionCoordinator {
         _foregroundOperationTypes.contains(detail.job.operationType) &&
         detail.job.controls.canRetry;
     if (!qualifies) return _jobs.retryJob(jobRunId);
-    return admit(() => _jobs.retryJob(jobRunId));
+    return admit(
+      () => _jobs.retryJob(jobRunId),
+      jobRunIdOf: (result) => switch (result) {
+        RetryJobResultAdmitted(:final handle) => handle.jobRunId,
+        RetryJobResultAlreadyRetried() || RetryJobResultNotAdmitted() => null,
+      },
+    );
+  }
+
+  Future<void> _reconcileAcceptedCancellation() async {
+    try {
+      await _reconcileSerialized();
+    } catch (_) {
+      // A failed read cannot undo the accepted cancellation result.
+      return;
+    }
+    if (_leases.isNotEmpty && !_disposed) {
+      try {
+        await _reconcileSerialized();
+      } catch (_) {
+        // Keep the lease until an authoritative read can release it.
+      }
+    }
   }
 
   Future<void> _handleHostEvent(ForegroundExecutionHostEvent event) async {
@@ -168,8 +250,12 @@ final class ForegroundExecutionCoordinator {
     final existing = _cancellationInFlight[jobRunId];
     if (existing != null) return existing;
     final operation = () async {
-      await _jobs.cancelJob(jobRunId);
-      await _reconcileSerialized();
+      final result = await _jobs.cancelJob(jobRunId);
+      if (result == CancelJobResult.cancellationRequested) {
+        await _reconcileAcceptedCancellation();
+      } else {
+        await _reconcileSerialized();
+      }
     }();
     _cancellationInFlight[jobRunId] = operation;
     try {
@@ -180,33 +266,150 @@ final class ForegroundExecutionCoordinator {
   }
 
   Future<void> _reportHostStop(ExecutionHostStopReason reason) async {
+    final leasesAtHostStop = _leases
+        .where((record) => !record.cleanupOnly)
+        .toList();
+    for (final record in leasesAtHostStop) {
+      if (record.jobRunId == null) record.invalidated = true;
+    }
+    final capturedJobRunIds = leasesAtHostStop
+        .map((record) => record.jobRunId)
+        .whereType<JobRunId>()
+        .toSet();
     try {
       final active = await _readActiveWithOneQueryRetry();
-      final ids = [for (final item in active) item.jobRunId];
-      if (ids.isNotEmpty) {
+      final ids = [
+        for (final item in active)
+          if (capturedJobRunIds.contains(item.jobRunId)) item.jobRunId,
+      ];
+      if (ids.isNotEmpty && !_disposed) {
         await _reportExecutionHostStopForIds(ids, reason);
       }
+    } catch (_) {
+      // An exhausted read cannot authorize a stop for any job ID.
     } finally {
-      await _invalidateLeasesAfterHostStop();
+      await _invalidateLeasesAfterHostStop(leasesAtHostStop);
+      _scheduleReconciliationAfterHostStop();
     }
   }
 
-  Future<void> _reconcileSerialized() async {
+  void _scheduleReconciliationAfterHostStop() {
+    final hasBoundLease = _leases.any(
+      (record) => !record.cleanupOnly && record.jobRunId != null,
+    );
+    if (_disposed || !hasBoundLease) return;
+
+    // A failed host-stop report may leave no Jobs event to refresh surviving owners.
+    unawaited(
+      _reconcileSerialized(
+        waitForBackgroundHandoff: false,
+        isBackgroundHandoff: true,
+        retryCleanupRecords: false,
+      ).catchError((_) {}),
+    );
+  }
+
+  /// Coalesces active-job reads and schedules follow-up reads after each pass.
+  ///
+  /// Admissions can continue while a background follow-up runs. A failed
+  /// follow-up gets one recovery pass; another trigger is needed if it fails.
+  Future<void> _reconcileSerialized({
+    bool waitForBackgroundHandoff = true,
+    bool isBackgroundHandoff = false,
+    bool retryOnceAfterFailure = false,
+    bool retryCleanupRecords = true,
+  }) async {
     if (_host == null || _disposed) return;
     final existing = _reconciliation;
-    if (existing != null) return existing;
-    final operation = _reconcileWithOneQueryRetry();
+    if (existing != null) {
+      _reconciliationPending = true;
+      _reconciliationPendingRetryCleanupRecords |= retryCleanupRecords;
+      _reconciliationPendingFailureFallback = true;
+      if (_reconciliationIsBackgroundHandoff && !waitForBackgroundHandoff) {
+        return;
+      }
+      return existing;
+    }
+    final pendingFailureFallback = _reconciliationPendingFailureFallback;
+    final pendingRetryCleanupRecords =
+        _reconciliationPendingRetryCleanupRecords;
+    _reconciliationPending = false;
+    _reconciliationPendingRetryCleanupRecords = false;
+    _reconciliationPendingFailureFallback = false;
+    final retryCleanupForOperation =
+        retryCleanupRecords || pendingRetryCleanupRecords;
+    final allowFailureFallback =
+        retryOnceAfterFailure || pendingFailureFallback;
+    _reconciliationIsBackgroundHandoff = isBackgroundHandoff;
+    final operation = Future<void>.value().then((_) async {
+      if (_disposed) return;
+      if (retryCleanupForOperation) await _retryCleanupRecords();
+      if (_disposed) return;
+      await _reconcileWithOneQueryRetry(
+        retryCleanupRecords: retryCleanupForOperation,
+      );
+    });
     _reconciliation = operation;
     try {
       await operation;
+    } catch (error, stackTrace) {
+      if (allowFailureFallback && !_disposed && _leases.isNotEmpty) {
+        _reconciliationPending = true;
+        _reconciliationPendingRetryCleanupRecords |= retryCleanupForOperation;
+      }
+      Error.throwWithStackTrace(error, stackTrace);
     } finally {
-      if (identical(_reconciliation, operation)) _reconciliation = null;
+      if (identical(_reconciliation, operation)) {
+        _reconciliation = null;
+        _reconciliationIsBackgroundHandoff = false;
+        final handoffPendingDemand =
+            _reconciliationPending &&
+            !_disposed &&
+            _leases.isNotEmpty &&
+            _admissionsInFlight == 0;
+        final retryHandoffAfterFailure = _reconciliationPendingFailureFallback;
+        final retryCleanupOnHandoff = _reconciliationPendingRetryCleanupRecords;
+        if (handoffPendingDemand || _disposed || _leases.isEmpty) {
+          _reconciliationPending = false;
+          _reconciliationPendingRetryCleanupRecords = false;
+          _reconciliationPendingFailureFallback = false;
+        }
+        if (handoffPendingDemand) {
+          unawaited(
+            _reconcileSerialized(
+              waitForBackgroundHandoff: false,
+              isBackgroundHandoff: true,
+              retryOnceAfterFailure: retryHandoffAfterFailure,
+              retryCleanupRecords: retryCleanupOnHandoff,
+            ).catchError((_) {}),
+          );
+        }
+      }
     }
   }
 
-  Future<void> _reconcileWithOneQueryRetry() async {
+  Future<void> _reconcileWithOneQueryRetry({
+    required bool retryCleanupRecords,
+  }) async {
+    final admissionGeneration = _admissionGeneration;
+    final admissionWasInFlight = _admissionsInFlight > 0;
+    final bindingsAtReadStart = <_ForegroundLeaseRecord, JobRunId>{};
+    for (final record in _leases) {
+      final jobRunId = record.jobRunId;
+      if (!record.cleanupOnly && jobRunId != null) {
+        bindingsAtReadStart[record] = jobRunId;
+      }
+    }
     final active = await _readActiveWithOneQueryRetry();
-    await _applyAuthoritativeActiveJobs(active);
+    if (_disposed) return;
+    if (admissionWasInFlight || admissionGeneration != _admissionGeneration) {
+      _reconciliationPending = true;
+      _reconciliationPendingRetryCleanupRecords |= retryCleanupRecords;
+    }
+    await _applyAuthoritativeActiveJobs(
+      active,
+      bindingsAtReadStart: bindingsAtReadStart,
+    );
   }
 
   Future<List<JobListItem>> _readActiveWithOneQueryRetry() async {
@@ -230,25 +433,48 @@ final class ForegroundExecutionCoordinator {
     ];
   }
 
-  Future<void> _applyAuthoritativeActiveJobs(List<JobListItem> active) async {
+  Future<void> _applyAuthoritativeActiveJobs(
+    List<JobListItem> active, {
+    required Map<_ForegroundLeaseRecord, JobRunId> bindingsAtReadStart,
+  }) async {
     final host = _host;
     if (host == null) return;
-    if (active.length > _leases.length) {
-      try {
-        await _reportExecutionHostStopForIds([
-          for (final item in active) item.jobRunId,
-        ], ExecutionHostStopReason.hostLost);
-      } finally {
-        await _invalidateLeasesAfterHostStop();
+    final activeIds = {for (final item in active) item.jobRunId};
+    for (final entry in bindingsAtReadStart.entries) {
+      final record = entry.key;
+      if (!_leases.any((current) => identical(current, record)) ||
+          record.cleanupOnly ||
+          record.jobRunId != entry.value) {
+        continue;
       }
-      return;
+      if (!activeIds.contains(entry.value)) {
+        _startLeaseCleanup(record);
+      }
     }
-    while (_leases.length > active.length) {
-      final lease = _leases.last;
-      await host.releaseLease(lease);
-      _leases.removeLast();
+    final hostedActive = [
+      for (final item in active)
+        if (bindingsAtReadStart.entries.any((entry) {
+          final record = entry.key;
+          return entry.value == item.jobRunId &&
+              _leases.any((current) => identical(current, record)) &&
+              !record.cleanupOnly &&
+              record.jobRunId == entry.value;
+        }))
+          item,
+    ];
+    final generation = _admissionGeneration;
+    final projection = await _projectionFor(hostedActive);
+    final hasUncapturedBoundLease = _leases.any((record) {
+      final jobRunId = record.jobRunId;
+      return !record.cleanupOnly &&
+          jobRunId != null &&
+          bindingsAtReadStart[record] != jobRunId;
+    });
+    if (generation == _admissionGeneration &&
+        !_disposed &&
+        !hasUncapturedBoundLease) {
+      await _updateProjection(projection);
     }
-    await _updateProjection(await _projectionFor(active));
   }
 
   Future<void> _reportExecutionHostStopForIds(
@@ -260,6 +486,8 @@ final class ForegroundExecutionCoordinator {
       offset < jobRunIds.length;
       offset += FrbExecutionHostControl.maxJobRunIds
     ) {
+      // Do not send another batch after disposal hands off host ownership.
+      if (_disposed) return;
       final end =
           offset + FrbExecutionHostControl.maxJobRunIds < jobRunIds.length
           ? offset + FrbExecutionHostControl.maxJobRunIds
@@ -339,34 +567,151 @@ final class ForegroundExecutionCoordinator {
   Future<void> _releaseAllLeases() async {
     final host = _host;
     if (host == null) return;
-    while (_leases.isNotEmpty) {
-      final lease = _leases.last;
-      await host.releaseLease(lease);
-      _leases.removeLast();
+    Object? firstFailure;
+    StackTrace? firstStack;
+    for (final record in List<_ForegroundLeaseRecord>.of(_leases)) {
+      if (!_leases.any((current) => identical(current, record))) continue;
+      try {
+        await _releaseLeaseRecord(record, retryCleanup: true);
+      } catch (error, stackTrace) {
+        firstFailure ??= error;
+        firstStack ??= stackTrace;
+      }
+    }
+    if (firstFailure != null) {
+      Error.throwWithStackTrace(firstFailure, firstStack!);
     }
   }
 
-  Future<void> _invalidateLeasesAfterHostStop() async {
+  /// Releases the lease snapshot tied to a host-stop report.
+  ///
+  /// Admissions that finish while the report is pending keep their leases.
+  Future<void> _invalidateLeasesAfterHostStop(
+    List<_ForegroundLeaseRecord> leasesAtHostStop,
+  ) async {
     final host = _host;
     if (host == null) return;
-    final leases = List<ForegroundExecutionLease>.of(_leases);
-    _leases.clear();
-    for (final lease in leases) {
+    // Claim every captured record before awaiting any native release so an
+    // overlapping Jobs read cannot publish a host already declared lost.
+    final releases = [
+      for (final record in leasesAtHostStop)
+        _releaseLeaseRecord(record).catchError((Object _) {}),
+    ];
+    for (final release in releases) {
+      await release;
+    }
+    // Do not overwrite a projection published by a replacement coordinator.
+    if (_disposed) return;
+    if (!_leases.any((record) => !record.cleanupOnly)) {
       try {
-        await host.releaseLease(lease);
+        await host.updateProjection(
+          const ForegroundExecutionProjection(activeJobCount: 0),
+        );
       } catch (_) {
-        // Host timeout/loss already invalidates local authority; stale native
-        // releases are best-effort and never become durable Jobs state.
+        // Projection cleanup is secondary to the host-stop control report.
       }
     }
-    try {
-      await host.updateProjection(
-        const ForegroundExecutionProjection(activeJobCount: 0),
+  }
+
+  Future<void> _retryCleanupRecords() async {
+    for (final record in List<_ForegroundLeaseRecord>.of(_leases)) {
+      if (_disposed) return;
+      if (!record.cleanupOnly || record.releaseFuture != null) continue;
+      unawaited(
+        _releaseLeaseRecord(
+          record,
+          retryCleanup: true,
+        ).catchError((Object _) {}),
       );
-    } catch (_) {
-      // Projection cleanup is secondary to the host-stop control report.
     }
   }
+
+  /// Releases one lease record, joining any release already in progress.
+  ///
+  /// A cleanup pass or disposal can retry one confirmed failed release.
+  Future<void> _releaseLeaseRecord(
+    _ForegroundLeaseRecord record, {
+    bool retryCleanup = false,
+  }) async {
+    while (true) {
+      final existing = record.releaseFuture;
+      if (existing != null) {
+        try {
+          await existing;
+          return;
+        } catch (_) {
+          if (!retryCleanup || record.releaseAttemptCount >= 2) rethrow;
+          // The failed attempt clears its slot before this future completes.
+          // Loop so one caller claims the next attempt and others join it.
+          continue;
+        }
+      }
+      if (record.cleanupOnly && !retryCleanup) return;
+      if (record.releaseAttemptCount >= 2) {
+        final failure = record.lastReleaseFailure;
+        if (failure != null) {
+          Error.throwWithStackTrace(failure, record.lastReleaseStack!);
+        }
+        return;
+      }
+      record.cleanupOnly = true;
+      record.jobRunId = null;
+      _admissionGeneration++;
+      final host = _host;
+      if (host == null) return;
+      record.releaseAttemptCount++;
+      late final Future<void> release;
+      release =
+          Future<void>.microtask(() async {
+            try {
+              await host.releaseLease(record.lease);
+              _leases.removeWhere((current) => identical(current, record));
+              record.lastReleaseFailure = null;
+              record.lastReleaseStack = null;
+            } catch (error, stackTrace) {
+              record.lastReleaseFailure = error;
+              record.lastReleaseStack = stackTrace;
+              Error.throwWithStackTrace(error, stackTrace);
+            }
+          }).whenComplete(() {
+            if (identical(record.releaseFuture, release)) {
+              record.releaseFuture = null;
+            }
+          });
+      record.releaseFuture = release;
+      try {
+        await release;
+        return;
+      } catch (_) {
+        if (!retryCleanup || record.releaseAttemptCount >= 2) rethrow;
+        // Use the remaining cleanup attempt when this caller started the
+        // release instead of joining an existing release future.
+        continue;
+      }
+    }
+  }
+
+  /// Starts cleanup without holding up admission or projection work.
+  ///
+  /// The lease record keeps the release attempt available for reconciliation
+  /// and disposal to join. A failed release stays outside hosted ownership.
+  void _startLeaseCleanup(_ForegroundLeaseRecord record) {
+    unawaited(_releaseLeaseRecord(record).catchError((Object _) {}));
+  }
+}
+
+final class _ForegroundLeaseRecord {
+  _ForegroundLeaseRecord(this.lease);
+
+  final ForegroundExecutionLease lease;
+  JobRunId? jobRunId;
+  bool invalidated = false;
+  bool cleanupOnly = false;
+  // Each record gets one initial attempt and at most one retry.
+  int releaseAttemptCount = 0;
+  Object? lastReleaseFailure;
+  StackTrace? lastReleaseStack;
+  Future<void>? releaseFuture;
 }
 
 const Set<String> _foregroundOperationTypes = <String>{
@@ -410,8 +755,16 @@ final class ForegroundHostedSourcesApi implements SourcesApi {
   @override
   Future<AddLocalLibraryRootAndScanResult> addLocalLibraryRootAndScan(
     LocalFilesystemRootSelection selection,
-  ) =>
-      _coordinator.admit(() => _delegate.addLocalLibraryRootAndScan(selection));
+  ) => _coordinator.admit(
+    () => _delegate.addLocalLibraryRootAndScan(selection),
+    jobRunIdOf: (result) => switch (result) {
+      AddLocalLibraryRootAndScanResultAddedAndScanAdmitted(:final handle) =>
+        handle.jobRunId,
+      AddLocalLibraryRootAndScanResultAddedButScanNotAdmitted() ||
+      AddLocalLibraryRootAndScanResultAlreadyConfigured() ||
+      AddLocalLibraryRootAndScanResultOverlapsExisting() => null,
+    },
+  );
 
   @override
   Future<RemoveLibraryRootResult> removeLibraryRoot(
@@ -421,7 +774,13 @@ final class ForegroundHostedSourcesApi implements SourcesApi {
   @override
   Future<StartLibraryScanResult> startLibraryScan(
     LibraryRootId libraryRootId,
-  ) => _coordinator.admit(() => _delegate.startLibraryScan(libraryRootId));
+  ) => _coordinator.admit(
+    () => _delegate.startLibraryScan(libraryRootId),
+    jobRunIdOf: (result) => switch (result) {
+      StartLibraryScanResultAdmitted(:final handle) => handle.jobRunId,
+      StartLibraryScanResultAlreadyScanning() => null,
+    },
+  );
 
   @override
   Future<StartLibraryScanAllResult> startLibraryScanAll(
@@ -474,11 +833,14 @@ final class ForegroundHostedLibraryRefreshApi implements LibraryRefreshApi {
     required RefreshMode mode,
   }) => _coordinator.admit(
     () => _delegate.startGameRefresh(gameIds: gameIds, mode: mode),
+    jobRunIdOf: (handle) => handle.jobRunId,
   );
 
   @override
-  Future<OperationHandle> refreshLibrary() =>
-      _coordinator.admit(_delegate.refreshLibrary);
+  Future<OperationHandle> refreshLibrary() => _coordinator.admit(
+    _delegate.refreshLibrary,
+    jobRunIdOf: (handle) => handle.jobRunId,
+  );
 }
 
 /// Jobs forwarding wrapper owned exclusively by app composition.
@@ -501,8 +863,13 @@ final class ForegroundHostedJobsApi implements JobsApi {
   Future<JobDetail> getJob(JobRunId jobRunId) => _delegate.getJob(jobRunId);
 
   @override
-  Future<CancelJobResult> cancelJob(JobRunId jobRunId) =>
-      _delegate.cancelJob(jobRunId);
+  Future<CancelJobResult> cancelJob(JobRunId jobRunId) async {
+    final result = await _delegate.cancelJob(jobRunId);
+    if (result == CancelJobResult.cancellationRequested) {
+      unawaited(_coordinator._reconcileAcceptedCancellation());
+    }
+    return result;
+  }
 
   @override
   Future<RetryJobResult> retryJob(JobRunId jobRunId) =>

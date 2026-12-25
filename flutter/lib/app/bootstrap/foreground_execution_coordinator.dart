@@ -416,6 +416,8 @@ final class ForegroundExecutionCoordinator {
       offset < jobRunIds.length;
       offset += FrbExecutionHostControl.maxJobRunIds
     ) {
+      // Do not send another batch after disposal hands off host ownership.
+      if (_disposed) return;
       final end =
           offset + FrbExecutionHostControl.maxJobRunIds < jobRunIds.length
           ? offset + FrbExecutionHostControl.maxJobRunIds
@@ -528,6 +530,8 @@ final class ForegroundExecutionCoordinator {
     for (final release in releases) {
       await release;
     }
+    // Do not overwrite a projection published by a replacement coordinator.
+    if (_disposed) return;
     if (!_leases.any((record) => !record.cleanupOnly)) {
       try {
         await host.updateProjection(

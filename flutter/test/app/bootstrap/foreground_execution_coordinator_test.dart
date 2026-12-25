@@ -331,6 +331,65 @@ void main() {
   });
 
   test(
+    'disposal stops host-stop batches and suppresses late projection',
+    () async {
+      final host = FakeForegroundHost();
+      final jobs = jobs_fakes.FakeJobsApi();
+      final reportedBatches = <List<JobRunId>>[];
+      final stopStarted = Completer<void>();
+      final finishStop = Completer<void>();
+      final coordinator = makeCoordinator(
+        host,
+        sources_fakes.FakeSourcesApi(),
+        jobs,
+        onHostStop: ({required jobRunIds, required reason}) async {
+          reportedBatches.add(List<JobRunId>.of(jobRunIds));
+          if (reportedBatches.length == 1) {
+            stopStarted.complete();
+            await finishStop.future;
+          }
+        },
+      );
+      final jobRunIds = List<JobRunId>.generate(
+        FrbExecutionHostControl.maxJobRunIds + 1,
+        (index) => JobRunId((index + 1).toRadixString(16).padLeft(32, '0')),
+      );
+      for (final jobRunId in jobRunIds) {
+        jobs.activeJobs = [
+          ...jobs.activeJobs,
+          jobs_fakes.jobItem(id: jobRunId.value),
+        ];
+        await coordinator.admit<void>(() async {}, jobRunIdOf: (_) => jobRunId);
+      }
+
+      host.emit(const ForegroundExecutionHostLost());
+      await stopStarted.future;
+      expect(reportedBatches, hasLength(1));
+      expect(
+        reportedBatches.single,
+        hasLength(FrbExecutionHostControl.maxJobRunIds),
+      );
+
+      await coordinator.dispose();
+      expect(host.leases, isEmpty);
+      expect(host.releaseCalls, jobRunIds.length);
+
+      const replacementProjection = ForegroundExecutionProjection(
+        activeJobCount: 7,
+      );
+      await host.updateProjection(replacementProjection);
+      final projectionCountAfterReplacement = host.projections.length;
+      finishStop.complete();
+      await pumpCoordinator();
+
+      expect(reportedBatches, hasLength(1));
+      expect(host.projections, hasLength(projectionCountAfterReplacement));
+      expect(host.projections.last, same(replacementProjection));
+      expect(host.releaseCalls, jobRunIds.length);
+    },
+  );
+
+  test(
     'timeout reports host stop and never calls durable cancellation',
     () async {
       final host = FakeForegroundHost();
@@ -531,12 +590,15 @@ void main() {
   );
 
   test(
-    'later admissions return while a coalesced reconciliation is pending',
+    'coalesced reconciliation keeps unleased rows out of lease ownership',
     () async {
       final host = FakeForegroundHost();
       final events = FakeEventsApi();
       final jobs = jobs_fakes.FakeJobsApi(
-        activeJobs: [jobs_fakes.jobItem(id: activeJobId.value)],
+        activeJobs: [
+          jobs_fakes.jobItem(id: activeJobId.value),
+          jobs_fakes.jobItem(id: secondActiveJobId.value),
+        ],
       );
       final reported = <JobRunId>[];
       final coordinator = makeCoordinator(
@@ -553,6 +615,7 @@ void main() {
       final followUpReadStarted = Completer<void>();
       final finishFollowUpRead = Completer<void>();
       final nextReadStarted = Completer<void>();
+      var thirdReadActiveJobIds = <JobRunId>[];
       var readNumber = 0;
       jobs.listGate = () async {
         readNumber++;
@@ -563,16 +626,19 @@ void main() {
           followUpReadStarted.complete();
           await finishFollowUpRead.future;
         } else if (readNumber == 3) {
+          thirdReadActiveJobIds = jobs.activeJobs
+              .map((item) => item.jobRunId)
+              .toList();
           nextReadStarted.complete();
         }
       };
 
       final firstAdmission = coordinator.admit<String>(
         () async => 'first accepted',
-        jobRunIdOf: (_) => activeJobId,
+        jobRunIdOf: (_) => secondActiveJobId,
       );
       await firstReadStarted.future;
-      final firstLease = host.leases.single;
+      final secondLease = host.leases.single;
       events.emit(
         RuntimeEvent(
           runtimeInstanceId: RuntimeInstanceId(
@@ -590,15 +656,6 @@ void main() {
       await followUpReadStarted.future;
 
       expect(await firstAdmission, 'first accepted');
-      final secondAdmission = coordinator.admit<String>(() async {
-        jobs.activeJobs = [
-          jobs_fakes.jobItem(id: activeJobId.value),
-          jobs_fakes.jobItem(id: secondActiveJobId.value),
-        ];
-        return 'second accepted';
-      }, jobRunIdOf: (_) => secondActiveJobId);
-      expect(await secondAdmission, 'second accepted');
-      final secondLease = host.leases.last;
       final thirdAdmission = coordinator.admit<String>(() async {
         jobs.activeJobs = [
           jobs_fakes.jobItem(id: activeJobId.value),
@@ -610,20 +667,18 @@ void main() {
       expect(await thirdAdmission, 'third accepted');
       final thirdLease = host.leases.last;
       expect(jobs.activeCalls, 2);
-      expect(host.leases, [
-        same(firstLease),
-        same(secondLease),
-        same(thirdLease),
-      ]);
+      expect(host.leases, [same(secondLease), same(thirdLease)]);
       finishFollowUpRead.complete();
       await nextReadStarted.future;
       await pumpCoordinator();
       expect(jobs.activeCalls, 3);
-      expect(host.leases, [
-        same(firstLease),
-        same(secondLease),
-        same(thirdLease),
+      expect(thirdReadActiveJobIds, [
+        activeJobId,
+        secondActiveJobId,
+        admittedJobId,
       ]);
+      expect(host.leases, [same(secondLease), same(thirdLease)]);
+      expect(host.releasedLeases, isEmpty);
       expect(reported, isEmpty);
       await coordinator.dispose();
     },

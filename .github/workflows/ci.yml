@@ -40,7 +40,7 @@ jobs:
 
       - name: Set up pinned Flutter
         id: flutter
-        uses: subosito/flutter-action@v2.23.0
+        uses: subosito/flutter-action@v2.24.0
         with:
           channel: stable
           flutter-version-file: flutter/.fvmrc
@@ -116,7 +116,7 @@ jobs:
         run: just test-cleanup
 
       - name: Set up pinned Flutter
-        uses: subosito/flutter-action@v2.23.0
+        uses: subosito/flutter-action@v2.24.0
         with:
           channel: stable
           flutter-version-file: flutter/.fvmrc
@@ -266,7 +266,7 @@ jobs:
           just-version: 1.58.0
 
       - name: Set up pinned Flutter
-        uses: subosito/flutter-action@v2.23.0
+        uses: subosito/flutter-action@v2.24.0
         with:
           channel: stable
           flutter-version-file: flutter/.fvmrc
@@ -324,7 +324,7 @@ jobs:
           java-version: '17'
 
       - name: Set up pinned Flutter
-        uses: subosito/flutter-action@v2.23.0
+        uses: subosito/flutter-action@v2.24.0
         with:
           channel: stable
           flutter-version-file: flutter/.fvmrc
@@ -425,7 +425,7 @@ jobs:
           java-version: '17'
 
       - name: Set up pinned Flutter
-        uses: subosito/flutter-action@v2.23.0
+        uses: subosito/flutter-action@v2.24.0
         with:
           channel: stable
           flutter-version-file: flutter/.fvmrc

@@ -28,7 +28,7 @@ dev_dependencies:
   freezed: ^3.2.6-dev.1
   riverpod_generator: 4.0.4
   go_router_builder: 4.4.0
-  sqlite3: ^2.4.0
+  sqlite3: ^3.5.2
 
 flutter:
   uses-material-design: true

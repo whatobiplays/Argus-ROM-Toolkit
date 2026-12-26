@@ -1130,6 +1130,16 @@ impl argus_application::JobRunRepository for KernelJobRunRepository<'_, '_> {
         self.inner.request_cancellation(job_run_id)
     }
 
+    fn finish_queued_before_execution(
+        &mut self,
+        job_run_id: argus_application::JobRunId,
+        reason: argus_application::BackgroundOperationStopReason,
+        timestamp_ms: i64,
+    ) -> Result<Option<argus_application::BackgroundOperationStopReason>, PersistenceError> {
+        self.inner
+            .finish_queued_before_execution(job_run_id, reason, timestamp_ms)
+    }
+
     fn set_state(
         &mut self,
         job_run_id: argus_application::JobRunId,

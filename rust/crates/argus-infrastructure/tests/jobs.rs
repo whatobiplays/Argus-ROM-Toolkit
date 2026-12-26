@@ -359,6 +359,71 @@ fn persist_added_root_trigger_for_integrity_test(
 }
 
 #[test]
+fn queued_stop_rolls_back_and_cannot_rewrite_a_run_that_left_the_queue() {
+    use argus_application::BackgroundOperationStopReason::{
+        CancellationRequested, ExecutionHostLost,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let executor = SqliteDatabaseExecutor::open(directory.path().join("argus.sqlite3")).unwrap();
+    let id = executor
+        .execute(&context(), |mut scope| {
+            let id = scope.job_runs().insert(NewJobRun::new("library_scan", 1))?;
+            scope.commit()?;
+            Ok(id)
+        })
+        .unwrap();
+    executor
+        .execute(&context(), move |mut scope| {
+            assert_eq!(
+                scope
+                    .job_runs()
+                    .finish_queued_before_execution(id, ExecutionHostLost, 2)?,
+                Some(ExecutionHostLost)
+            );
+            scope.rollback()
+        })
+        .unwrap();
+    let queries = SqliteJobsQueries::new(executor.clone());
+    let detail = queries.get_job(&context(), id).unwrap().unwrap();
+    assert_eq!(detail.job().state(), JobRunState::Queued);
+    assert_eq!(detail.job().terminal_at_ms(), None);
+
+    executor
+        .execute(&context(), move |mut scope| {
+            let mut jobs = scope.job_runs();
+            let missing = argus_application::JobRunId::from_bytes([99; 16]).unwrap();
+            assert_eq!(
+                jobs.finish_queued_before_execution(missing, ExecutionHostLost, 3)?,
+                None
+            );
+            let running = jobs.insert(NewJobRun::new("library_scan", 1))?;
+            assert!(jobs.set_state(running, JobRunState::Running, 2)?);
+            assert_eq!(
+                jobs.finish_queued_before_execution(running, ExecutionHostLost, 3)?,
+                None
+            );
+            assert_eq!(jobs.request_cancellation(id)?, Some(true));
+            assert_eq!(
+                jobs.finish_queued_before_execution(id, ExecutionHostLost, 3)?,
+                Some(CancellationRequested)
+            );
+            assert_eq!(
+                jobs.finish_queued_before_execution(id, ExecutionHostLost, 4)?,
+                None
+            );
+            scope.commit()
+        })
+        .unwrap();
+    let detail = queries.get_job(&context(), id).unwrap().unwrap();
+    assert_eq!(detail.job().state(), JobRunState::Cancelled);
+    assert_eq!(detail.job().terminal_at_ms(), Some(3));
+    assert_eq!(detail.job().started_at_ms(), None);
+    assert!(detail.job().cancellation_requested());
+    executor.shutdown().unwrap();
+}
+
+#[test]
 fn job_scan_target_and_entry_records_persist_and_survive_restart() {
     let directory = tempfile::tempdir().expect("tempdir");
     let database = directory.path().join("argus.sqlite3");

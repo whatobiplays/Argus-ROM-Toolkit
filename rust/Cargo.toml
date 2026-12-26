@@ -48,7 +48,7 @@ sha2 = { version = "0.11.0", default-features = false }
 tempfile = "3.27.0"
 ureq = { version = "3.1.2", default-features = false, features = ["rustls"] }
 zeroize = "1.8.2"
-sevenz-rust2 = { version = "0.22.0", default-features = false, features = ["bzip2", "deflate", "ppmd", "util"] }
+sevenz-rust2 = { version = "0.30.0", default-features = false, features = ["bzip2", "deflate", "ppmd", "util"] }
 zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2"] }
 
 [workspace.lints.rust]

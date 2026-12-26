@@ -533,7 +533,7 @@ jobs:
 
       - name: Upload Android qualification artifact and provenance
         if: success()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: android-qualification-release
           if-no-files-found: warn

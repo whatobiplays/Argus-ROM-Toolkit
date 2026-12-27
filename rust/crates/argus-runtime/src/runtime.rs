@@ -5702,6 +5702,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "test-support")]
     fn scan_all_cleanup_continues_after_child_transaction_failure() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let data_directory = directory.path().join("data");
@@ -5950,6 +5951,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "test-support")]
     fn scan_all_manager_continues_cleanup_when_diagnostics_are_full() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let data_directory = directory.path().join("manager-data");

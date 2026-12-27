@@ -66,6 +66,12 @@ struct FinalizationOutcome {
     suppressed: bool,
 }
 
+#[derive(Clone, Copy)]
+struct TerminalizationOptions {
+    progress_facts: Option<(u64, u64, u64)>,
+    require_active_owner: bool,
+}
+
 /// One per-scope finalization transaction outcome.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FinalizeWork {
@@ -926,8 +932,10 @@ where
             last_scan_status,
             failure_reason,
             availability,
-            progress_facts,
-            false,
+            TerminalizationOptions {
+                progress_facts,
+                require_active_owner: false,
+            },
         )
     }
 
@@ -938,8 +946,7 @@ where
         last_scan_status: LibraryRootLastScanStatus,
         failure_reason: Option<&str>,
         availability: Option<LibraryRootAvailability>,
-        progress_facts: Option<(u64, u64, u64)>,
-        require_active_owner: bool,
+        options: TerminalizationOptions,
     ) -> Result<(), ApplicationError> {
         let completed_at_ms = now_millis();
         let plan = self.plan.clone();
@@ -947,7 +954,7 @@ where
         self.unit_of_work
             .clone()
             .execute(context, move |mut scope| {
-                if require_active_owner {
+                if options.require_active_owner {
                     let ownership = scope
                         .scan_runs()
                         .find_active_ownership(plan.library_root_id())?;
@@ -959,7 +966,7 @@ where
                         return scope.commit();
                     }
                 }
-                if let Some((observed, committed, issues)) = progress_facts {
+                if let Some((observed, committed, issues)) = options.progress_facts {
                     scope.scan_runs().set_progress_facts(
                         plan.scan_run_id(),
                         observed,
@@ -1054,8 +1061,10 @@ where
             last_scan_status,
             failure_reason,
             None,
-            None,
-            true,
+            TerminalizationOptions {
+                progress_facts: None,
+                require_active_owner: true,
+            },
         )
     }
 }

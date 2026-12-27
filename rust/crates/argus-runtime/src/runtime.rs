@@ -4823,8 +4823,7 @@ impl argus_application::BackgroundOperationHandler for LibraryScanAllOperationHa
         context: &OperationContext,
         reason: argus_application::BackgroundOperationStopReason,
     ) -> Result<(), ApplicationError> {
-        let mut first_error = None;
-        for plan in &self.plans {
+        let cleanup_result = attempt_all_child_cleanups(&self.plans, |plan| {
             let child = LibraryScanOperationHandler::new(
                 plan.clone(),
                 LocalFilesystemSourceAccess::new(plan.root_locator()),
@@ -4832,13 +4831,9 @@ impl argus_application::BackgroundOperationHandler for LibraryScanAllOperationHa
                 self.event_sink.clone(),
                 self.checkpoint_size,
             );
-            if let Err(error) = child.stopped_before_execution(context, reason)
-                && first_error.is_none()
-            {
-                first_error = Some(error);
-            }
-        }
-        if let Some(error) = first_error {
+            child.stopped_before_execution(context, reason)
+        });
+        if let Err(error) = cleanup_result {
             crate::events::record_background_cleanup_failure(
                 context,
                 &self.publication_diagnostics,
@@ -4848,6 +4843,21 @@ impl argus_application::BackgroundOperationHandler for LibraryScanAllOperationHa
         }
         Ok(())
     }
+}
+
+fn attempt_all_child_cleanups<T>(
+    children: impl IntoIterator<Item = T>,
+    mut cleanup: impl FnMut(T) -> Result<(), ApplicationError>,
+) -> Result<(), ApplicationError> {
+    let mut first_error = None;
+    for child in children {
+        if let Err(error) = cleanup(child)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 /// Narrow runtime-supplied child LibraryScan admission capability.
@@ -4921,6 +4931,26 @@ mod tests {
         ScanRunRepository, SubsystemName, TraceId, UnitOfWork, UnitOfWorkFactory,
     };
     use std::sync::Weak;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    struct CountingJobsSubscriber(Arc<AtomicUsize>);
+
+    impl argus_application::JobsSubscriber for CountingJobsSubscriber {
+        fn job_state_changed(
+            &self,
+            _event: argus_application::JobStateChanged,
+        ) -> Result<(), argus_application::EventSubscriberError> {
+            self.0.fetch_add(1, AtomicOrdering::SeqCst);
+            Ok(())
+        }
+
+        fn job_progress_changed(
+            &self,
+            _event: argus_application::JobProgressChanged,
+        ) -> Result<(), argus_application::EventSubscriberError> {
+            Ok(())
+        }
+    }
 
     #[cfg(feature = "observer-v1")]
     #[test]
@@ -5675,9 +5705,18 @@ mod tests {
     fn scan_all_cleanup_continues_after_child_transaction_failure() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let data_directory = directory.path().join("data");
-        let kernel =
-            crate::bootstrap_kernel(KernelBootstrapOptions::with_data_directory(&data_directory))
-                .expect("kernel");
+        let state_changes = Arc::new(AtomicUsize::new(0));
+        let event_bus = crate::events::EventBus::new(
+            Vec::new(),
+            Vec::new(),
+            vec![Box::new(CountingJobsSubscriber(Arc::clone(&state_changes)))],
+            Vec::new(),
+        );
+        let kernel = crate::bootstrap_kernel_with_event_bus(
+            KernelBootstrapOptions::with_data_directory(&data_directory),
+            event_bus,
+        )
+        .expect("kernel");
         let first_path = directory.path().join("first");
         let second_path = directory.path().join("second");
         let third_path = directory.path().join("third");
@@ -5747,9 +5786,6 @@ mod tests {
                         Some(11),
                     )),
                 )?;
-                scope
-                    .job_runs()
-                    .set_state(job_run_id, JobRunState::Cancelled, 10)?;
                 scope.commit()
             })
             .expect("commit parent outcome");
@@ -5767,7 +5803,7 @@ mod tests {
             0,
             Arc::clone(&kernel.publication_diagnostics),
         );
-        let error = handler
+        let first_error = handler
             .stopped_before_execution(
                 &context,
                 BackgroundOperationStopReason::CancellationRequested,
@@ -5775,8 +5811,60 @@ mod tests {
             .expect_err("first child transaction fails");
         let logs = kernel.publication_logs();
         assert_eq!(logs.len(), 1);
-        assert_eq!(logs[0].application_error, Some(error.clone()));
+        assert_eq!(logs[0].application_error, Some(first_error));
         assert_eq!(logs[0].context.trace_id(), context.trace_id());
+        let diagnostic_error = ApplicationError::from_code(
+            ErrorCode::InternalUnexpected,
+            context.trace_id(),
+            SafeContext::new(),
+        )
+        .expect("diagnostic error");
+        for _ in 0..63 {
+            crate::events::record_background_cleanup_failure(
+                &context,
+                &kernel.publication_diagnostics,
+                diagnostic_error.clone(),
+            );
+        }
+        assert_eq!(kernel.publication_logs().len(), 64);
+        let state_changes_before_worker = state_changes.load(AtomicOrdering::SeqCst);
+
+        let mut config = crate::background::BackgroundManagerConfig::default();
+        config
+            .capacities
+            .insert(crate::operations::ResourceClass::PersistenceWrite, 0);
+        let manager = crate::background::BackgroundOperationManager::new(
+            kernel.unit_of_work_factory().clone(),
+            Arc::clone(kernel.event_bus()),
+            config,
+        );
+        let operation =
+            super::OperationHandle::new(job_run_id, argus_application::OPERATION_TYPE_LIBRARY_SCAN);
+        manager
+            .register(
+                &operation,
+                Arc::new(handler),
+                &[
+                    crate::operations::ResourceClass::FilesystemRead,
+                    crate::operations::ResourceClass::PersistenceWrite,
+                ],
+            )
+            .expect("register scan all worker");
+        kernel
+            .unit_of_work_factory()
+            .clone()
+            .execute(&context, move |mut scope| {
+                scope.job_runs().request_cancellation(job_run_id)?;
+                scope.commit()
+            })
+            .expect("persist cancellation");
+        manager.notify_cancellation(job_run_id);
+        manager.wait_until_idle();
+        assert_eq!(
+            state_changes.load(AtomicOrdering::SeqCst),
+            state_changes_before_worker + 1
+        );
+        assert_eq!(kernel.publication_logs().len(), 64);
 
         let detail = kernel
             .get_job_with_context(&context, job_run_id)
@@ -5829,6 +5917,36 @@ mod tests {
         assert!(ownership.0.is_some(), "failed child retains its root");
         assert!(ownership.1.is_none(), "later child releases its root");
         kernel.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn scan_all_cleanup_returns_first_error_after_attempting_every_child() {
+        let context = fixed_context(117);
+        let first_error = ApplicationError::from_code(
+            ErrorCode::InternalUnexpected,
+            context.trace_id(),
+            SafeContext::new(),
+        )
+        .expect("first cleanup error");
+        let later_error = ApplicationError::from_code(
+            ErrorCode::PersistenceDatabaseLocked,
+            context.trace_id(),
+            SafeContext::new(),
+        )
+        .expect("later cleanup error");
+        let mut attempted = Vec::new();
+
+        let result = super::attempt_all_child_cleanups([0, 1, 2], |child| {
+            attempted.push(child);
+            match child {
+                0 => Err(first_error.clone()),
+                1 => Err(later_error.clone()),
+                _ => Ok(()),
+            }
+        });
+
+        assert_eq!(attempted, [0, 1, 2]);
+        assert_eq!(result, Err(first_error));
     }
 
     struct FailingSettingsRead;

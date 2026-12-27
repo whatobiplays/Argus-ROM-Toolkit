@@ -5949,6 +5949,172 @@ mod tests {
         assert_eq!(result, Err(first_error));
     }
 
+    #[test]
+    fn scan_all_manager_continues_cleanup_when_diagnostics_are_full() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let data_directory = directory.path().join("manager-data");
+        let state_changes = Arc::new(AtomicUsize::new(0));
+        let event_bus = crate::events::EventBus::new(
+            Vec::new(),
+            Vec::new(),
+            vec![Box::new(CountingJobsSubscriber(Arc::clone(&state_changes)))],
+            Vec::new(),
+        );
+        let kernel = crate::bootstrap_kernel_with_event_bus(
+            KernelBootstrapOptions::with_data_directory(&data_directory),
+            event_bus,
+        )
+        .expect("kernel");
+        let first_path = directory.path().join("manager-first");
+        let later_path = directory.path().join("manager-later");
+        fs::create_dir_all(&first_path).expect("first root");
+        fs::create_dir_all(&later_path).expect("later root");
+        let context = fixed_context(118);
+        for path in [&first_path, &later_path] {
+            kernel
+                .add_local_library_root_with_context(
+                    &context,
+                    crate::test_support::local_filesystem_root_selection(path),
+                    Arc::new(|| false),
+                )
+                .expect("add root");
+        }
+        let admission = kernel
+            .start_library_scan_all_with_context(
+                &context,
+                LibraryScanAllRequestIdentity::try_from("manager-full-diagnostics-test")
+                    .expect("request identity"),
+                Arc::new(|| false),
+            )
+            .expect("admission");
+        let admitted = admission.admitted_job().expect("admitted job");
+        let first_plan = admitted.plans()[0].clone();
+        let later_plan = admitted.plans()[1].clone();
+        let job_run_id = admitted.job_run_id();
+        let root_id = first_plan.library_root_id();
+        let trigger = format!(
+            "CREATE TRIGGER reject_manager_first_cleanup BEFORE UPDATE OF last_scan_status ON library_root
+             WHEN OLD.library_root_id = '{}'
+             BEGIN SELECT RAISE(ABORT, 'synthetic manager cleanup failure'); END;",
+            root_id
+        );
+        let executor = argus_infrastructure::sqlite::SqliteDatabaseExecutor::open(
+            data_directory.join("argus.sqlite3"),
+        )
+        .expect("open test executor");
+        executor
+            .execute(&context, move |mut scope| {
+                scope.execute_batch_for_tests(&trigger)?;
+                scope.commit()
+            })
+            .expect("install first child fault");
+        executor.shutdown().expect("close test executor");
+
+        let diagnostic_error = ApplicationError::from_code(
+            ErrorCode::InternalUnexpected,
+            context.trace_id(),
+            SafeContext::new(),
+        )
+        .expect("diagnostic error");
+        for _ in 0..64 {
+            crate::events::record_background_cleanup_failure(
+                &context,
+                &kernel.publication_diagnostics,
+                diagnostic_error.clone(),
+            );
+        }
+        assert_eq!(kernel.publication_logs().len(), 64);
+
+        let handler = super::LibraryScanAllOperationHandler::new(
+            vec![first_plan.clone(), later_plan.clone()],
+            kernel.unit_of_work_factory().clone(),
+            crate::events::EventBusSink::new(kernel.event_bus().clone()),
+            kernel.local_filesystem_provider().clone(),
+            100,
+            0,
+            Arc::clone(&kernel.publication_diagnostics),
+        );
+        let mut config = crate::background::BackgroundManagerConfig::default();
+        config
+            .capacities
+            .insert(crate::operations::ResourceClass::PersistenceWrite, 0);
+        let manager = crate::background::BackgroundOperationManager::new(
+            kernel.unit_of_work_factory().clone(),
+            Arc::clone(kernel.event_bus()),
+            config,
+        );
+        let operation =
+            super::OperationHandle::new(job_run_id, argus_application::OPERATION_TYPE_LIBRARY_SCAN);
+        manager
+            .register(
+                &operation,
+                Arc::new(handler),
+                &[
+                    crate::operations::ResourceClass::FilesystemRead,
+                    crate::operations::ResourceClass::PersistenceWrite,
+                ],
+            )
+            .expect("register scan all worker");
+        kernel
+            .unit_of_work_factory()
+            .clone()
+            .execute(&context, move |mut scope| {
+                scope.job_runs().request_cancellation(job_run_id)?;
+                scope.commit()
+            })
+            .expect("persist cancellation");
+        let prior_notifications = state_changes.load(AtomicOrdering::SeqCst);
+        manager.notify_cancellation(job_run_id);
+        manager.wait_until_idle();
+        assert_eq!(
+            state_changes.load(AtomicOrdering::SeqCst),
+            prior_notifications + 1
+        );
+        assert_eq!(kernel.publication_logs().len(), 64);
+        let detail = kernel
+            .get_job_with_context(&context, job_run_id)
+            .expect("parent detail");
+        assert_eq!(detail.job().state(), JobRunState::Cancelled);
+        let operation = match detail.operation_detail() {
+            argus_application::OperationDetail::LibraryScan(operation) => operation,
+            _ => panic!("expected scan all detail"),
+        };
+        assert_eq!(
+            operation
+                .scan_runs()
+                .iter()
+                .find(|scan| scan.scan_run_id() == first_plan.scan_run_id())
+                .expect("first child")
+                .status(),
+            argus_application::ScanRunStatus::Running
+        );
+        assert_eq!(
+            operation
+                .scan_runs()
+                .iter()
+                .find(|scan| scan.scan_run_id() == later_plan.scan_run_id())
+                .expect("later child")
+                .status(),
+            argus_application::ScanRunStatus::Cancelled
+        );
+        let ownership = kernel
+            .unit_of_work_factory()
+            .clone()
+            .execute(&context, move |mut scope| {
+                let first = scope
+                    .scan_runs()
+                    .find_active_ownership(first_plan.library_root_id())?;
+                let later = scope
+                    .scan_runs()
+                    .find_active_ownership(later_plan.library_root_id())?;
+                Ok::<_, argus_application::ApplicationPortError>((first, later))
+            })
+            .expect("read child ownership");
+        assert!(ownership.0.is_some(), "failed child retains its root");
+        assert!(ownership.1.is_none(), "manager releases later child root");
+        kernel.shutdown().expect("shutdown");
+    }
+
     struct FailingSettingsRead;
 
     impl SettingsReadPort for FailingSettingsRead {

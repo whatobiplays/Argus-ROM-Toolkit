@@ -4058,6 +4058,7 @@ fn register_library_scan_all_with_operation_type(
         kernel.local_filesystem_provider().clone(),
         100,
         exclusion_count,
+        Arc::clone(&kernel.publication_diagnostics),
     );
     let handle = OperationHandle::new(admitted.job_run_id(), operation_type);
     match manager.register(
@@ -4731,6 +4732,7 @@ struct LibraryScanAllOperationHandler {
     source_access_provider: InfraLocalFilesystemProvider,
     checkpoint_size: usize,
     exclusion_count: usize,
+    publication_diagnostics: Arc<Mutex<crate::events::PublicationDiagnostics>>,
 }
 
 impl LibraryScanAllOperationHandler {
@@ -4741,6 +4743,7 @@ impl LibraryScanAllOperationHandler {
         source_access_provider: InfraLocalFilesystemProvider,
         checkpoint_size: usize,
         exclusion_count: usize,
+        publication_diagnostics: Arc<Mutex<crate::events::PublicationDiagnostics>>,
     ) -> Self {
         Self {
             plans,
@@ -4749,6 +4752,7 @@ impl LibraryScanAllOperationHandler {
             source_access_provider,
             checkpoint_size: checkpoint_size.max(1),
             exclusion_count,
+            publication_diagnostics,
         }
     }
 }
@@ -4819,6 +4823,7 @@ impl argus_application::BackgroundOperationHandler for LibraryScanAllOperationHa
         context: &OperationContext,
         reason: argus_application::BackgroundOperationStopReason,
     ) -> Result<(), ApplicationError> {
+        let mut first_error = None;
         for plan in &self.plans {
             let child = LibraryScanOperationHandler::new(
                 plan.clone(),
@@ -4827,7 +4832,19 @@ impl argus_application::BackgroundOperationHandler for LibraryScanAllOperationHa
                 self.event_sink.clone(),
                 self.checkpoint_size,
             );
-            child.stopped_before_execution(context, reason)?;
+            if let Err(error) = child.stopped_before_execution(context, reason)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        if let Some(error) = first_error {
+            crate::events::record_background_cleanup_failure(
+                context,
+                &self.publication_diagnostics,
+                error.clone(),
+            );
+            return Err(error);
         }
         Ok(())
     }
@@ -4897,10 +4914,11 @@ mod tests {
         RuntimeLifecycle, RuntimeState, StartupFailure, StartupPhase, StartupPhaseObserver,
     };
     use argus_application::{
-        ApplicationError, BackgroundOperationStopReason, ErrorCode, JobProgress,
-        JobProgressReporter, JobRunId, JobRunState, OperationContext, OperationName,
-        RefreshIssueAccumulator, RefreshIssueKind, RefreshIssueReason, SafeContext, SubsystemName,
-        TraceId,
+        ApplicationError, BackgroundOperationHandler, BackgroundOperationStopReason, ErrorCode,
+        JobProgress, JobProgressReporter, JobRunId, JobRunRepository, JobRunState,
+        LibraryRootRepository, LibraryScanAllRequestIdentity, OperationContext, OperationName,
+        RefreshIssueAccumulator, RefreshIssueKind, RefreshIssueReason, SafeContext,
+        ScanRunRepository, SubsystemName, TraceId, UnitOfWork, UnitOfWorkFactory,
     };
     use std::sync::Weak;
 
@@ -5651,6 +5669,166 @@ mod tests {
             SubsystemName::try_from("test").expect("subsystem"),
             OperationName::try_from("probe").expect("operation"),
         )
+    }
+
+    #[test]
+    fn scan_all_cleanup_continues_after_child_transaction_failure() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let data_directory = directory.path().join("data");
+        let kernel =
+            crate::bootstrap_kernel(KernelBootstrapOptions::with_data_directory(&data_directory))
+                .expect("kernel");
+        let first_path = directory.path().join("first");
+        let second_path = directory.path().join("second");
+        let third_path = directory.path().join("third");
+        fs::create_dir_all(&first_path).expect("first root");
+        fs::create_dir_all(&second_path).expect("second root");
+        fs::create_dir_all(&third_path).expect("third root");
+        let context = fixed_context(117);
+        for path in [&first_path, &second_path, &third_path] {
+            kernel
+                .add_local_library_root_with_context(
+                    &context,
+                    crate::test_support::local_filesystem_root_selection(path),
+                    Arc::new(|| false),
+                )
+                .expect("add root");
+        }
+        let admission = kernel
+            .start_library_scan_all_with_context(
+                &context,
+                LibraryScanAllRequestIdentity::try_from("cleanup-failure-test")
+                    .expect("request identity"),
+                Arc::new(|| false),
+            )
+            .expect("admission");
+        let admitted = admission.admitted_job().expect("admitted job");
+        assert_eq!(admitted.plans().len(), 3);
+        let first_plan = admitted.plans()[0].clone();
+        let second_plan = admitted.plans()[1].clone();
+        let terminal_plan = admitted.plans()[2].clone();
+        let job_run_id = admitted.job_run_id();
+        let terminal_setup_plan = terminal_plan.clone();
+        let root_id = first_plan.library_root_id();
+        let trigger = format!(
+            "CREATE TRIGGER reject_first_cleanup BEFORE UPDATE OF last_scan_status ON library_root
+             WHEN OLD.library_root_id = '{}'
+             BEGIN SELECT RAISE(ABORT, 'synthetic cleanup failure'); END;",
+            root_id
+        );
+        let executor = argus_infrastructure::sqlite::SqliteDatabaseExecutor::open(
+            data_directory.join("argus.sqlite3"),
+        )
+        .expect("open test executor");
+        executor
+            .execute(&context, move |mut scope| {
+                scope.execute_batch_for_tests(&trigger)?;
+                scope.commit()
+            })
+            .expect("install child fault");
+        executor.shutdown().expect("close test executor");
+        kernel
+            .unit_of_work_factory()
+            .clone()
+            .execute(&context, move |mut scope| {
+                scope.scan_runs().set_status(
+                    terminal_setup_plan.scan_run_id(),
+                    argus_application::ScanRunStatus::Complete,
+                    Some(11),
+                    None,
+                )?;
+                scope.library_roots().set_last_scan(
+                    terminal_setup_plan.library_root_id(),
+                    Some(argus_application::LibraryRootLastScanSummary::new(
+                        terminal_setup_plan.scan_run_id().to_string(),
+                        terminal_setup_plan.job_run_id().to_string(),
+                        argus_application::LibraryRootLastScanStatus::Complete,
+                        terminal_setup_plan.started_at_ms(),
+                        Some(11),
+                    )),
+                )?;
+                scope
+                    .job_runs()
+                    .set_state(job_run_id, JobRunState::Cancelled, 10)?;
+                scope.commit()
+            })
+            .expect("commit parent outcome");
+
+        let handler = super::LibraryScanAllOperationHandler::new(
+            vec![
+                first_plan.clone(),
+                second_plan.clone(),
+                terminal_plan.clone(),
+            ],
+            kernel.unit_of_work_factory().clone(),
+            crate::events::EventBusSink::new(kernel.event_bus().clone()),
+            kernel.local_filesystem_provider().clone(),
+            100,
+            0,
+            Arc::clone(&kernel.publication_diagnostics),
+        );
+        let error = handler
+            .stopped_before_execution(
+                &context,
+                BackgroundOperationStopReason::CancellationRequested,
+            )
+            .expect_err("first child transaction fails");
+        let logs = kernel.publication_logs();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].application_error, Some(error.clone()));
+        assert_eq!(logs[0].context.trace_id(), context.trace_id());
+
+        let detail = kernel
+            .get_job_with_context(&context, job_run_id)
+            .expect("parent detail");
+        assert_eq!(detail.job().state(), JobRunState::Cancelled);
+        let operation = match detail.operation_detail() {
+            argus_application::OperationDetail::LibraryScan(operation) => operation,
+            _ => panic!("expected scan all detail"),
+        };
+        assert_eq!(
+            operation
+                .scan_runs()
+                .iter()
+                .find(|scan| scan.scan_run_id() == first_plan.scan_run_id())
+                .expect("first child")
+                .status(),
+            argus_application::ScanRunStatus::Running
+        );
+        assert_eq!(
+            operation
+                .scan_runs()
+                .iter()
+                .find(|scan| scan.scan_run_id() == second_plan.scan_run_id())
+                .expect("second child")
+                .status(),
+            argus_application::ScanRunStatus::Cancelled
+        );
+        assert_eq!(
+            operation
+                .scan_runs()
+                .iter()
+                .find(|scan| scan.scan_run_id() == terminal_plan.scan_run_id())
+                .expect("terminal child")
+                .status(),
+            argus_application::ScanRunStatus::Complete
+        );
+        let ownership = kernel
+            .unit_of_work_factory()
+            .clone()
+            .execute(&context, move |mut scope| {
+                let first = scope
+                    .scan_runs()
+                    .find_active_ownership(first_plan.library_root_id())?;
+                let second = scope
+                    .scan_runs()
+                    .find_active_ownership(second_plan.library_root_id())?;
+                Ok::<_, argus_application::ApplicationPortError>((first, second))
+            })
+            .expect("read child ownership");
+        assert!(ownership.0.is_some(), "failed child retains its root");
+        assert!(ownership.1.is_none(), "later child releases its root");
+        kernel.shutdown().expect("shutdown");
     }
 
     struct FailingSettingsRead;

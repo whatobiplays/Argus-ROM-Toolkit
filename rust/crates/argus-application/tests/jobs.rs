@@ -1000,8 +1000,14 @@ fn queued_scan_cleanup_records_the_resolved_stop_for_child_and_root() {
         ),
     ] {
         let store = Arc::new(Mutex::new(FakeStore::default()));
+        let scan_plan = plan();
+        store.lock().unwrap().active = Some(ActiveScanOwnership::new(
+            scan_plan.job_run_id(),
+            scan_plan.scan_run_id(),
+            1,
+        ));
         let handler = LibraryScanOperationHandler::new(
-            plan(),
+            scan_plan,
             FakeAccess::complete(Vec::new(), Vec::new()),
             FakeFactory {
                 store: store.clone(),

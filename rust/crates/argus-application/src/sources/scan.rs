@@ -920,12 +920,45 @@ where
         availability: Option<LibraryRootAvailability>,
         progress_facts: Option<(u64, u64, u64)>,
     ) -> Result<(), ApplicationError> {
+        self.terminalize_with_owner_check(
+            context,
+            status,
+            last_scan_status,
+            failure_reason,
+            availability,
+            progress_facts,
+            false,
+        )
+    }
+
+    fn terminalize_with_owner_check(
+        &self,
+        context: &OperationContext,
+        status: ScanRunStatus,
+        last_scan_status: LibraryRootLastScanStatus,
+        failure_reason: Option<&str>,
+        availability: Option<LibraryRootAvailability>,
+        progress_facts: Option<(u64, u64, u64)>,
+        require_active_owner: bool,
+    ) -> Result<(), ApplicationError> {
         let completed_at_ms = now_millis();
         let plan = self.plan.clone();
         let failure_reason = failure_reason.map(str::to_owned);
         self.unit_of_work
             .clone()
             .execute(context, move |mut scope| {
+                if require_active_owner {
+                    let ownership = scope
+                        .scan_runs()
+                        .find_active_ownership(plan.library_root_id())?;
+                    let is_current_owner = ownership.is_some_and(|owner| {
+                        owner.job_run_id() == plan.job_run_id()
+                            && owner.scan_run_id() == plan.scan_run_id()
+                    });
+                    if !is_current_owner {
+                        return scope.commit();
+                    }
+                }
                 if let Some((observed, committed, issues)) = progress_facts {
                     scope.scan_runs().set_progress_facts(
                         plan.scan_run_id(),
@@ -998,7 +1031,32 @@ where
         context: &OperationContext,
         reason: BackgroundOperationStopReason,
     ) -> Result<(), ApplicationError> {
-        self.finish_stopped(context, reason, 0, 0, 0).map(|_| ())
+        let (status, last_scan_status, failure_reason) = match reason {
+            BackgroundOperationStopReason::CancellationRequested => (
+                ScanRunStatus::Cancelled,
+                LibraryRootLastScanStatus::Cancelled,
+                None,
+            ),
+            BackgroundOperationStopReason::ExecutionHostTimeout => (
+                ScanRunStatus::Failed,
+                LibraryRootLastScanStatus::Failed,
+                Some("execution_host_timeout"),
+            ),
+            BackgroundOperationStopReason::ExecutionHostLost => (
+                ScanRunStatus::Failed,
+                LibraryRootLastScanStatus::Failed,
+                Some("execution_host_lost"),
+            ),
+        };
+        self.terminalize_with_owner_check(
+            context,
+            status,
+            last_scan_status,
+            failure_reason,
+            None,
+            None,
+            true,
+        )
     }
 }
 

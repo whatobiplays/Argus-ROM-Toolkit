@@ -13,6 +13,26 @@ use argus_application::{
 const MAX_PENDING_EVENTS: usize = 64;
 const MAX_PUBLICATION_LOGS: usize = 64;
 
+pub(crate) fn record_background_cleanup_failure(
+    context: &OperationContext,
+    diagnostics: &Mutex<PublicationDiagnostics>,
+    error: ApplicationError,
+) {
+    let event_name = EventName::try_from("background.childcleanup.failed")
+        .expect("static cleanup event name is valid");
+    let log = LogEvent::new(
+        now_millis(),
+        LogLevel::Error,
+        context.clone(),
+        event_name,
+        SafeContext::new(),
+        Some(error),
+    );
+    if let Ok(mut diagnostics) = diagnostics.lock() {
+        let _ = diagnostics.record_log(log);
+    }
+}
+
 /// Runtime-owned bounded log storage for post-commit publication diagnostics.
 pub(crate) struct PublicationDiagnostics {
     logs: Vec<LogEvent>,
@@ -1353,5 +1373,29 @@ mod tests {
         assert_eq!(logs[0].context.trace_id(), context.trace_id());
         assert!(logs[0].fields.is_empty());
         assert_eq!(logs[0].application_error, None);
+    }
+
+    #[test]
+    fn background_cleanup_failure_preserves_original_error_in_bounded_logs() {
+        let context = context();
+        let error = ApplicationError::from_code(
+            argus_application::ErrorCode::InternalUnexpected,
+            context.trace_id(),
+            SafeContext::new(),
+        )
+        .expect("allowlisted runtime error");
+        let diagnostics = std::sync::Mutex::new(PublicationDiagnostics::new());
+
+        super::record_background_cleanup_failure(&context, &diagnostics, error.clone());
+
+        let diagnostics = diagnostics.lock().expect("diagnostics lock");
+        assert_eq!(diagnostics.logs().len(), 1);
+        assert_eq!(
+            diagnostics.logs()[0].event_name.as_str(),
+            "background.childcleanup.failed"
+        );
+        assert_eq!(diagnostics.logs()[0].context.trace_id(), context.trace_id());
+        assert!(diagnostics.logs()[0].fields.is_empty());
+        assert_eq!(diagnostics.logs()[0].application_error, Some(error));
     }
 }

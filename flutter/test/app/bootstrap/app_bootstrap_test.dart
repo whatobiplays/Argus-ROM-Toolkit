@@ -342,7 +342,7 @@ void main() {
     expect(container.read(foregroundExecutionHostApiProvider), same(host));
     expect(
       container.read(libraryOnboardingApiProvider),
-      isNot(same(container.read(argusClientProvider).onboarding)),
+      isA<ForegroundHostedLibraryOnboardingApi>(),
       reason:
           'Android onboarding refresh must be admitted through the foreground coordinator',
     );

@@ -126,6 +126,10 @@ void main() {
       const AppearanceRuntimeContext.preReady(),
     );
     expect(
+      container.read(libraryOnboardingApiProvider),
+      same(container.read(argusClientProvider).onboarding),
+    );
+    expect(
       identical(
         container.read(appearanceReconciliationDemandProvider),
         container.read(appearanceEventCoordinatorProvider),
@@ -336,6 +340,12 @@ void main() {
     );
 
     expect(container.read(foregroundExecutionHostApiProvider), same(host));
+    expect(
+      container.read(libraryOnboardingApiProvider),
+      isA<ForegroundHostedLibraryOnboardingApi>(),
+      reason:
+          'Android onboarding refresh must be admitted through the foreground coordinator',
+    );
     expect(
       container.read(sourcesApiProvider),
       isA<ForegroundHostedSourcesApi>(),

@@ -820,6 +820,44 @@ final class ForegroundHostedSourcesApi implements SourcesApi {
   );
 }
 
+/// Coordinates the initial onboarding refresh with the foreground lease.
+final class ForegroundHostedLibraryOnboardingApi
+    implements LibraryOnboardingApi {
+  const ForegroundHostedLibraryOnboardingApi(this._coordinator, this._delegate);
+
+  final ForegroundExecutionCoordinator _coordinator;
+  final LibraryOnboardingApi _delegate;
+
+  @override
+  Future<LibraryOnboardingState> getState() => _delegate.getState();
+
+  @override
+  Future<LibraryOnboardingState> confirmMetadataPreferences(
+    MetadataSettings settings,
+  ) => _delegate.confirmMetadataPreferences(settings);
+
+  @override
+  Future<LibraryOnboardingState> recordProviderSetup(
+    LibraryProviderSetupDecision decision,
+  ) => _delegate.recordProviderSetup(decision);
+
+  @override
+  Future<CompleteLibraryOnboardingAndRefreshResult> completeAndRefresh() =>
+      _coordinator.admit(
+        _delegate.completeAndRefresh,
+        jobRunIdOf: (result) => switch (result) {
+          CompleteLibraryOnboardingAndRefreshResultAdmitted(:final handle) =>
+            handle.jobRunId,
+          CompleteLibraryOnboardingAndRefreshResultNotAdmitted() => null,
+        },
+      );
+
+  @override
+  Future<AddLibraryRootAndRefreshResult> addLibraryRootAndRefresh(
+    LocalFilesystemRootSelection selection,
+  ) => _delegate.addLibraryRootAndRefresh(selection);
+}
+
 /// Library refresh forwarding wrapper owned exclusively by app composition.
 final class ForegroundHostedLibraryRefreshApi implements LibraryRefreshApi {
   const ForegroundHostedLibraryRefreshApi(this._coordinator, this._delegate);

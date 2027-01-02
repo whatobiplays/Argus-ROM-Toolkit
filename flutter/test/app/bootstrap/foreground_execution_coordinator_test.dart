@@ -334,9 +334,11 @@ void main() {
         acquireStarted.future.then((_) => true),
         admission.then((_) => false),
       ]);
+      final completionCallsBeforeAcquireRelease = onboarding.completeCalls;
       finishAcquire.complete();
       final result = await admission;
 
+      expect(completionCallsBeforeAcquireRelease, 0);
       expect(acquiredBeforeCompletion, isTrue);
       expect(onboarding.completeCalls, 1);
       expect(result, isA<CompleteLibraryOnboardingAndRefreshResultAdmitted>());

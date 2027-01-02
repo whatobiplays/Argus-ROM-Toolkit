@@ -7,6 +7,7 @@ import 'package:argus/core/client/client.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../features/jobs/jobs_test_fakes.dart' as jobs_fakes;
+import '../../features/library/library_test_fakes.dart' as library_fakes;
 import '../../features/sources/sources_test_fakes.dart' as sources_fakes;
 
 void main() {
@@ -293,6 +294,140 @@ void main() {
     expect(host.leases, hasLength(1));
     await coordinator.dispose();
   });
+
+  test(
+    'onboarding refresh acquires its lease before durable completion',
+    () async {
+      final host = FakeForegroundHost();
+      final acquireStarted = Completer<void>();
+      final finishAcquire = Completer<void>();
+      host.onAcquireLease = () async {
+        acquireStarted.complete();
+        await finishAcquire.future;
+      };
+      final jobs = jobs_fakes.FakeJobsApi(
+        activeJobs: [
+          const JobListItem(
+            jobRunId: admittedJobId,
+            operationType: 'library_refresh',
+            lifecycleState: JobLifecycleState.running,
+            createdAtMs: 1,
+            cancellationRequested: false,
+          ),
+        ],
+      );
+      final onboarding = library_fakes.FakeLibraryOnboardingApi(
+        library_fakes.completeLibraryOnboardingState(),
+      );
+      final coordinator = makeCoordinator(
+        host,
+        sources_fakes.FakeSourcesApi(),
+        jobs,
+      );
+      addTearDown(coordinator.dispose);
+
+      final admission = ForegroundHostedLibraryOnboardingApi(
+        coordinator,
+        onboarding,
+      ).completeAndRefresh();
+      final acquiredBeforeCompletion = await Future.any<bool>([
+        acquireStarted.future.then((_) => true),
+        admission.then((_) => false),
+      ]);
+      finishAcquire.complete();
+      final result = await admission;
+
+      expect(acquiredBeforeCompletion, isTrue);
+      expect(onboarding.completeCalls, 1);
+      expect(result, isA<CompleteLibraryOnboardingAndRefreshResultAdmitted>());
+      expect(host.acquireCalls, 1);
+      expect(host.leases, hasLength(1));
+    },
+  );
+
+  test(
+    'keeps a provisional refresh lease while reconciliation is in flight',
+    () async {
+      final host = FakeForegroundHost();
+      final events = FakeEventsApi();
+      final jobs = jobs_fakes.FakeJobsApi();
+      final refreshStarted = Completer<void>();
+      final refreshCompletion = Completer<OperationHandle>();
+      final listStarted = Completer<void>();
+      final releaseList = Completer<void>();
+      final stopReasons = <ExecutionHostStopReason>[];
+      var firstList = true;
+      jobs.listGate = () async {
+        if (!firstList) return;
+        firstList = false;
+        listStarted.complete();
+        await releaseList.future;
+      };
+      final refresh = FakeLibraryRefreshApi()
+        ..onRefresh = () {
+          refreshStarted.complete();
+          return refreshCompletion.future;
+        };
+      final coordinator = makeCoordinator(
+        host,
+        sources_fakes.FakeSourcesApi(),
+        jobs,
+        refresh: refresh,
+        events: events,
+        onHostStop: ({required jobRunIds, required reason}) async {
+          stopReasons.add(reason);
+        },
+      );
+      addTearDown(coordinator.dispose);
+
+      final admission = coordinator.refreshApi.refreshLibrary();
+      await refreshStarted.future;
+      events.emit(
+        RuntimeEvent(
+          runtimeInstanceId: RuntimeInstanceId(
+            '11111111111111111111111111111111',
+          ),
+          sequence: BigInt.one,
+          occurredAtMs: BigInt.one,
+          payload: const RuntimeEventPayload.jobStateChanged(
+            jobRunId: activeJobId,
+          ),
+        ),
+      );
+      await listStarted.future;
+      releaseList.complete();
+      await pumpCoordinator();
+      final leasesBeforeAdmissionCompletes = host.leases.length;
+
+      jobs.activeJobs = [
+        const JobListItem(
+          jobRunId: admittedJobId,
+          operationType: 'library_refresh',
+          lifecycleState: JobLifecycleState.running,
+          createdAtMs: 1,
+          cancellationRequested: false,
+        ),
+      ];
+      refreshCompletion.complete(
+        const OperationHandle(
+          jobRunId: admittedJobId,
+          operationType: 'library_refresh',
+        ),
+      );
+      final result = await admission;
+
+      expect(result.jobRunId, admittedJobId);
+      expect(
+        stopReasons,
+        isEmpty,
+        reason:
+            'leases before completion: $leasesBeforeAdmissionCompletes; '
+            'leases after completion: ${host.leases.length}',
+      );
+      expect(leasesBeforeAdmissionCompletes, 1);
+      expect(host.leases, hasLength(1));
+    },
+  );
 
   test(
     'retry acquires only after authoritative LibraryScan retryability',

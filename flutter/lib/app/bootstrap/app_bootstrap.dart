@@ -141,9 +141,14 @@ class ArgusBootstrap extends StatelessWidget {
         librarySourcesApiProvider.overrideWith(
           (ref) => ref.watch(argusClientProvider).sources,
         ),
-        libraryOnboardingApiProvider.overrideWith(
-          (ref) => ref.watch(argusClientProvider).onboarding,
-        ),
+        libraryOnboardingApiProvider.overrideWith((ref) {
+          final onboarding = ref.watch(argusClientProvider).onboarding;
+          if (platform.foregroundExecutionHostApi == null) return onboarding;
+          return ForegroundHostedLibraryOnboardingApi(
+            ref.watch(foregroundExecutionCoordinatorProvider),
+            onboarding,
+          );
+        }),
         libraryMetadataSettingsApiProvider.overrideWith(
           (ref) => ref.watch(argusClientProvider).metadataSettings,
         ),
